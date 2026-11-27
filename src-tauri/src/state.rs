@@ -15,10 +15,10 @@ use palex_core::{
 use palex_protocol::{ClipKind, DevicePlatform};
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{AppSettings, ThemeMode, save_settings};
+use crate::settings::{AppSettings, SyncMode, ThemeMode, save_settings};
 use crate::sync_manager::{
-    DesktopEventSink, NoopEventSink, SaveSyncTokenResponse, SyncConnectionTestDto, SyncManager,
-    SyncStatusDto,
+    DesktopEventSink, LanPeerDto, NoopEventSink, SaveLanSecretResponse, SaveSyncTokenResponse,
+    SyncConnectionTestDto, SyncManager, SyncStatusDto,
 };
 use crate::token_store::{MemoryTokenStore, TokenStore};
 
@@ -477,7 +477,12 @@ impl DesktopState {
                     None => true,
                 };
                 if needs_fetch {
-                    let bytes = self.sync_manager.fetch_blob(&item.sha256).await?;
+                    let preferred_device = (!item.origin_device_id.trim().is_empty())
+                        .then_some(item.origin_device_id.as_str());
+                    let bytes = self
+                        .sync_manager
+                        .fetch_blob(&item.sha256, preferred_device)
+                        .await?;
                     self.clipboard
                         .attach_remote_image_bytes(&item.id, &bytes, Some(&item.mime))
                         .map_err(|err| format!("failed to store fetched remote image: {err}"))?;
@@ -742,12 +747,13 @@ impl DesktopState {
         Ok(ClearUnpinnedClipsResponse { removed_count })
     }
 
-    /// Returns a snapshot of current persisted settings with live `has_sync_token` computed from `TokenStore`.
+    /// Returns a snapshot of current persisted settings with live Keychain flags computed from `TokenStore`.
     pub fn get_settings(&self) -> Result<AppSettings, String> {
         let has_token = self.token_store.has_token().unwrap_or(false);
+        let has_lan_secret = self.token_store.has_lan_secret().unwrap_or(false);
         self.settings
             .read()
-            .map(|guard| guard.clone().with_has_sync_token(has_token))
+            .map(|guard| guard.clone().with_secret_flags(has_token, has_lan_secret))
             .map_err(|_| "settings lock poisoned".to_string())
     }
 
@@ -816,7 +822,11 @@ impl DesktopState {
         }
 
         let has_token = self.token_store.has_token().unwrap_or(false);
-        Ok((sanitized.with_has_sync_token(has_token), hotkey_changed))
+        let has_lan_secret = self.token_store.has_lan_secret().unwrap_or(false);
+        Ok((
+            sanitized.with_secret_flags(has_token, has_lan_secret),
+            hotkey_changed,
+        ))
     }
 
     /// Returns live sync status DTO.
@@ -824,13 +834,23 @@ impl DesktopState {
         self.sync_manager.status()
     }
 
-    /// Validates and saves the relay Bearer token in OS Keychain, restarting sync if enabled.
+    /// Returns currently discovered and connected LAN P2P peers.
+    pub fn get_lan_peers(&self) -> Vec<LanPeerDto> {
+        self.sync_manager.lan_peers()
+    }
+
+    /// Validates and saves the relay Bearer token in OS Keychain, restarting Relay sync if active.
     pub async fn save_sync_token_async(
         &self,
         token: &str,
     ) -> Result<(SaveSyncTokenResponse, AppSettings, SyncStatusDto), String> {
         self.token_store.set_token(token)?;
-        let status = self.sync_manager.reconcile(true).await;
+        let force_restart = self
+            .settings
+            .read()
+            .map(|s| s.sync_mode == SyncMode::Relay)
+            .unwrap_or(true);
+        let status = self.sync_manager.reconcile(force_restart).await;
         let updated_settings = self.get_settings()?;
         Ok((
             SaveSyncTokenResponse {
@@ -841,16 +861,64 @@ impl DesktopState {
         ))
     }
 
-    /// Removes the relay Bearer token from OS Keychain and cleanly stops active sync.
+    /// Removes the relay Bearer token from OS Keychain and cleanly stops Relay sync if active.
     pub async fn clear_sync_token_async(
         &self,
     ) -> Result<(SaveSyncTokenResponse, AppSettings, SyncStatusDto), String> {
         self.token_store.delete_token()?;
-        let status = self.sync_manager.reconcile(true).await;
+        let force_restart = self
+            .settings
+            .read()
+            .map(|s| s.sync_mode == SyncMode::Relay)
+            .unwrap_or(true);
+        let status = self.sync_manager.reconcile(force_restart).await;
         let updated_settings = self.get_settings()?;
         Ok((
             SaveSyncTokenResponse {
                 has_sync_token: updated_settings.has_sync_token,
+            },
+            updated_settings,
+            status,
+        ))
+    }
+
+    /// Validates and saves the LAN P2P pairing secret in OS Keychain, restarting LAN sync if active.
+    pub async fn save_lan_secret_async(
+        &self,
+        secret: &str,
+    ) -> Result<(SaveLanSecretResponse, AppSettings, SyncStatusDto), String> {
+        self.token_store.set_lan_secret(secret)?;
+        let force_restart = self
+            .settings
+            .read()
+            .map(|s| s.sync_mode == SyncMode::LanP2p)
+            .unwrap_or(false);
+        let status = self.sync_manager.reconcile(force_restart).await;
+        let updated_settings = self.get_settings()?;
+        Ok((
+            SaveLanSecretResponse {
+                has_lan_secret: updated_settings.has_lan_secret,
+            },
+            updated_settings,
+            status,
+        ))
+    }
+
+    /// Removes the LAN P2P pairing secret from OS Keychain and cleanly stops LAN sync if active.
+    pub async fn clear_lan_secret_async(
+        &self,
+    ) -> Result<(SaveLanSecretResponse, AppSettings, SyncStatusDto), String> {
+        self.token_store.delete_lan_secret()?;
+        let force_restart = self
+            .settings
+            .read()
+            .map(|s| s.sync_mode == SyncMode::LanP2p)
+            .unwrap_or(false);
+        let status = self.sync_manager.reconcile(force_restart).await;
+        let updated_settings = self.get_settings()?;
+        Ok((
+            SaveLanSecretResponse {
+                has_lan_secret: updated_settings.has_lan_secret,
             },
             updated_settings,
             status,

@@ -11,7 +11,9 @@ use crate::state::{
     ExecutePaletteItemResponse, PaletteCategory, PaletteSearchResponse, PaletteTab,
     RefreshAppIndexResponse, TogglePinClipResponse,
 };
-use crate::sync_manager::{SaveSyncTokenResponse, SyncConnectionTestDto, SyncStatusDto};
+use crate::sync_manager::{
+    LanPeerDto, SaveLanSecretResponse, SaveSyncTokenResponse, SyncConnectionTestDto, SyncStatusDto,
+};
 
 /// Window label for the primary always-available Command Palette window.
 pub const PALETTE_WINDOW_LABEL: &str = "palette";
@@ -302,6 +304,34 @@ pub async fn test_sync_connection(
     Ok(state
         .test_sync_connection(&relay_url, token.as_deref())
         .await)
+}
+
+#[tauri::command]
+pub async fn save_lan_secret(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    secret: String,
+) -> Result<SaveLanSecretResponse, String> {
+    let (response, updated_settings, sync_status) = state.save_lan_secret_async(&secret).await?;
+    let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
+    let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
+    Ok(response)
+}
+
+#[tauri::command]
+pub async fn clear_lan_secret(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<SaveLanSecretResponse, String> {
+    let (response, updated_settings, sync_status) = state.clear_lan_secret_async().await?;
+    let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
+    let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
+    Ok(response)
+}
+
+#[tauri::command]
+pub fn get_lan_peers(state: State<'_, Arc<DesktopState>>) -> Result<Vec<LanPeerDto>, String> {
+    Ok(state.get_lan_peers())
 }
 
 #[tauri::command]

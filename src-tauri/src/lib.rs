@@ -262,6 +262,9 @@ pub fn run() {
             commands::save_sync_token,
             commands::clear_sync_token,
             commands::test_sync_connection,
+            commands::save_lan_secret,
+            commands::clear_lan_secret,
+            commands::get_lan_peers,
             commands::open_settings_window,
             commands::hide_palette_window,
         ])
