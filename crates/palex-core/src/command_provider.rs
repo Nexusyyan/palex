@@ -1,0 +1,92 @@
+//! Built-in command catalog matching the Phase 1 IPC contract.
+
+use serde::{Deserialize, Serialize};
+
+pub const CMD_SETTINGS: &str = "cmd:settings";
+pub const CMD_REFRESH_APPS: &str = "cmd:refresh_apps";
+pub const CMD_CLEAR_CLIPBOARD: &str = "cmd:clear_clipboard";
+pub const CMD_TOGGLE_THEME: &str = "cmd:toggle_theme";
+pub const CMD_QUIT: &str = "cmd:quit";
+
+/// Static built-in palette command metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinCommand {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub keywords: Vec<String>,
+}
+
+/// Returns the canonical list of Phase 1 built-in Palex commands.
+pub fn builtin_commands() -> Vec<BuiltinCommand> {
+    vec![
+        BuiltinCommand {
+            id: CMD_SETTINGS.to_string(),
+            title: "Open Settings".to_string(),
+            subtitle: "Configure theme, language, hotkey, and privacy".to_string(),
+            keywords: vec![
+                "preferences".to_string(),
+                "config".to_string(),
+                "theme".to_string(),
+                "language".to_string(),
+            ],
+        },
+        BuiltinCommand {
+            id: CMD_REFRESH_APPS.to_string(),
+            title: "Refresh Application Index".to_string(),
+            subtitle: "Rescan installed applications and icon cache".to_string(),
+            keywords: vec![
+                "reload".to_string(),
+                "rescan".to_string(),
+                "apps".to_string(),
+            ],
+        },
+        BuiltinCommand {
+            id: CMD_CLEAR_CLIPBOARD.to_string(),
+            title: "Clear Unpinned Clipboard History".to_string(),
+            subtitle: "Remove all unpinned local clipboard entries".to_string(),
+            keywords: vec![
+                "wipe".to_string(),
+                "reset".to_string(),
+                "history".to_string(),
+            ],
+        },
+        BuiltinCommand {
+            id: CMD_TOGGLE_THEME.to_string(),
+            title: "Toggle Light / Dark Theme".to_string(),
+            subtitle: "Switch between Warm Paper Light and Dark appearance".to_string(),
+            keywords: vec![
+                "appearance".to_string(),
+                "dark".to_string(),
+                "light".to_string(),
+            ],
+        },
+        BuiltinCommand {
+            id: CMD_QUIT.to_string(),
+            title: "Quit Palex".to_string(),
+            subtitle: "Exit Palex desktop launcher".to_string(),
+            keywords: vec!["exit".to_string(), "close".to_string()],
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exposes_all_phase1_builtin_command_ids() {
+        let cmds = builtin_commands();
+        let ids: Vec<&str> = cmds.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                CMD_SETTINGS,
+                CMD_REFRESH_APPS,
+                CMD_CLEAR_CLIPBOARD,
+                CMD_TOGGLE_THEME,
+                CMD_QUIT,
+            ]
+        );
+    }
+}
