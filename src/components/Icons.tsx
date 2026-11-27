@@ -301,3 +301,42 @@ export function KeyIcon(props: IconProps) {
     </BaseSvg>
   );
 }
+
+export function LanMeshIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <rect width="7" height="5" x="2.5" y="4" rx="1.2" />
+      <rect width="7" height="5" x="14.5" y="4" rx="1.2" />
+      <rect width="7" height="5" x="8.5" y="15" rx="1.2" />
+      <path d="M6 9v2.2a1.3 1.3 0 0 0 1.3 1.3h9.4a1.3 1.3 0 0 0 1.3-1.3V9" />
+      <path d="M12 12.5V15" />
+    </BaseSvg>
+  );
+}
+
+export function EyeIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z" />
+      <circle cx="12" cy="12" r="2.7" />
+    </BaseSvg>
+  );
+}
+
+export function EyeOffIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M9.9 6.3A9.6 9.6 0 0 1 12 6c6 0 9.5 6 9.5 6a16.8 16.8 0 0 1-3.2 3.8" />
+      <path d="M6.4 8.2C4 9.7 2.5 12 2.5 12s3.5 6 9.5 6c1.5 0 2.9-.3 4.1-.9" />
+      <path d="m3.5 3.5 17 17" />
+    </BaseSvg>
+  );
+}
+
+export function SparkleIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M12 3.5 14 9l5.5 2L14 13l-2 5.5L10 13l-5.5-2L10 9l2-5.5Z" />
+    </BaseSvg>
+  );
+}
