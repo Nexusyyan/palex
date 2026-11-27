@@ -2,6 +2,7 @@
 
 pub mod autostart;
 pub mod commands;
+pub mod provider_hub;
 pub mod settings;
 pub mod state;
 pub mod sync_manager;
@@ -16,6 +17,7 @@ use palex_clipboard::{
     ClipboardConfig, ClipboardService, ClipboardWatcher, DEFAULT_POLL_INTERVAL, PrivacyPolicy,
 };
 use palex_core::{FrecencyStore, IconCache, IconCacheConfig, LauncherEngine};
+use palex_plugin_api::{SearchPatchEvent, TaskStreamEvent};
 use serde::Deserialize;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -24,8 +26,9 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
 
 use crate::commands::{
-    EVENT_CLIPBOARD_UPDATED, EVENT_SETTINGS_UPDATED, EVENT_SYNC_STATUS, PALETTE_WINDOW_LABEL,
-    hide_palette, open_or_focus_settings, register_global_hotkey, toggle_palette_window,
+    EVENT_CLIPBOARD_UPDATED, EVENT_SEARCH_PATCH, EVENT_SETTINGS_UPDATED, EVENT_SYNC_STATUS,
+    EVENT_TASK_STREAM, PALETTE_WINDOW_LABEL, hide_palette, open_or_focus_settings,
+    register_global_hotkey, toggle_palette_window,
 };
 use crate::settings::{AppSettings, load_settings, save_settings};
 use crate::state::DesktopState;
@@ -47,6 +50,14 @@ impl DesktopEventSink for TauriEventSink {
 
     fn emit_sync_status(&self, status: &SyncStatusDto) {
         let _ = self.app.emit(EVENT_SYNC_STATUS, status);
+    }
+
+    fn emit_search_patch(&self, patch: &SearchPatchEvent) {
+        let _ = self.app.emit(EVENT_SEARCH_PATCH, patch);
+    }
+
+    fn emit_task_stream(&self, event: &TaskStreamEvent) {
+        let _ = self.app.emit(EVENT_TASK_STREAM, event);
     }
 }
 
@@ -221,17 +232,29 @@ pub fn run() {
 
             let token_store = Arc::new(KeyringTokenStore::from_env());
             let sync_state_path = data_dir.join("sync-state.json");
-            let desktop_state = Arc::new(DesktopState::with_sync(
+            let plugins_dir = data_dir.join("plugins");
+            let desktop_state = Arc::new(DesktopState::with_paths(
                 launcher,
                 Arc::clone(&clipboard),
                 loaded_settings.clone(),
                 settings_path,
                 sync_state_path,
+                Some(cache_dir.clone()),
+                plugins_dir,
                 token_store,
             ));
             desktop_state.set_event_sink(Arc::new(TauriEventSink {
                 app: app.handle().clone(),
             }));
+
+            // Best-effort startup reconciliation of OS Launch-at-Login registration
+            // (automatically a clean no-op when `PALEX_DATA_DIR` is set in tests).
+            if let Err(err) = autostart::sync_launch_at_login(loaded_settings.launch_at_login) {
+                eprintln!("[palex] warning: failed to reconcile launch_at_login: {err}");
+            }
+
+            // Discover Tier 2 external plugin manifests without spawning any subprocesses.
+            desktop_state.start_providers_discovery();
 
             // Start low-power clipboard watcher (< 1.5 idle wakeups/s at 750ms interval).
             let watcher_state = Arc::clone(&desktop_state);
@@ -284,6 +307,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::search_palette,
             commands::execute_palette_item,
+            commands::cancel_stream_task,
+            commands::list_extensions,
+            commands::refresh_extensions,
+            commands::save_provider_secret,
+            commands::clear_provider_secret,
+            commands::test_file_search_backend,
+            commands::refresh_currency_rates,
             commands::toggle_pin_clip,
             commands::delete_clip,
             commands::clear_unpinned_clips,
