@@ -556,16 +556,26 @@ export function CommandPalette({
     return null;
   };
 
+  const syncMode = syncStatus.mode ?? "relay";
+  const isLanListening = syncMode === "lan_p2p" && syncStatus.state === "connecting";
+
   const syncFooterLabel = (() => {
     switch (syncStatus.state) {
       case "connected":
-        return t("sync.connected");
+        if (syncMode === "lan_p2p") {
+          return syncStatus.connectedPeers === 1
+            ? t("sync.footerLanPeerOne")
+            : t("sync.footerLanPeers", { count: syncStatus.connectedPeers });
+        }
+        return t("sync.footerRelaySynced");
       case "connecting":
-        return t("sync.connecting");
+        return syncMode === "lan_p2p"
+          ? t("sync.footerLanListening")
+          : t("sync.connecting");
       case "reconnecting":
         return t("sync.reconnecting");
       case "auth_error":
-        return t("sync.authError");
+        return t("sync.footerAuthError");
       case "disabled":
       default:
         return t("palette.status.localReady");
@@ -577,6 +587,9 @@ export function CommandPalette({
       case "connected":
         return "palex-status-dot palex-status-dot--connected";
       case "connecting":
+        return isLanListening
+          ? "palex-status-dot palex-status-dot--listening"
+          : "palex-status-dot palex-status-dot--warn";
       case "reconnecting":
         return "palex-status-dot palex-status-dot--warn";
       case "auth_error":
@@ -586,6 +599,8 @@ export function CommandPalette({
         return "palex-status-dot palex-status-dot--muted";
     }
   })();
+
+  const syncBtnModifier = isLanListening ? "listening" : syncStatus.state;
 
   return (
     <main
@@ -845,14 +860,15 @@ export function CommandPalette({
           <div className="palex-footer-left">
             <button
               type="button"
-              className={`palex-footer-sync-btn palex-footer-sync-btn--${syncStatus.state}`}
+              className={`palex-footer-sync-btn palex-footer-sync-btn--${syncBtnModifier}`}
               title={t("sync.openSettings")}
               aria-label={t("sync.openSettings")}
               onClick={() => onOpenSettings("sync")}
             >
               <span className={syncDotClass} aria-hidden="true" />
-              <span className="palex-footer-status">{syncFooterLabel}</span>
+              <span className="palex-footer-status ui-tabular">{syncFooterLabel}</span>
               {syncStatus.state === "connected" &&
+                syncMode === "relay" &&
                 typeof syncStatus.latencyMs === "number" && (
                   <span className="palex-footer-latency ui-tabular">
                     {t("sync.latency", { ms: syncStatus.latencyMs })}
