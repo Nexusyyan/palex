@@ -566,29 +566,29 @@ const MOCK_FILES: MockFileEntry[] = [
 
 const MOCK_SSH_HOSTS: MockSshHostEntry[] = [
   {
-    alias: "homelab-r3s",
-    hostName: "100.64.10.2",
+    alias: "dev-gateway",
+    hostName: "198.51.100.2",
     user: "root",
     port: 22,
-    note: "OpenWrt edge router on NetBird mesh",
+    note: "Staging edge gateway",
   },
   {
-    alias: "oracle-arm",
-    hostName: "100.64.10.8",
+    alias: "relay-arm",
+    hostName: "198.51.100.8",
     user: "ubuntu",
     port: 2222,
     note: "Private palex-relay host (ARM64)",
   },
   {
     alias: "workstation-win",
-    hostName: "192.168.1.42",
+    hostName: "198.51.100.42",
     user: "studio",
     port: 22,
     note: "Windows desktop build workstation",
   },
   {
     alias: "prod-eu-01",
-    hostName: "10.24.0.14",
+    hostName: "203.0.113.14",
     user: "deploy",
     port: 22,
     note: "Staging release mirror",

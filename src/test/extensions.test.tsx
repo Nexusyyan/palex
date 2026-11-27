@@ -41,7 +41,7 @@ describe("Palex Extensible Providers & Detail Pane UI", () => {
     await user.type(input, "ssh ");
     const sshPill = await screen.findByTestId("palex-scope-pill");
     expect(sshPill).toHaveTextContent("SSH");
-    expect(await screen.findByText("homelab-r3s")).toBeInTheDocument();
+    expect(await screen.findByText("dev-gateway")).toBeInTheDocument();
     await user.click(within(sshPill).getByRole("button", { name: "Exit scope" }));
     await waitFor(() => {
       expect(screen.queryByTestId("palex-scope-pill")).not.toBeInTheDocument();

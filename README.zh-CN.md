@@ -2,7 +2,7 @@
 
 # Palex
 
-低内存、低唤醒的跨平台命令面板启动器与跨设备剪贴板同步工具，覆盖 macOS、Windows 与 iOS 快捷指令。
+低内存、低唤醒的跨平台命令面板启动器、可扩展日常工具中枢与跨设备剪贴板同步工具，覆盖 macOS、Windows 与 iOS 快捷指令。
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [设计系统](./DESIGN.md)
 
@@ -46,10 +46,24 @@ Get-Content .\SHA256SUMS.txt
 
 ## 核心特性
 
-- **极速本地启动器、内联计算器与 64px 磁盘图标缓存**
-  - 统一 Rust Workspace 架构，无 JVM、无常驻 Node/Python 插件宿主。
-  - 基于 `nucleo-matcher` 的亚毫秒模糊搜索与频率/近期度（Frecency）排序，内置快捷指令与内联数学表达式求值。
-  - 纯 Rust `.icns`/PNG 图标提取与缩放，严格落盘为 `<= 64px` PNG 缓存（默认上限 512 项 / 16 MiB），不在内存中滞留未压缩大图。
+- **极速本地启动器、渐进式 Provider 中枢与 64px 磁盘图标缓存**
+  - 统一 10 个 crate 的 Rust Workspace 架构，无 JVM、无常驻 Node/Python 插件宿主、无常驻内存全盘文件索引。
+  - 两阶段渐进式搜索：本地结果亚毫秒返回，异步 Provider 通过 `palex://search-patch` 流式补齐，支持单调 `queryId` 取消与作用域前缀胶囊（`f `、`tr `、`> `、`ssh ` 等）。
+  - 基于 `nucleo-matcher` 的模糊匹配与 Frecency 排序，配备统一右侧详情预览面板（`PaletteDetailPane`）；纯 Rust `.icns`/PNG 与 Win32 `SHGetFileInfoW` 图标缩放严格落盘为 `<= 64px` 应用及扩展名缓存（默认上限 512 项 / 16 MiB），不在内存中滞留未压缩大图。
+- **Tier 1 内置日常 Provider（`palex-files` 与 `palex-tools`）**
+  - **跨平台文件搜索（`f ` / `file ` + 可选全局混排）**：
+    - **Windows**：通过纯 Rust `everything-ipc` 直连 voidtools Everything 1.5（`Named Pipe`）与 Everything 1.4（`WM_COPYDATA`）IPC，未运行 Everything 时自动退回有界浅层目录扫描。
+    - **macOS**：异步调用系统 Spotlight（`mdfind`），输入变化或取消时立即终止子进程。
+    - 支持多动作快捷操作（`Enter` 打开、`Shift+Enter` 在访达/资源管理器中显示、`Cmd/Ctrl+C` 复制路径、`Alt+Enter` 在终端打开）以及右侧文件元数据预览。
+  - **智能求值（Smart Eval）**：统一内联求值卡片，覆盖四则运算、离线优先汇率换算（内置 30+ 常用货币基准表 + 12 小时 SQLite `KvCache` 过期后台刷新）、单位换算（数据容量、长度、重量、温度、CSS）、时间戳/时区转换、进制转换（`0x` / `0b` / `0o`）以及色板预览（`#hex`、`rgb()`、`hsl()`）。
+  - **网页快捷搜索（Web Quicklinks）**：支持可自定义的 `{query}` URL 模板（默认内置 `g`、`gh`、`ddg`、`wiki`、`mdn`、`crates`、`yt`，可在 **设置 -> 扩展与插件** 自由增删），带 URL 编码与 Frecency 排序。
+  - **快捷终端与 SSH 配置（`> ` / `$ `、`ssh `）**：严格采用 `OnSubmitOnly` 策略（输入过程绝不自动执行命令），内置危险命令分类与内联两步确认保护（如 `rm -rf`、`mkfs`、`dd`、管道直连 shell 等），支持右侧面板有界流式输出（`Shift+Enter` 可在外部终端运行）；`ssh ` 自动解析 `~/.ssh/config`（基于文件 mtime 缓存）并一键唤起终端连接。
+  - **双模翻译（`tr ` / `fy `）**：默认隐私优先的显式前缀触发（`ambient = false`，绝不将普通本地查询意外外发），开箱即用内置免密钥 MyMemory 免费通道，也支持在设置中切换 OpenAI 兼容接口（含本地 Ollama）或 DeepL Free/Pro，API Key 独立保存在系统钥匙串中，并提供 7 天 SQLite 本地缓存。
+  - **系统操作（System Actions）**：支持锁屏、休眠、清空废纸篓/回收站（两步高危确认）、切换系统深浅色外观、复制本机局域网 IP（零外发数据包）以及重启访达/资源管理器。
+  - **开发者与文本工具（Dev & Text Utilities）**：100% 离线运行 `uuid`（v4/v7）、`b64`、`url`、`jwt`（解码 Header/Payload 并检查 `exp` 过期状态）、`sha256`、`json` 格式化/压缩以及隐私安全密码生成器 `pw`（CSPRNG 随机生成并以 `record_history = false` 隐秘复制，绝不进入剪贴板历史与同步），无内联参数时自动回退读取最新剪贴板文本。
+- **Tier 2 外部进程插件引擎（`palex-plugins`）**
+  - 按深度 1 扫描 `<data_dir>/plugins/<id>/manifest.json`（上限 64 个，严格限制入口相对路径防止目录穿越，`apiVersion: 1`），**启动阶段零子进程**。
+  - 基于 stdio 的 NDJSON JSON-RPC 2.0 协议（`initialize`、`query`、`cancel`、`execute`、`shutdown`），首次命中时懒启动，空闲超过 `idleTimeoutMs` 自动回收（静默状态 `0 MB` 内存 / `0` 唤醒），内置连续 3 次故障熔断保护，并可在 **设置 -> 扩展与插件** 自动渲染 `settingsSchema` 表单。
 - **低功耗、隐私优先剪贴板引擎**
   - 轻量后台监听（`750 ms` O(1) 系统变更计数检测，空闲唤醒 `< 1.5 次/秒`），macOS Objective-C FFI 调用均严格包裹在 `objc2::rc::autoreleasepool` 中防止内存泄漏。
   - 在存储与同步前严格遵守系统隐私标记（`org.nspasteboard.ConcealedType`、`org.nspasteboard.TransientType`、`CanIncludeInClipboardHistory`、`ExcludeClipboardContentFromMonitorProcessing`）与可自定义密码管理器黑名单。
@@ -57,9 +71,53 @@ Get-Content .\SHA256SUMS.txt
 - **双模跨设备同步：私有中继 & 加密局域网直连（LAN P2P）**
   - **私有中继模式（Private Relay）**：通过 WebSocket + HTTP 连接自托管 `palex-relay`（部署于私有组网 VPN 与 TLS 之后），支持单调 `last_seq` 离线游标补齐、图片原图按需懒加载，并原生兼容 iOS 快捷指令。
   - **加密局域网直连（Encrypted LAN P2P）**：无需服务器即可在同局域网设备间直接同步——采用两轮 HKDF-SHA256 + HMAC-SHA256 双向认证握手与 ChaCha20-Poly1305 AEAD 加密 TCP 帧传输（默认端口 `48787`），低功耗 UDP 组播仅广播 HMAC 群组指纹（`239.255.77.88:48788`，绝不广播明文密钥），支持手动添加 `host:port` 对端及分片加密图片懒加载与增量 SHA-256 校验。
-  - **系统钥匙串凭据隔离**：中继 Bearer 令牌与局域网配对密钥分别独立安全存储在 macOS 钥匙串或 Windows 凭据管理器（`keyring`）中，绝不写入 `settings.json`，双模实时切换时互不覆盖。
-- **暖纸工作室双主题界面**
+  - **系统钥匙串凭据隔离**：中继 Bearer 令牌、局域网配对密钥与翻译/插件 API Key 均分别独立安全存储在 macOS 钥匙串或 Windows 凭据管理器（`keyring`）中，绝不写入 `settings.json`，双模实时切换时互不覆盖。
+- **原生系统集成与暖纸工作室双主题界面**
+  - 原生 **开机自启（Launch at Login）**：macOS 原子写入/清理 `~/Library/LaunchAgents/io.github.nexusyyan.palex.plist`，Windows 维护 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（检测到 `PALEX_DATA_DIR` 时自动隔离跳过，不污染宿主自启项）。
   - 严格锁定 `04-notion-arc-warm` 视觉体系（详见 `DESIGN.md`），提供暖纸浅色与暖炭深色双主题、9 组柔和低饱和标签配色、中英双语切换；设置窗口按需惰性创建、关闭即彻底销毁 WebView 回收内存。
+
+---
+
+## 常用前缀与快捷触发
+
+| 触发前缀 / 语法 | 所属 Provider | 示例 | 说明 |
+| --- | --- | --- | --- |
+| `f <关键词>` / `file <关键词>` | 文件搜索 | `f quarterly` | Windows 使用 Everything 1.5/1.4 IPC，macOS 使用 Spotlight；支持可选全局混排 |
+| *（直接输入）* | 智能求值 | `100 usd to cny`、`256 MiB to MB`、`now`、`#cf4529` | 高亮卡片即时展示；汇率采用内置基准表 + 12 小时缓存后台刷新 |
+| `g` / `gh` / `mdn` / `crates` ... | 网页快捷搜索 | `gh tauri v2` | 可在 **设置 -> 扩展与插件** 自定义 `{query}` URL 模板 |
+| `> <命令>` / `$ <命令>` | 快捷终端 | `> git status` | `OnSubmitOnly` 模式；危险命令两步确认；支持面板内联流式输出 |
+| `ssh <别名>` | SSH 配置 | `ssh prod` | 解析 `~/.ssh/config`（mtime 缓存），回车直接在外部终端连接 |
+| `tr <文本>` / `fy <文本>` | 双模翻译 | `tr ->ja hello world` | 显式前缀防误传（`ambient = false`）；支持免费 / OpenAI 兼容 / DeepL |
+| `uuid`、`b64`、`url`、`jwt`、`sha256`、`json`、`pw` | 开发者与文本工具 | `jwt`、`pw 24` | 100% 离线；无参数时自动取剪贴板文本；`pw` 隐秘复制不留历史 |
+
+---
+
+## 外部进程插件（Tier 2）
+
+在 `<data_dir>/plugins/<id>/` 目录下放置 `manifest.json` 及可执行脚本/二进制程序，随后在 **设置 -> 扩展与插件** 中点击 **重新加载** 即可发现：
+
+```json
+{
+  "id": "demo-ext",
+  "name": "Demo Plugin",
+  "description": "Lazy-spawned stdio JSON-RPC helper",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "entry": "./plugin.py",
+  "args": ["--stdio"],
+  "platforms": ["macos", "windows"],
+  "triggers": [{ "prefix": ["demo"] }],
+  "policy": { "debounced": { "ms": 150 } },
+  "timeoutMs": 1500,
+  "idleTimeoutMs": 30000,
+  "permissions": [],
+  "settingsSchema": [
+    { "key": "mode", "label": "Mode", "kind": "string", "defaultValue": "fast" }
+  ]
+}
+```
+
+外部插件在应用启动阶段不会拉起任何子进程，仅在首次匹配查询时按需启动，通过 `stdin`/`stdout` 传输换行分隔的 JSON-RPC 2.0 消息（`initialize`、`query`、`cancel`、`execute`、`shutdown`），空闲超过 `idleTimeoutMs` 后自动回收进程。
 
 ---
 
@@ -75,13 +133,17 @@ palex/
 │   └── social-preview.png      # 1280x640 预览图
 ├── crates/
 │   ├── palex-protocol/         # 同步协议类型（ClipItem）、校验与 EchoGuard 防回环
-│   ├── palex-core/             # 启动器引擎、nucleo 模糊排序、计算器、64px 图标缓存
+│   ├── palex-plugin-api/       # SearchProvider/HostContext 契约、DetailView/HostEffect DTO、KvCache 与 RPC 协议
+│   ├── palex-plugins/          # Tier 2 清单发现、懒启动 stdio JSON-RPC 运行时与空闲进程回收
+│   ├── palex-core/             # 启动器引擎、nucleo 模糊排序、系统打开/定位/终端工具与 64px 图标缓存
+│   ├── palex-files/            # 跨平台文件搜索（Win Everything 1.4/1.5 IPC + 兜底扫描，macOS Spotlight）
+│   ├── palex-tools/            # SmartEval、Quicklinks、QuickShell+SSH、Translator、SystemActions 与 DevUtils
 │   ├── palex-clipboard/        # 剪贴板监听、隐私过滤、SQLite WAL 与大对象/缩略图 LRU
 │   ├── palex-sync/             # 中继 WebSocket 客户端与加密 LAN P2P 发现/传输引擎
 │   └── palex-relay/            # 独立 axum + SQLite 私有中继服务端二进制
-├── src-tauri/                  # Tauri v2 桌面宿主、托盘、全局快捷键、钥匙串与便携模式
-├── src/                        # React + TypeScript 界面、tokens.css、EN/zh-CN 语言包
-├── Cargo.toml                  # 统一根目录 Cargo Workspace
+├── src-tauri/                  # Tauri v2 桌面宿主、ProviderHub、开机自启、钥匙串、托盘与便携模式
+├── src/                        # React + TypeScript 界面、PaletteDetailPane、扩展设置、tokens.css、EN/zh-CN
+├── Cargo.toml                  # 统一根目录 Cargo Workspace（10 个 crate）
 ├── DESIGN.md                   # 双主题设计系统规范
 └── package.json                # 前端脚本与 Tauri CLI
 ```
