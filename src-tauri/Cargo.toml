@@ -1,0 +1,27 @@
+[package]
+name = "palex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Palex low-memory cross-platform command palette launcher and clipboard utility"
+
+[lib]
+name = "palex_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+palex-clipboard = { path = "../crates/palex-clipboard" }
+palex-core = { path = "../crates/palex-core" }
+palex-protocol = { path = "../crates/palex-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["macos-private-api", "protocol-asset", "tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+
+[dev-dependencies]
+tempfile = "3"

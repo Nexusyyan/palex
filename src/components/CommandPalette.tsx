@@ -141,6 +141,11 @@ export function CommandPalette({
 
   useEffect(() => {
     inputRef.current?.focus();
+    const handleWindowFocus = () => {
+      inputRef.current?.focus();
+    };
+    window.addEventListener("focus", handleWindowFocus);
+    return () => window.removeEventListener("focus", handleWindowFocus);
   }, []);
 
   useEffect(() => {
@@ -592,7 +597,7 @@ export function CommandPalette({
           )}
         </header>
 
-        <div className="palex-tabs-bar">
+        <div className="palex-tabs-bar" data-tauri-drag-region>
           <div
             className="palex-tabs-list"
             role="tablist"
@@ -800,7 +805,7 @@ export function CommandPalette({
           )}
         </div>
 
-        <footer className="palex-footer">
+        <footer className="palex-footer" data-tauri-drag-region>
           <div className="palex-footer-left">
             <span className="palex-status-dot" aria-hidden="true" />
             <span className="palex-footer-status">{t("palette.status.localReady")}</span>

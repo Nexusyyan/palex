@@ -6,6 +6,7 @@ members = [
     "crates/palex-clipboard",
     "crates/palex-sync",
     "crates/palex-relay",
+    "src-tauri",
 ]
 
 [workspace.package]

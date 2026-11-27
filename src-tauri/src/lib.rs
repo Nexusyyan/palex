@@ -1,0 +1,243 @@
+//! Palex Tauri v2 desktop host library wiring `palex-core`, `palex-clipboard`, and the React UI.
+
+pub mod commands;
+pub mod settings;
+pub mod state;
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+
+use palex_clipboard::{
+    ClipboardConfig, ClipboardService, ClipboardWatcher, DEFAULT_POLL_INTERVAL, PrivacyPolicy,
+};
+use palex_core::{FrecencyStore, IconCache, IconCacheConfig, LauncherEngine};
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri_plugin_global_shortcut::ShortcutState;
+
+use crate::commands::{
+    EVENT_CLIPBOARD_UPDATED, PALETTE_WINDOW_LABEL, hide_palette, open_or_focus_settings,
+    register_global_hotkey, show_palette_window, toggle_palette_window,
+};
+use crate::settings::load_settings;
+use crate::state::DesktopState;
+
+fn resolve_device_id() -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME", "HOST"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "mac-local".to_string()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "win-local".to_string()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "desktop-local".to_string()
+    }
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let toggle_item = MenuItem::with_id(app, "tray_toggle", "Toggle Palex", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "tray_settings", "Settings...", true, None::<&str>)?;
+    let refresh_item =
+        MenuItem::with_id(app, "tray_refresh", "Refresh App Index", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "Quit Palex", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &toggle_item,
+            &settings_item,
+            &refresh_item,
+            &separator,
+            &quit_item,
+        ],
+    )?;
+
+    let icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
+    let mut builder = TrayIconBuilder::with_id("palex-tray")
+        .icon(icon)
+        .tooltip("Palex")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray_toggle" => toggle_palette_window(app),
+            "tray_settings" => {
+                hide_palette(app);
+                if let Err(err) = open_or_focus_settings(app) {
+                    eprintln!("[palex] warning: {err}");
+                }
+            }
+            "tray_refresh" => {
+                let app_handle = app.clone();
+                let state = Arc::clone(app.state::<Arc<DesktopState>>().inner());
+                let _ = thread::Builder::new()
+                    .name("palex-tray-refresh".to_string())
+                    .spawn(move || {
+                        if state.refresh_app_index().is_ok() {
+                            let _ = app_handle.emit(EVENT_CLIPBOARD_UPDATED, ());
+                        }
+                    });
+            }
+            "tray_quit" => {
+                let state = app.state::<Arc<DesktopState>>();
+                state.stop_watcher();
+                app.exit(0);
+            }
+            _ => {}
+        });
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.icon_as_template(true);
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
+/// Boots the Palex desktop runtime, IPC commands, system tray, hotkey, and background watcher.
+pub fn run() {
+    let app = tauri::Builder::default()
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        toggle_palette_window(app);
+                    }
+                })
+                .build(),
+        )
+        .setup(|app| {
+            let data_dir: PathBuf = app
+                .path()
+                .app_data_dir()
+                .map_err(|err| format!("failed to resolve app data dir: {err}"))?;
+            let cache_dir: PathBuf = app
+                .path()
+                .app_cache_dir()
+                .unwrap_or_else(|_| data_dir.join("cache"));
+
+            fs::create_dir_all(&data_dir)?;
+            fs::create_dir_all(&cache_dir)?;
+
+            let settings_path = data_dir.join("settings.json");
+            let loaded_settings = load_settings(&settings_path);
+
+            let icon_cache = IconCache::new(IconCacheConfig::new(cache_dir.join("icons"))).ok();
+            let frecency = FrecencyStore::load_or_default(data_dir.join("frecency.json"))
+                .unwrap_or_else(|_| FrecencyStore::new_in_memory());
+            let launcher = LauncherEngine::new(icon_cache, frecency);
+
+            let mut clip_config =
+                ClipboardConfig::new(data_dir.join("clipboard"), resolve_device_id());
+            clip_config.poll_interval = DEFAULT_POLL_INTERVAL;
+            clip_config.max_unpinned_items = loaded_settings.max_clipboard_items;
+            clip_config.retention_days = loaded_settings.clipboard_retention_days;
+            clip_config.privacy =
+                PrivacyPolicy::with_exact_denylist(loaded_settings.denylist_apps.iter().cloned());
+
+            let clipboard = Arc::new(
+                ClipboardService::with_default_backend(clip_config)
+                    .map_err(|err| format!("failed to initialize clipboard service: {err}"))?,
+            );
+            // Seed change token so pre-existing clipboard contents are not captured unexpectedly.
+            let _ = clipboard.seed_change_token();
+
+            let desktop_state = Arc::new(DesktopState::new(
+                launcher,
+                Arc::clone(&clipboard),
+                loaded_settings.clone(),
+                settings_path,
+            ));
+
+            // Start low-power clipboard watcher (< 1.5 idle wakeups/s at 750ms interval).
+            let watcher_app_handle = app.handle().clone();
+            match ClipboardWatcher::start(
+                Arc::clone(&clipboard),
+                DEFAULT_POLL_INTERVAL,
+                move |_item| {
+                    let _ = watcher_app_handle.emit(EVENT_CLIPBOARD_UPDATED, ());
+                },
+            ) {
+                Ok(watcher) => desktop_state.attach_watcher(watcher),
+                Err(err) => eprintln!("[palex] warning: failed to start clipboard watcher: {err}"),
+            }
+
+            // Register global shortcut without crashing on conflicts.
+            if let Err(err) = register_global_hotkey(app.handle(), &loaded_settings.hotkey) {
+                eprintln!("[palex] warning: {err}");
+            }
+
+            // Keep primary palette window hidden instead of destroyed on OS close requests.
+            if let Some(palette_window) = app.get_webview_window(PALETTE_WINDOW_LABEL) {
+                let win = palette_window.clone();
+                palette_window.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = win.hide();
+                    }
+                });
+            }
+
+            // Run initial app scan on a background thread so first paint is immediate.
+            let scan_state = Arc::clone(&desktop_state);
+            let scan_handle = app.handle().clone();
+            let _ = thread::Builder::new()
+                .name("palex-initial-app-scan".to_string())
+                .spawn(move || {
+                    if scan_state.refresh_app_index().is_ok() {
+                        let _ = scan_handle.emit(EVENT_CLIPBOARD_UPDATED, ());
+                    }
+                });
+
+            app.manage(desktop_state);
+            setup_tray(app)?;
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::search_palette,
+            commands::execute_palette_item,
+            commands::toggle_pin_clip,
+            commands::delete_clip,
+            commands::clear_unpinned_clips,
+            commands::refresh_app_index,
+            commands::get_settings,
+            commands::update_settings,
+            commands::open_settings_window,
+            commands::hide_palette_window,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Palex desktop host");
+
+    app.run(|app_handle, event| match event {
+        RunEvent::Exit => {
+            if let Some(state) = app_handle.try_state::<Arc<DesktopState>>() {
+                state.stop_watcher();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } if !has_visible_windows => {
+            show_palette_window(app_handle);
+        }
+        _ => {}
+    });
+}
