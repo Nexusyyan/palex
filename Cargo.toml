@@ -6,6 +6,7 @@ members = [
     "crates/palex-plugins",
     "crates/palex-core",
     "crates/palex-files",
+    "crates/palex-tools",
     "crates/palex-clipboard",
     "crates/palex-sync",
     "crates/palex-relay",
