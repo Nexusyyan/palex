@@ -92,7 +92,7 @@
     "emptyPinned": "暂无已置顶记录",
     "emptyPinnedHint": "按 Cmd+P 或点击剪贴板条目上的置顶按钮即可固定常用内容。",
     "hints": {
-      "open": "打开 / 粘贴",
+      "open": "打开",
       "copy": "复制",
       "pin": "置顶",
       "dismiss": "隐藏"

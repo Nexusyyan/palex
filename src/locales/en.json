@@ -92,7 +92,7 @@
     "emptyPinned": "No pinned clips yet",
     "emptyPinnedHint": "Press Cmd+P or click Pin on any clipboard item to keep it handy.",
     "hints": {
-      "open": "Open / Paste",
+      "open": "Open",
       "copy": "Copy",
       "pin": "Pin",
       "dismiss": "Dismiss"
