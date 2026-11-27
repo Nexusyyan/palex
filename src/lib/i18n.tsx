@@ -36,10 +36,15 @@ export function translate(
   const primary = resolvePath(LOCALES[locale], key);
   const template = primary ?? resolvePath(LOCALES.en, key) ?? key;
   if (!vars) return template;
-  return template.replace(/\{(\w+)\}/g, (_match, name: string) => {
-    const val = vars[name];
-    return val === undefined ? `{${name}}` : String(val);
-  });
+  return template.replace(
+    /\{\{(\w+)\}\}|\{(\w+)\}/g,
+    (match, doubleName?: string, singleName?: string) => {
+      const name = doubleName ?? singleName;
+      if (!name) return match;
+      const val = vars[name];
+      return val === undefined ? match : String(val);
+    },
+  );
 }
 
 export interface I18nContextValue {

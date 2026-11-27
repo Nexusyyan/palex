@@ -7,6 +7,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { useI18n } from "../lib/i18n";
+import { formatPrimaryShortcut, isMacPlatform } from "../lib/platform";
 import {
   deleteClip,
   executePaletteItem,
@@ -73,6 +74,9 @@ export function CommandPalette({
   onNotify,
 }: CommandPaletteProps) {
   const { t } = useI18n();
+  const isMac = isMacPlatform();
+  const copyShortcut = formatPrimaryShortcut("C", isMac);
+  const pinShortcut = formatPrimaryShortcut("P", isMac);
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState<PaletteTab>("all");
   const [items, setItems] = useState<PaletteResultItem[]>([]);
@@ -292,7 +296,7 @@ export function CommandPalette({
 
   useEffect(() => {
     const onGlobalKeyDown = (event: globalThis.KeyboardEvent) => {
-      const mod = event.metaKey || event.ctrlKey;
+      const mod = (event.metaKey || event.ctrlKey) && !event.altKey;
       if (mod && event.key === ",") {
         event.preventDefault();
         onOpenSettings();
@@ -315,7 +319,7 @@ export function CommandPalette({
   }, [onOpenSettings]);
 
   const handlePaletteKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const mod = event.metaKey || event.ctrlKey;
+    const mod = (event.metaKey || event.ctrlKey) && !event.altKey;
 
     if (event.key === "ArrowDown") {
       event.preventDefault();
@@ -360,7 +364,7 @@ export function CommandPalette({
       return;
     }
 
-    if (mod && event.key === "Backspace" && selectedClip) {
+    if (mod && (event.key === "Backspace" || event.key === "Delete") && selectedClip) {
       event.preventDefault();
       void handleDeleteClip(selectedClip.id);
       return;
@@ -531,7 +535,9 @@ export function CommandPalette({
             <PinIcon size={18} />
           </span>
           <p className="palex-state-title">{t("palette.emptyPinned")}</p>
-          <p className="palex-state-desc">{t("palette.emptyPinnedHint")}</p>
+          <p className="palex-state-desc">
+            {t("palette.emptyPinnedHint", { shortcut: pinShortcut })}
+          </p>
         </div>
       );
     }
@@ -890,12 +896,12 @@ export function CommandPalette({
                 <span>{t("palette.hints.open")}</span>
               </span>
               <span className="palex-hint">
-                <kbd className="palex-kbd">Cmd+C</kbd>
+                <kbd className="palex-kbd">{copyShortcut}</kbd>
                 <span>{t("palette.hints.copy")}</span>
               </span>
               {selectedClip && (
                 <span className="palex-hint">
-                  <kbd className="palex-kbd">Cmd+P</kbd>
+                  <kbd className="palex-kbd">{pinShortcut}</kbd>
                   <span>{t("palette.hints.pin")}</span>
                 </span>
               )}

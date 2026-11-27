@@ -90,7 +90,7 @@
     "emptyClipboard": "Clipboard history is empty",
     "emptyClipboardHint": "Copy text or an image on this device to see it appear here.",
     "emptyPinned": "No pinned clips yet",
-    "emptyPinnedHint": "Press Cmd+P or click Pin on any clipboard item to keep it handy.",
+    "emptyPinnedHint": "Press {{shortcut}} or click Pin on any clipboard item to keep it handy.",
     "hints": {
       "open": "Open",
       "copy": "Copy",
@@ -256,7 +256,7 @@
       "testingButton": "Testing...",
       "testConnected": "Connected | v{version} | {latency} ms | {devices} device(s)",
       "lanSecretTitle": "Pairing Key",
-      "lanSecretDesc": "Shared secret (min 8 chars) for encrypted LAN P2P handshake. Stored exclusively in OS Keychain.",
+      "lanSecretDesc": "Shared secret (min 8 chars) for encrypted LAN P2P handshake. Stored exclusively in OS Keychain / Credential Manager.",
       "lanSecretPlaceholder": "Enter pairing key (min 8 chars)...",
       "lanSecretMinLengthError": "Pairing key must be at least 8 characters.",
       "lanSecretGenerateButton": "Generate Key",

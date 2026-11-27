@@ -1,9 +1,45 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import zhCnMessages from "../locales/zh-CN.json";
 import { mockBackend } from "../lib/mockBackend";
+
+function withMockedPlatform(
+  platform: string,
+  userAgent: string,
+  run: () => Promise<void>,
+): Promise<void> {
+  const originalPlatform = Object.getOwnPropertyDescriptor(
+    window.navigator,
+    "platform",
+  );
+  const originalUserAgent = Object.getOwnPropertyDescriptor(
+    window.navigator,
+    "userAgent",
+  );
+  Object.defineProperty(window.navigator, "platform", {
+    configurable: true,
+    value: platform,
+  });
+  Object.defineProperty(window.navigator, "userAgent", {
+    configurable: true,
+    value: userAgent,
+  });
+
+  return run().finally(() => {
+    if (originalPlatform) {
+      Object.defineProperty(window.navigator, "platform", originalPlatform);
+    } else {
+      Reflect.deleteProperty(window.navigator, "platform");
+    }
+    if (originalUserAgent) {
+      Object.defineProperty(window.navigator, "userAgent", originalUserAgent);
+    } else {
+      Reflect.deleteProperty(window.navigator, "userAgent");
+    }
+  });
+}
 
 describe("Palex Phase 1 UI", () => {
   it("supports keyboard navigation and renders clipboard preview for selected clips", async () => {
@@ -528,5 +564,127 @@ describe("Palex Phase 1 UI", () => {
       });
     });
     expect(zhFooterPill).toHaveTextContent(zhCnMessages.sync.footerAuthError);
+  });
+
+  it("adapts shortcut hints and handles Windows Ctrl+C, Ctrl+P, Ctrl+Backspace, Ctrl+Delete, and Ctrl+, cleanly", async () => {
+    await withMockedPlatform(
+      "Win32",
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+      async () => {
+        const user = userEvent.setup();
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: { writeText },
+        });
+
+        const { container } = render(<App />);
+
+        await screen.findByRole("listbox");
+        const footer = container.querySelector(".palex-footer");
+        expect(footer).not.toBeNull();
+        expect(within(footer as HTMLElement).getByText("Ctrl+C")).toBeInTheDocument();
+        expect(within(footer as HTMLElement).getByText("Ctrl+P")).toBeInTheDocument();
+        expect(within(footer as HTMLElement).queryByText("Cmd+C")).not.toBeInTheDocument();
+        expect(within(footer as HTMLElement).queryByText("Cmd+P")).not.toBeInTheDocument();
+
+        const searchInput = screen.getByRole("combobox") as HTMLInputElement;
+
+        // Ctrl+C copies the selected clip when search input has no text selection.
+        fireEvent.keyDown(searchInput, { key: "c", ctrlKey: true });
+        await waitFor(() => {
+          expect(writeText).toHaveBeenCalledTimes(1);
+          expect(screen.getByText("Copied to clipboard")).toBeInTheDocument();
+        });
+
+        // Ctrl+C does NOT hijack native text copy when the user selects text inside the search input.
+        await user.type(searchInput, "clip");
+        searchInput.setSelectionRange(0, 4);
+        writeText.mockClear();
+        fireEvent.keyDown(searchInput, { key: "c", ctrlKey: true });
+        expect(writeText).not.toHaveBeenCalled();
+
+        await user.clear(searchInput);
+
+        // Switch to Pinned tab (2 pinned clips initially).
+        await user.click(screen.getByRole("tab", { name: /Pinned/i }));
+        await waitFor(() => {
+          expect(screen.getAllByRole("option")).toHaveLength(2);
+        });
+
+        // Ctrl+P unpins the first pinned clip.
+        fireEvent.keyDown(searchInput, { key: "p", ctrlKey: true });
+        expect(await screen.findByText("Unpinned clip")).toBeInTheDocument();
+        await waitFor(() => {
+          expect(screen.getAllByRole("option")).toHaveLength(1);
+        });
+
+        // Ctrl+Backspace deletes the remaining pinned clip, showing the Windows Ctrl+P empty hint.
+        fireEvent.keyDown(searchInput, { key: "Backspace", ctrlKey: true });
+        expect(await screen.findByText("Removed clipboard item")).toBeInTheDocument();
+        expect(
+          await screen.findByText(
+            "Press Ctrl+P or click Pin on any clipboard item to keep it handy.",
+          ),
+        ).toBeInTheDocument();
+
+        // Switch to Clipboard tab and verify Ctrl+Delete also deletes the selected clip.
+        await user.click(screen.getByRole("tab", { name: /Clipboard/i }));
+        await waitFor(() => {
+          expect(screen.getAllByRole("option")).toHaveLength(5);
+        });
+        fireEvent.keyDown(searchInput, { key: "Delete", ctrlKey: true });
+        await waitFor(() => {
+          expect(screen.getAllByRole("option")).toHaveLength(4);
+        });
+
+        // Ctrl+, opens Settings -> General and formats CmdOrCtrl+Shift+Space as Ctrl+Shift+Space.
+        fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+        expect(await screen.findByRole("heading", { name: "General" })).toBeInTheDocument();
+        expect(screen.getByText("Ctrl+Shift+Space")).toBeInTheDocument();
+      },
+    );
+  });
+
+  it("renders macOS Cmd+C, Cmd+P, Cmd+P empty pinned hint, and Cmd+Shift+Space hotkey badge on MacIntel", async () => {
+    await withMockedPlatform(
+      "MacIntel",
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      async () => {
+        const user = userEvent.setup();
+        const { container } = render(<App />);
+
+        await screen.findByRole("listbox");
+        const footer = container.querySelector(".palex-footer");
+        expect(footer).not.toBeNull();
+        expect(within(footer as HTMLElement).getByText("Cmd+C")).toBeInTheDocument();
+        expect(within(footer as HTMLElement).getByText("Cmd+P")).toBeInTheDocument();
+        expect(within(footer as HTMLElement).queryByText("Ctrl+C")).not.toBeInTheDocument();
+        expect(within(footer as HTMLElement).queryByText("Ctrl+P")).not.toBeInTheDocument();
+
+        const searchInput = screen.getByRole("combobox");
+        await user.click(screen.getByRole("tab", { name: /Pinned/i }));
+        await waitFor(() => {
+          expect(screen.getAllByRole("option")).toHaveLength(2);
+        });
+
+        // Cmd+P unpins both pinned clips to verify macOS empty pinned hint.
+        fireEvent.keyDown(searchInput, { key: "p", metaKey: true });
+        await waitFor(() => {
+          expect(screen.getAllByRole("option")).toHaveLength(1);
+        });
+        fireEvent.keyDown(searchInput, { key: "p", metaKey: true });
+        expect(
+          await screen.findByText(
+            "Press Cmd+P or click Pin on any clipboard item to keep it handy.",
+          ),
+        ).toBeInTheDocument();
+
+        // Cmd+, opens Settings -> General and formats CmdOrCtrl+Shift+Space as Cmd+Shift+Space.
+        fireEvent.keyDown(window, { key: ",", metaKey: true });
+        expect(await screen.findByRole("heading", { name: "General" })).toBeInTheDocument();
+        expect(screen.getByText("Cmd+Shift+Space")).toBeInTheDocument();
+      },
+    );
   });
 });

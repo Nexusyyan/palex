@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { NATIVE_LOCALE_LABELS, translate, useI18n } from "../lib/i18n";
+import { formatDisplayHotkey, isMacPlatform } from "../lib/platform";
 import {
   clearLanSecret,
   clearSyncToken,
@@ -745,7 +746,9 @@ export function SettingsView({
                     </span>
                   </div>
                   <div className="palex-field-control">
-                    <span className="palex-hotkey-badge">{settings.hotkey}</span>
+                    <span className="palex-hotkey-badge">
+                      {formatDisplayHotkey(settings.hotkey, isMacPlatform())}
+                    </span>
                   </div>
                 </div>
 
