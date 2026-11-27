@@ -1,0 +1,25 @@
+# Build outputs & caches
+target/
+dist/
+node_modules/
+.pnpm-store/
+
+# Portable mode & local runtime data
+palex-data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+.idea/
+.vscode/*.log

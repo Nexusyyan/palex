@@ -1,0 +1,40 @@
+{
+  "app": {
+    "name": "Palex",
+    "tagline": "Fast command palette and lightweight cross-device clipboard"
+  },
+  "palette": {
+    "searchPlaceholder": "Search apps, commands, or clipboard history...",
+    "tabs": {
+      "all": "All",
+      "apps": "Apps",
+      "clipboard": "Clipboard",
+      "pinned": "Pinned"
+    },
+    "empty": "No matching items",
+    "hints": {
+      "open": "Open / Paste",
+      "copy": "Copy",
+      "pin": "Pin",
+      "dismiss": "Dismiss"
+    }
+  },
+  "sync": {
+    "connected": "Synced",
+    "offline": "Offline",
+    "reconnecting": "Reconnecting..."
+  },
+  "settings": {
+    "title": "Settings",
+    "general": "General",
+    "clipboard": "Clipboard",
+    "sync": "Sync & Relay",
+    "appearance": "Appearance",
+    "language": "Language",
+    "theme": {
+      "light": "Light",
+      "dark": "Dark",
+      "system": "System"
+    }
+  }
+}
