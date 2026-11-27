@@ -1,0 +1,166 @@
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import type {
+  AppSettings,
+  ClearUnpinnedClipsResponse,
+  DeleteClipParams,
+  DeleteClipResponse,
+  ExecutePaletteItemParams,
+  ExecutePaletteItemResponse,
+  PaletteSearchResponse,
+  RefreshAppIndexResponse,
+  SearchPaletteParams,
+  TogglePinClipParams,
+  TogglePinClipResponse,
+  UpdateSettingsParams,
+} from "../types/ipc";
+import { mockBackend } from "./mockBackend";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function resolveIconSrc(iconPath?: string | null): string | null {
+  if (!iconPath) return null;
+  if (
+    iconPath.startsWith("data:") ||
+    iconPath.startsWith("http://") ||
+    iconPath.startsWith("https://") ||
+    iconPath.startsWith("blob:")
+  ) {
+    return iconPath;
+  }
+  if (isTauriRuntime()) {
+    try {
+      return convertFileSrc(iconPath);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export async function searchPalette(
+  params: SearchPaletteParams,
+): Promise<PaletteSearchResponse> {
+  if (isTauriRuntime()) {
+    return invoke<PaletteSearchResponse>("search_palette", {
+      query: params.query,
+      tab: params.tab,
+      limit: params.limit,
+    });
+  }
+  return mockBackend.searchPalette(params);
+}
+
+export async function executePaletteItem(
+  params: ExecutePaletteItemParams,
+): Promise<ExecutePaletteItemResponse> {
+  if (isTauriRuntime()) {
+    return invoke<ExecutePaletteItemResponse>("execute_palette_item", {
+      id: params.id,
+      category: params.category,
+      mode: params.mode,
+    });
+  }
+  return mockBackend.executePaletteItem(params);
+}
+
+export async function togglePinClip(
+  params: TogglePinClipParams,
+): Promise<TogglePinClipResponse> {
+  if (isTauriRuntime()) {
+    return invoke<TogglePinClipResponse>("toggle_pin_clip", {
+      id: params.id,
+    });
+  }
+  return mockBackend.togglePinClip(params);
+}
+
+export async function deleteClip(
+  params: DeleteClipParams,
+): Promise<DeleteClipResponse> {
+  if (isTauriRuntime()) {
+    return invoke<DeleteClipResponse>("delete_clip", {
+      id: params.id,
+    });
+  }
+  return mockBackend.deleteClip(params);
+}
+
+export async function clearUnpinnedClips(): Promise<ClearUnpinnedClipsResponse> {
+  if (isTauriRuntime()) {
+    return invoke<ClearUnpinnedClipsResponse>("clear_unpinned_clips", {});
+  }
+  return mockBackend.clearUnpinnedClips();
+}
+
+export async function refreshAppIndex(): Promise<RefreshAppIndexResponse> {
+  if (isTauriRuntime()) {
+    return invoke<RefreshAppIndexResponse>("refresh_app_index", {});
+  }
+  return mockBackend.refreshAppIndex();
+}
+
+export async function getSettings(): Promise<AppSettings> {
+  if (isTauriRuntime()) {
+    return invoke<AppSettings>("get_settings", {});
+  }
+  return mockBackend.getSettings();
+}
+
+export async function updateSettings(
+  params: UpdateSettingsParams,
+): Promise<AppSettings> {
+  if (isTauriRuntime()) {
+    return invoke<AppSettings>("update_settings", {
+      settings: params.settings,
+    });
+  }
+  return mockBackend.updateSettings(params);
+}
+
+export async function openSettingsWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("open_settings_window", {});
+  }
+}
+
+export async function hidePaletteWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("hide_palette_window", {});
+  }
+}
+
+export async function closeCurrentWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await getCurrentWindow().close();
+  }
+}
+
+export async function subscribeClipboardUpdated(
+  handler: () => void,
+): Promise<() => void> {
+  if (isTauriRuntime()) {
+    const unlisten = await listen("palex://clipboard-updated", () => {
+      handler();
+    });
+    return unlisten;
+  }
+  return mockBackend.onClipboardUpdated(handler);
+}
+
+export async function subscribeSettingsUpdated(
+  handler: (settings: AppSettings) => void,
+): Promise<() => void> {
+  if (isTauriRuntime()) {
+    const unlisten = await listen<AppSettings>("palex://settings-updated", (event) => {
+      if (event.payload) {
+        handler(event.payload);
+      }
+    });
+    return unlisten;
+  }
+  return mockBackend.onSettingsUpdated(handler);
+}
