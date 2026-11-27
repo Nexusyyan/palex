@@ -1,0 +1,24 @@
+[package]
+name = "palex-files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+palex-core = { path = "../palex-core" }
+palex-plugin-api = { path = "../palex-plugin-api" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["io-util", "process", "rt", "sync", "time"] }
+tokio-util.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+everything-ipc = { version = "0.1", features = ["tokio"] }
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
