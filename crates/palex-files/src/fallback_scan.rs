@@ -296,16 +296,14 @@ fn fallback_match_rank(name: &str, query_lower: &str) -> u8 {
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::io::Write;
 
     #[tokio::test]
     async fn scans_case_insensitively_and_respects_depth_and_limit() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path();
 
-        // Depth 1
-        let mut f1 = File::create(root.join("Quarterly_Report.pdf")).expect("create f1");
-        f1.write_all(b"hello report").expect("write f1");
+        // Depth 1 (use fs::write so handle closes before Windows NTFS directory scan)
+        fs::write(root.join("Quarterly_Report.pdf"), b"hello report").expect("write f1");
 
         // Depth 2
         let d1 = root.join("Projects");
