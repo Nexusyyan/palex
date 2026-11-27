@@ -1,7 +1,11 @@
 #!/usr/bin/env node
-// Deterministic zero-dependency Palex app & tray icon generator.
-// Renders the warm-terracotta geometric "P" brand mark (matching Icons.tsx)
-// to 1024x1024 master SVG/PNG and 44x44 monochrome macOS template tray PNG.
+// Deterministic zero-dependency Palex brand icon & tray asset generator.
+// Renders the approved Option 3 Twin-Sync Interlock emblem on the Terracotta
+// Accent Tile to:
+//   - src-tauri/icons/logo.svg      (1024x1024 master vector)
+//   - public/favicon.svg            (32x32 full-bleed web favicon vector)
+//   - src-tauri/icons/icon.png      (1024x1024 4x4 MSAA master PNG)
+//   - src-tauri/icons/tray-icon.png (44x44 6x6 MSAA monochrome template PNG)
 
 import fs from "node:fs";
 import path from "node:path";
@@ -9,6 +13,7 @@ import zlib from "node:zlib";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const ICONS_DIR = path.join(ROOT, "src-tauri", "icons");
+const PUBLIC_DIR = path.join(ROOT, "public");
 
 // --- Minimal pure-JS PNG encoder (RGBA8) ---
 
@@ -70,7 +75,35 @@ function encodeRgbaPng(width, height, rgba) {
   ]);
 }
 
-// --- Analytic 2D SDF primitives ---
+function encodeIco(entries) {
+  const count = entries.length;
+  const headerSize = 6 + count * 16;
+  const header = Buffer.alloc(headerSize);
+  header.writeUInt16LE(0, 0); // reserved
+  header.writeUInt16LE(1, 2); // type: ICO
+  header.writeUInt16LE(count, 4);
+
+  let offset = headerSize;
+  const payloads = [];
+  for (let i = 0; i < count; i++) {
+    const { size, png } = entries[i];
+    const dirOff = 6 + i * 16;
+    header[dirOff] = size >= 256 ? 0 : size;
+    header[dirOff + 1] = size >= 256 ? 0 : size;
+    header[dirOff + 2] = 0; // color palette
+    header[dirOff + 3] = 0; // reserved
+    header.writeUInt16LE(1, dirOff + 4); // planes
+    header.writeUInt16LE(32, dirOff + 6); // bits per pixel
+    header.writeUInt32LE(png.length, dirOff + 8);
+    header.writeUInt32LE(offset, dirOff + 12);
+    offset += png.length;
+    payloads.push(png);
+  }
+
+  return Buffer.concat([header, ...payloads]);
+}
+
+// --- Exact 2D geometry primitives ---
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
@@ -88,61 +121,44 @@ function sdRoundedBox(px, py, cx, cy, hx, hy, r) {
   return outDist + inDist - r;
 }
 
-function sdBox(px, py, x0, y0, x1, y1) {
-  const cx = (x0 + x1) * 0.5;
-  const cy = (y0 + y1) * 0.5;
-  const hx = (x1 - x0) * 0.5;
-  const hy = (y1 - y0) * 0.5;
-  const dx = Math.abs(px - cx) - hx;
-  const dy = Math.abs(py - cy) - hy;
-  return Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0);
-}
-
 function sdCircle(px, py, cx, cy, r) {
   return Math.hypot(px - cx, py - cy) - r;
 }
 
-// Exact geometric Palex "P" glyph + accent dot in 24x24 viewBox coordinates
-// matching PalexLogoMark in src/components/Icons.tsx.
-function evalPalexMark(u, v) {
-  // Vertical stem: x in [7.0, 9.6], y in [5.5, 19.8] with radius 1.3 top-left and bottom caps
-  const stem = sdRoundedBox(u, v, 8.3, 12.65, 1.3, 7.15, 1.3);
+// Exact point-in-Bezier test for a 4-fold symmetric cubic Bezier 4-point spark
+// centered at (cx, cy) with tip radius r and quadrant control points
+// P0=(0, r), P1=(c1, c2), P2=(c2, c1), P3=(r, 0).
+function isInsideFourPointSpark(px, py, cx, cy, r, c1, c2) {
+  const ax = Math.abs(px - cx);
+  const ay = Math.abs(py - cy);
+  if (ax > r || ay > r || ax + ay > r) return false;
+  if (ax === 0) return ay <= r;
+  if (ay === 0) return ax <= r;
 
-  // Top-right corner of stem joins seamlessly with outer bowl
-  const stemTopJoin = sdBox(u, v, 8.3, 5.5, 13.2, 14.7);
-  const bowlOuterCap = sdCircle(u, v, 13.2, 10.1, 4.6);
-  const outerShape = Math.min(stem, stemTopJoin, bowlOuterCap);
-
-  // Inner counter cutout: x in [9.6, 13.1] + semicircle at (13.1, 10.1), r = 2.1
-  const holeRect = sdBox(u, v, 9.6, 8.0, 13.1, 12.2);
-  const holeCap = sdCircle(u, v, 13.1, 10.1, 2.1);
-  const innerHole = Math.min(holeRect, holeCap);
-
-  // Subtract inner hole from outer P silhouette
-  const letterP = Math.max(outerShape, -innerHole);
-
-  // Accent dot at (17.8, 17.6), r = 1.9
-  const dot = sdCircle(u, v, 17.8, 17.6, 1.9);
-
-  return { letterP, dot };
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 16; i++) {
+    const t = (lo + hi) * 0.5;
+    const u = 1 - t;
+    const x = 3 * u * u * t * c1 + 3 * u * t * t * c2 + t * t * t * r;
+    if (x < ax) {
+      lo = t;
+    } else {
+      hi = t;
+    }
+  }
+  const t = (lo + hi) * 0.5;
+  const u = 1 - t;
+  const y = u * u * u * r + 3 * u * u * t * c2 + 3 * u * t * t * c1;
+  return ay <= y;
 }
 
+// Renders the exact 1024x1024 Twin-Sync Interlock master icon with 4x4 MSAA.
 function renderAppIconPng(size) {
   const rgba = Buffer.alloc(size * size * 4);
-  const samples = 4; // 4x4 MSAA per pixel
+  const samples = 4;
   const invSamples = 1 / (samples * samples);
-
-  // macOS Big Sur+ squircle framing: 832x832 centered in 1024x1024 (96px margin)
-  const scale = size / 1024;
-  const cx = size * 0.5;
-  const cy = size * 0.5;
-  const halfBox = 416 * scale;
-  const cornerR = 186 * scale;
-
-  // Glyph 24x24 viewBox mapped into 600x600 centered box inside the squircle
-  const glyphSpan = 600 * scale;
-  const glyphX0 = cx - glyphSpan * 0.5;
-  const glyphY0 = cy - glyphSpan * 0.5;
+  const invScale = 1024 / size;
 
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
@@ -152,74 +168,86 @@ function renderAppIconPng(size) {
       let accA = 0;
 
       for (let sy = 0; sy < samples; sy++) {
+        const v = (y + (sy + 0.5) / samples) * invScale;
         for (let sx = 0; sx < samples; sx++) {
-          const px = x + (sx + 0.5) / samples;
-          const py = y + (sy + 0.5) / samples;
+          const u = (x + (sx + 0.5) / samples) * invScale;
 
-          const tileDist = sdRoundedBox(px, py, cx, cy, halfBox, halfBox, cornerR);
+          // 832x832 Terracotta Accent Tile squircle (rx=196, centered at 512,512)
+          const tileDist = sdRoundedBox(u, v, 512, 512, 416, 416, 196);
           if (tileDist > 0) {
             continue;
           }
 
-          // Vertical warm terracotta gradient (#dc5336 -> #bd3b20)
-          const tGrad = clamp((py - (cy - halfBox)) / (2 * halfBox), 0, 1);
-          let r = lerp(220, 189, tGrad);
-          let g = lerp(83, 59, tGrad);
-          let b = lerp(54, 32, tGrad);
+          // Base vertical terracotta gradient (#e25d3f -> #ba391f)
+          const tBg = clamp((v - 96) / 832, 0, 1);
+          let r = lerp(226, 186, tBg);
+          let g = lerp(93, 57, tBg);
+          let b = lerp(63, 31, tBg);
 
-          // Subtle warm radial glow near upper-left for studio depth
-          const glowDist = Math.hypot((px - (cx - 140 * scale)) / (520 * scale), (py - (cy - 220 * scale)) / (460 * scale));
-          const glow = Math.max(0, 1 - glowDist);
-          const glowAmt = glow * glow * 0.14;
-          r = lerp(r, 255, glowAmt);
-          g = lerp(g, 198, glowAmt);
-          b = lerp(b, 165, glowAmt);
-
-          // Smooth directional inner bevel: warm light top rim fading cleanly into subtle bottom edge
-          const rimFactor = clamp(1 - Math.abs(tileDist + 2 * scale) / (2.5 * scale), 0, 1);
-          if (rimFactor > 0) {
-            const topWeight = clamp((0.5 - tGrad) * 2.4, 0, 1);
-            const bottomWeight = clamp((tGrad - 0.5) * 2.4, 0, 1);
-            if (topWeight > 0) {
-              const s = rimFactor * topWeight * 0.2;
-              r = lerp(r, 255, s);
-              g = lerp(g, 245, s);
-              b = lerp(b, 236, s);
-            }
-            if (bottomWeight > 0) {
-              const s = rimFactor * bottomWeight * 0.16;
-              r = lerp(r, 98, s);
-              g = lerp(g, 24, s);
-              b = lerp(b, 12, s);
-            }
+          // Soft upper-left warm radial glow (#ffd5bc)
+          const glowD = Math.hypot(u - 340, v - 260) / 540;
+          if (glowD < 1) {
+            const glowA = (1 - glowD) * 0.24;
+            r = lerp(r, 255, glowA);
+            g = lerp(g, 213, glowA);
+            b = lerp(b, 188, glowA);
           }
 
-          // Soft warm drop shadow behind glyph
-          const su = ((px - glyphX0) / glyphSpan) * 24;
-          const sv = ((py - 10 * scale - glyphY0) / glyphSpan) * 24;
-          const shadowEval = evalPalexMark(su, sv);
-          const shadowD = Math.min(shadowEval.letterP, shadowEval.dot);
-          if (shadowD < 0.7) {
-            const sAlpha = clamp((0.7 - shadowD) / 1.4, 0, 1) * 0.18;
-            r = lerp(r, 78, sAlpha);
-            g = lerp(g, 22, sAlpha);
-            b = lerp(b, 12, sAlpha);
+          // Subtle warm inner rim (#fff6ee at 0.20 opacity, 4px stroke inside edge)
+          if (tileDist >= -4) {
+            r = lerp(r, 255, 0.2);
+            g = lerp(g, 246, 0.2);
+            b = lerp(b, 238, 0.2);
           }
 
-          // Foreground geometric P mark + accent dot in Warm Paper (#fbfaf8)
-          const u = ((px - glyphX0) / glyphSpan) * 24;
-          const v = ((py - glyphY0) / glyphSpan) * 24;
-          const { letterP, dot } = evalPalexMark(u, v);
+          // Upper-left frosted warm-paper rounded card (218..606, 226..614, rx=108)
+          if (sdRoundedBox(u, v, 412, 420, 194, 194, 108) <= 0) {
+            r = lerp(r, 251, 0.48);
+            g = lerp(g, 250, 0.48);
+            b = lerp(b, 248, 0.48);
+          }
 
-          if (letterP <= 0) {
-            r = 251;
-            g = 250;
-            b = 248;
-          } else if (dot <= 0) {
-            // Soft warm parchment dot (90% opacity over terracotta)
-            r = lerp(r, 251, 0.9);
-            g = lerp(g, 246, 0.9);
-            b = lerp(b, 240, 0.9);
+          // Subtle accent dot on upper-left card (cx=342, cy=346, r=34)
+          if (sdCircle(u, v, 342, 346, 34) <= 0) {
+            r = lerp(r, 251, 0.92);
+            g = lerp(g, 250, 0.92);
+            b = lerp(b, 248, 0.92);
+          }
+
+          // Soft warm drop shadow under lower-right card (418..806, 428..816, rx=108)
+          if (sdRoundedBox(u, v, 612, 622, 194, 194, 108) <= 0) {
+            r = lerp(r, 124, 0.22);
+            g = lerp(g, 33, 0.22);
+            b = lerp(b, 16, 0.22);
+          }
+
+          // Lower-right primary warm-paper rounded card (#ffffff -> #f6f0e6)
+          if (sdRoundedBox(u, v, 612, 604, 194, 194, 108) <= 0) {
+            const tPaper = clamp((v - 410) / 388, 0, 1);
+            r = lerp(255, 246, tPaper);
+            g = lerp(255, 240, tPaper);
+            b = lerp(255, 230, tPaper);
+          }
+
+          // Warm overlap tint lens (418..606, 410..614, rx=64, #df583b at 0.14)
+          if (sdRoundedBox(u, v, 512, 512, 94, 102, 64) <= 0) {
+            r = lerp(r, 223, 0.14);
+            g = lerp(g, 88, 0.14);
+            b = lerp(b, 59, 0.14);
+          }
+
+          // Central terracotta 4-point sync spark (#cf4529)
+          if (isInsideFourPointSpark(u, v, 512, 510, 80, 9, 23)) {
+            r = 207;
+            g = 69;
+            b = 41;
+          }
+
+          // Subtle lower-right content bar (498..722, 654..698, rx=22, #cf4529 at 0.28)
+          if (sdRoundedBox(u, v, 610, 676, 112, 22, 22) <= 0) {
+            r = lerp(r, 207, 0.28);
+            g = lerp(g, 69, 0.28);
+            b = lerp(b, 41, 0.28);
           }
 
           accR += r;
@@ -245,32 +273,42 @@ function renderAppIconPng(size) {
 }
 
 // 44x44 (@2x Retina) monochrome template PNG for macOS menu bar & Windows tray.
+// Exact match for the locked 24x24 Twin-Sync Interlock monochrome mark.
 function renderTrayTemplatePng(size) {
   const rgba = Buffer.alloc(size * size * 4);
-  const samples = 4;
+  const samples = 6;
   const invSamples = 1 / (samples * samples);
-
-  const margin = size * 0.12;
-  const span = size - margin * 2;
+  const invScale = 24 / size;
 
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       let accA = 0;
       for (let sy = 0; sy < samples; sy++) {
+        const v = (y + (sy + 0.5) / samples) * invScale;
         for (let sx = 0; sx < samples; sx++) {
-          const px = x + (sx + 0.5) / samples;
-          const py = y + (sy + 0.5) / samples;
-          const u = ((px - margin) / span) * 24;
-          const v = ((py - margin) / span) * 24;
-          const { letterP, dot } = evalPalexMark(u, v);
-          if (letterP <= 0 || dot <= 0) {
-            accA += 255;
-          }
+          const u = (x + (sx + 0.5) / samples) * invScale;
+
+          // Upper-left card (x=3.2..14.4, y=3.4..14.6, rx=3.2) at 0.45 opacity
+          const inUpperLeft = sdRoundedBox(u, v, 8.8, 9.0, 5.6, 5.6, 3.2) <= 0;
+
+          // Lower-right card (x=9.2..20.8, y=9.4..21.0, rx=3.4) with 4-point spark cutout
+          const inLowerRightBox = sdRoundedBox(u, v, 15.0, 15.2, 5.8, 5.8, 3.4) <= 0;
+          const inSparkHole =
+            inLowerRightBox && isInsideFourPointSpark(u, v, 15.0, 14.4, 2.6, 0.35, 0.8);
+          const inLowerRight = inLowerRightBox && !inSparkHole;
+
+          // Porter-Duff source-over alpha compositing
+          let sampleAlpha = 0;
+          if (inUpperLeft) sampleAlpha = 0.45;
+          if (inLowerRight) sampleAlpha = 1.0;
+
+          accA += sampleAlpha * 255;
         }
       }
+
       const idx = (y * size + x) * 4;
       const alpha = clamp(Math.round(accA * invSamples), 0, 255);
-      // Warm dark ink RGB (macOS template mode uses alpha channel only; Windows uses RGB+A)
+      // Warm ink RGB (#2b2926); macOS template mode uses alpha channel only.
       rgba[idx] = 43;
       rgba[idx + 1] = 41;
       rgba[idx + 2] = 38;
@@ -281,26 +319,48 @@ function renderTrayTemplatePng(size) {
   return encodeRgbaPng(size, size, rgba);
 }
 
+function buildMasterSvgBody() {
+  return [
+    "  <defs>",
+    '    <linearGradient id="palex-bg" x1="512" y1="96" x2="512" y2="928" gradientUnits="userSpaceOnUse">',
+    '      <stop offset="0%" stop-color="#e25d3f" />',
+    '      <stop offset="100%" stop-color="#ba391f" />',
+    "    </linearGradient>",
+    '    <radialGradient id="palex-glow" cx="340" cy="260" r="540" gradientUnits="userSpaceOnUse">',
+    '      <stop offset="0%" stop-color="#ffd5bc" stop-opacity="0.24" />',
+    '      <stop offset="100%" stop-color="#ffd5bc" stop-opacity="0" />',
+    "    </radialGradient>",
+    '    <linearGradient id="palex-paper" x1="612" y1="410" x2="612" y2="798" gradientUnits="userSpaceOnUse">',
+    '      <stop offset="0%" stop-color="#ffffff" />',
+    '      <stop offset="100%" stop-color="#f6f0e6" />',
+    "    </linearGradient>",
+    "  </defs>",
+    '  <rect x="96" y="96" width="832" height="832" rx="196" fill="url(#palex-bg)" />',
+    '  <rect x="96" y="96" width="832" height="832" rx="196" fill="url(#palex-glow)" />',
+    '  <rect x="98" y="98" width="828" height="828" rx="194" stroke="#fff6ee" stroke-opacity="0.20" stroke-width="4" />',
+    '  <rect x="218" y="226" width="388" height="388" rx="108" fill="#fbfaf8" opacity="0.48" />',
+    '  <circle cx="342" cy="346" r="34" fill="#fbfaf8" opacity="0.92" />',
+    '  <rect x="418" y="428" width="388" height="388" rx="108" fill="#7c2110" opacity="0.22" />',
+    '  <rect x="418" y="410" width="388" height="388" rx="108" fill="url(#palex-paper)" />',
+    '  <rect x="418" y="410" width="188" height="204" rx="64" fill="#df583b" opacity="0.14" />',
+    '  <path d="M512 430 C521 487 535 501 592 510 C535 519 521 533 512 590 C503 533 489 519 432 510 C489 501 503 487 512 430 Z" fill="#cf4529" />',
+    '  <rect x="498" y="654" width="224" height="44" rx="22" fill="#cf4529" opacity="0.28" />',
+  ];
+}
+
 function buildMasterSvg() {
   return [
     '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">',
-    "  <defs>",
-    '    <linearGradient id="palex-bg" x1="512" y1="96" x2="512" y2="928" gradientUnits="userSpaceOnUse">',
-    '      <stop offset="0%" stop-color="#dc5336" />',
-    '      <stop offset="100%" stop-color="#bd3b20" />',
-    "    </linearGradient>",
-    '    <radialGradient id="palex-glow" cx="372" cy="292" r="500" gradientUnits="userSpaceOnUse">',
-    '      <stop offset="0%" stop-color="#ffc6a5" stop-opacity="0.16" />',
-    '      <stop offset="100%" stop-color="#ffc6a5" stop-opacity="0" />',
-    "    </radialGradient>",
-    "  </defs>",
-    '  <rect x="96" y="96" width="832" height="832" rx="186" fill="url(#palex-bg)" />',
-    '  <rect x="96" y="96" width="832" height="832" rx="186" fill="url(#palex-glow)" />',
-    '  <rect x="98" y="98" width="828" height="828" rx="184" stroke="#fff5ec" stroke-opacity="0.16" stroke-width="4" />',
-    '  <g transform="translate(212 212) scale(25)">',
-    '    <path d="M7 5.5h6.2a4.6 4.6 0 0 1 0 9.2H9.6v3.8a1.3 1.3 0 0 1-2.6 0V6.8A1.3 1.3 0 0 1 8.3 5.5H7Zm2.6 2.5v4.2h3.5a2.1 2.1 0 0 0 0-4.2H9.6Z" fill="#fbfaf8" />',
-    '    <circle cx="17.8" cy="17.6" r="1.9" fill="#fbf6f0" opacity="0.9" />',
-    "  </g>",
+    ...buildMasterSvgBody(),
+    "</svg>",
+    "",
+  ].join("\n");
+}
+
+function buildFaviconSvg() {
+  return [
+    '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="96 96 832 832" fill="none">',
+    ...buildMasterSvgBody(),
     "</svg>",
     "",
   ].join("\n");
@@ -308,18 +368,31 @@ function buildMasterSvg() {
 
 function main() {
   fs.mkdirSync(ICONS_DIR, { recursive: true });
+  fs.mkdirSync(PUBLIC_DIR, { recursive: true });
 
   const svgPath = path.join(ICONS_DIR, "logo.svg");
+  const faviconPath = path.join(PUBLIC_DIR, "favicon.svg");
   const masterPngPath = path.join(ICONS_DIR, "icon.png");
   const trayPngPath = path.join(ICONS_DIR, "tray-icon.png");
+  const icoPath = path.join(ICONS_DIR, "icon.ico");
 
   fs.writeFileSync(svgPath, buildMasterSvg(), "utf8");
+  fs.writeFileSync(faviconPath, buildFaviconSvg(), "utf8");
   fs.writeFileSync(masterPngPath, renderAppIconPng(1024));
   fs.writeFileSync(trayPngPath, renderTrayTemplatePng(44));
 
+  const icoSizes = [16, 24, 32, 48, 64, 128, 256];
+  const icoEntries = icoSizes.map((size) => ({
+    size,
+    png: renderAppIconPng(size),
+  }));
+  fs.writeFileSync(icoPath, encodeIco(icoEntries));
+
   console.log(`Generated ${path.relative(ROOT, svgPath)}`);
+  console.log(`Generated ${path.relative(ROOT, faviconPath)}`);
   console.log(`Generated ${path.relative(ROOT, masterPngPath)} (1024x1024)`);
   console.log(`Generated ${path.relative(ROOT, trayPngPath)} (44x44 template)`);
+  console.log(`Generated ${path.relative(ROOT, icoPath)} (${icoSizes.join(",")})`);
 }
 
 main();

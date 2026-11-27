@@ -85,6 +85,29 @@ Canonical token source: `src/styles/tokens.css` (copied verbatim from `ui-style-
 7. **Pastel Category & Device Tags**: `20px` (`9999px` pill) tags mapped across the 9 `--notion-*-bg/fg` pairs (e.g., `sage` = synced, `sky` = macOS, `lilac` = Windows, `peach` = iOS, `sand` = Text, `teal` = Image).
 8. **Dialogs, Popovers & Warm Inverted Toast**: `18px-20px` floating containers with `--ui-shadow-modal`; bottom-center `38px` `12px`-rounded warm inverted toast (`--ui-toast-bg` / `--ui-toast-fg`).
 
+## Brand Identity & Icon Assets
+
+- **Brand Name**: `Palex` (lowercase repository, crate, and binary identifier: `palex`).
+- **Locked Logo Motif (Option 3 -- Twin-Sync Interlock)**: Two interlocking warm-paper rounded clipboard/palette cards joined at center by a crisp 4-point terracotta sync spark (`#cf4529`), framed inside a macOS/desktop Terracotta Accent Tile squircle (`832x832`, `rx=196`, centered at `(512, 512)` on a `1024x1024` canvas).
+- **Terracotta Accent Tile Palette**:
+  - Vertical tile gradient: `#e25d3f` -> `#ba391f`
+  - Soft upper-left radial highlight: `#ffd5bc` (`0.24` -> `0` opacity)
+  - Warm inner rim stroke: `#fff6ee` at `0.20` opacity (`4px` stroke inside the squircle edge)
+  - Frosted upper-left card: `#fbfaf8` at `0.48` opacity with `#fbfaf8` (`0.92`) upper-left dot
+  - Lower-right primary card: `#ffffff` -> `#f6f0e6` vertical warm-paper gradient over `#7c2110` (`0.22`) drop shadow
+  - Center overlap lens & accents: `#df583b` (`0.14`) overlap tint, `#cf4529` 4-point sync spark, `#cf4529` (`0.28`) bottom content bar
+- **Monochrome Tray & In-App Mark**: `24x24` `currentColor` geometric silhouette pairing the `0.45`-opacity upper-left rounded card with an even-odd lower-right card punched by the central 4-point spark, adapting seamlessly to Light/Dark themes and macOS template menu-bar rendering.
+- **Canonical Master Vector & Reproducible Generator**:
+  - Master SVG: `src-tauri/icons/logo.svg` (`1024x1024`)
+  - Deterministic zero-dependency generator: `node scripts/generate_icons.mjs` (writes `src-tauri/icons/logo.svg`, `public/favicon.svg`, `src-tauri/icons/icon.png`, and `src-tauri/icons/tray-icon.png`)
+  - Multi-size desktop bundle generation: `pnpm tauri icon src-tauri/icons/icon.png` (desktop targets only; remove mobile/StoreLogo extras if generated)
+- **Synchronized Brand Surfaces**:
+  - Desktop & taskbar bundles: `src-tauri/icons/{logo.svg, icon.png, 32x32.png, 64x64.png, 128x128.png, 128x128@2x.png, icon.icns, icon.ico}`
+  - Menu bar / system tray template: `src-tauri/icons/tray-icon.png` (`44x44` `@2x` monochrome template PNG)
+  - Web favicon: `public/favicon.svg` (`32x32` full-bleed `viewBox="96 96 832 832"`) linked from `index.html`
+  - In-app brand component: `src/components/BrandLogo.tsx` (`variant="mono" | "tile"`, re-exported as `PalexLogoMark` from `src/components/Icons.tsx`) used in the Settings TitleBar (`src/components/SettingsView.tsx`)
+  - GitHub Social Preview: `assets/social-preview.svg` and `assets/social-preview.png` (`1280x640`)
+
 ## Do's and Don'ts
 
 ### Named Invariants
