@@ -1,4 +1,5 @@
 import type { SVGProps } from "react";
+import { BrandLogo, type BrandLogoProps } from "./BrandLogo";
 
 type IconProps = SVGProps<SVGSVGElement> & { size?: number };
 
@@ -21,23 +22,8 @@ function BaseSvg({ size = 16, children, ...props }: IconProps) {
   );
 }
 
-export function PalexLogoMark({ size = 16, ...props }: IconProps) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      aria-hidden="true"
-      {...props}
-    >
-      <path
-        d="M7 5.5h6.2a4.6 4.6 0 0 1 0 9.2H9.6v3.8a1.3 1.3 0 0 1-2.6 0V6.8A1.3 1.3 0 0 1 8.3 5.5H7Zm2.6 2.5v4.2h3.5a2.1 2.1 0 0 0 0-4.2H9.6Z"
-        fill="currentColor"
-      />
-      <circle cx="17.8" cy="17.6" r="1.9" fill="currentColor" opacity="0.88" />
-    </svg>
-  );
+export function PalexLogoMark({ size = 18, ...props }: BrandLogoProps) {
+  return <BrandLogo size={size} {...props} />;
 }
 
 export function SearchIcon(props: IconProps) {

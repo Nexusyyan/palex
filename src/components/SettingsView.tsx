@@ -37,7 +37,6 @@ import {
   LanMeshIcon,
   MonitorIcon,
   MoonIcon,
-  PalexLogoMark,
   RefreshIcon,
   ShieldIcon,
   SlidersIcon,
@@ -45,6 +44,7 @@ import {
   SunIcon,
   SwatchIcon,
 } from "./Icons";
+import { BrandLogo } from "./BrandLogo";
 import { SegmentedControl } from "./SegmentedControl";
 
 const PAIRING_KEY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
@@ -660,7 +660,7 @@ export function SettingsView({
       <header className="palex-titlebar" data-tauri-drag-region>
         <div className="palex-titlebar-left">
           <span className="palex-brand-tile">
-            <PalexLogoMark size={17} />
+            <BrandLogo size={20} />
           </span>
           <span className="palex-titlebar-title">{t("app.name")}</span>
           <span className="palex-titlebar-divider" aria-hidden="true" />
