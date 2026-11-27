@@ -14,7 +14,11 @@ import {
   subscribeSyncStatus,
   updateSettings,
 } from "./lib/ipc";
-import { DEFAULT_DENYLIST_APPS, detectInitialLocale } from "./lib/mockBackend";
+import {
+  createDefaultExtensionsSettings,
+  DEFAULT_DENYLIST_APPS,
+  detectInitialLocale,
+} from "./lib/mockBackend";
 import {
   applyDocumentLocale,
   applyDocumentTheme,
@@ -37,6 +41,7 @@ const VALID_SETTINGS_SECTIONS: readonly SettingsSectionId[] = [
   "clipboard",
   "privacy",
   "sync",
+  "extensions",
   "appearance",
 ];
 
@@ -104,6 +109,7 @@ function createFallbackSettings(): AppSettings {
     lanDiscoveryEnabled: true,
     lanPeers: [],
     hasLanSecret: false,
+    extensions: createDefaultExtensionsSettings(),
   };
 }
 
@@ -351,6 +357,7 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
         <CommandPalette
           resolvedTheme={resolvedTheme}
           syncStatus={syncStatus}
+          extensions={settings.extensions}
           onToggleTheme={handleToggleTheme}
           onOpenSettings={handleOpenSettings}
           onNotify={notify}

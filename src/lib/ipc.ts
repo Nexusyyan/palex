@@ -3,22 +3,33 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppSettings,
+  CancelStreamTaskParams,
+  CancelStreamTaskResponse,
+  ClearProviderSecretParams,
+  ClearProviderSecretResponse,
   ClearUnpinnedClipsResponse,
+  CurrencyRatesRefreshDto,
   DeleteClipParams,
   DeleteClipResponse,
   ExecutePaletteItemParams,
   ExecutePaletteItemResponse,
+  ExtensionSummaryDto,
+  FileSearchTestDto,
   LanPeerDto,
   PaletteSearchResponse,
   RefreshAppIndexResponse,
   SaveLanSecretParams,
   SaveLanSecretResponse,
+  SaveProviderSecretParams,
+  SaveProviderSecretResponse,
   SaveSyncTokenParams,
   SaveSyncTokenResponse,
   SearchPaletteParams,
+  SearchPatchEvent,
   SettingsSectionId,
   SyncConnectionTestDto,
   SyncStatusDto,
+  TaskStreamEvent,
   TestSyncConnectionParams,
   TogglePinClipParams,
   TogglePinClipResponse,
@@ -54,11 +65,18 @@ export async function searchPalette(
   params: SearchPaletteParams,
 ): Promise<PaletteSearchResponse> {
   if (isTauriRuntime()) {
-    return invoke<PaletteSearchResponse>("search_palette", {
+    const payload: Record<string, unknown> = {
       query: params.query,
       tab: params.tab,
       limit: params.limit,
-    });
+    };
+    if (params.queryId !== undefined) {
+      payload.queryId = params.queryId;
+    }
+    if (params.scope !== undefined && params.scope !== null) {
+      payload.scope = params.scope;
+    }
+    return invoke<PaletteSearchResponse>("search_palette", payload);
   }
   return mockBackend.searchPalette(params);
 }
@@ -67,13 +85,90 @@ export async function executePaletteItem(
   params: ExecutePaletteItemParams,
 ): Promise<ExecutePaletteItemResponse> {
   if (isTauriRuntime()) {
-    return invoke<ExecutePaletteItemResponse>("execute_palette_item", {
+    const payload: Record<string, unknown> = {
       id: params.id,
       category: params.category,
       mode: params.mode,
-    });
+    };
+    if (params.actionId !== undefined && params.actionId !== null) {
+      payload.actionId = params.actionId;
+    }
+    if (params.providerId !== undefined && params.providerId !== null) {
+      payload.providerId = params.providerId;
+    }
+    if (params.payload !== undefined) {
+      payload.payload = params.payload;
+    }
+    if (params.confirmed !== undefined) {
+      payload.confirmed = params.confirmed;
+    }
+    return invoke<ExecutePaletteItemResponse>("execute_palette_item", payload);
   }
   return mockBackend.executePaletteItem(params);
+}
+
+export async function cancelStreamTask(
+  params: CancelStreamTaskParams,
+): Promise<CancelStreamTaskResponse> {
+  if (isTauriRuntime()) {
+    return invoke<CancelStreamTaskResponse>("cancel_stream_task", {
+      taskId: params.taskId,
+    });
+  }
+  return mockBackend.cancelStreamTask(params);
+}
+
+export async function listExtensions(): Promise<ExtensionSummaryDto[]> {
+  if (isTauriRuntime()) {
+    return invoke<ExtensionSummaryDto[]>("list_extensions", {});
+  }
+  return mockBackend.listExtensions();
+}
+
+export async function refreshExtensions(): Promise<ExtensionSummaryDto[]> {
+  if (isTauriRuntime()) {
+    return invoke<ExtensionSummaryDto[]>("refresh_extensions", {});
+  }
+  return mockBackend.refreshExtensions();
+}
+
+export async function saveProviderSecret(
+  params: SaveProviderSecretParams,
+): Promise<SaveProviderSecretResponse> {
+  if (isTauriRuntime()) {
+    return invoke<SaveProviderSecretResponse>("save_provider_secret", {
+      providerId: params.providerId,
+      key: params.key,
+      value: params.value,
+    });
+  }
+  return mockBackend.saveProviderSecret(params);
+}
+
+export async function clearProviderSecret(
+  params: ClearProviderSecretParams,
+): Promise<ClearProviderSecretResponse> {
+  if (isTauriRuntime()) {
+    return invoke<ClearProviderSecretResponse>("clear_provider_secret", {
+      providerId: params.providerId,
+      key: params.key,
+    });
+  }
+  return mockBackend.clearProviderSecret(params);
+}
+
+export async function testFileSearchBackend(): Promise<FileSearchTestDto> {
+  if (isTauriRuntime()) {
+    return invoke<FileSearchTestDto>("test_file_search_backend", {});
+  }
+  return mockBackend.testFileSearchBackend();
+}
+
+export async function refreshCurrencyRates(): Promise<CurrencyRatesRefreshDto> {
+  if (isTauriRuntime()) {
+    return invoke<CurrencyRatesRefreshDto>("refresh_currency_rates", {});
+  }
+  return mockBackend.refreshCurrencyRates();
 }
 
 export async function togglePinClip(
@@ -264,4 +359,32 @@ export async function subscribeSettingsSection(
     return unlisten;
   }
   return () => {};
+}
+
+export async function subscribeSearchPatch(
+  handler: (patch: SearchPatchEvent) => void,
+): Promise<() => void> {
+  if (isTauriRuntime()) {
+    const unlisten = await listen<SearchPatchEvent>("palex://search-patch", (event) => {
+      if (event.payload) {
+        handler(event.payload);
+      }
+    });
+    return unlisten;
+  }
+  return mockBackend.onSearchPatch(handler);
+}
+
+export async function subscribeTaskStream(
+  handler: (event: TaskStreamEvent) => void,
+): Promise<() => void> {
+  if (isTauriRuntime()) {
+    const unlisten = await listen<TaskStreamEvent>("palex://task-stream", (event) => {
+      if (event.payload) {
+        handler(event.payload);
+      }
+    });
+    return unlisten;
+  }
+  return mockBackend.onTaskStream(handler);
 }
