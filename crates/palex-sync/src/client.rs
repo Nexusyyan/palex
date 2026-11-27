@@ -115,6 +115,11 @@ impl SyncHandle {
         if self.shutdown_guard.is_shutting_down() {
             return Err(SyncError::Shutdown);
         }
+        if item.id.trim().is_empty() {
+            return Err(SyncError::InvalidConfig(
+                "push item id must not be empty".to_string(),
+            ));
+        }
         item.validate()?;
         {
             let mut guard = lock_store(&self.store)?;
@@ -648,11 +653,14 @@ impl SyncWorker {
                                     let expected_op = in_flight.remove(&id);
                                     let ack_res = match lock_store(&self.store) {
                                         Ok(mut guard) => {
-                                            let res = guard.acknowledge_matching(
-                                                &id,
-                                                expected_op.as_ref(),
-                                                seq,
-                                            );
+                                            let res = match expected_op.as_ref() {
+                                                Some(exp) => {
+                                                    guard.acknowledge_if_matches(&id, exp, seq)
+                                                }
+                                                None => guard
+                                                    .advance_seq(seq)
+                                                    .map(|advanced| (false, advanced)),
+                                            };
                                             let new_seq = guard.last_seq();
                                             res.map(|(removed, advanced)| (removed, advanced, new_seq))
                                         }
@@ -668,8 +676,9 @@ impl SyncWorker {
                                                 self.update_connected_seq(latency_ms);
                                             }
                                             // If a newer op for the same id superseded the in-flight op,
-                                            // flush it immediately.
-                                            if !removed
+                                            // flush it immediately now that the id slot is free.
+                                            if expected_op.is_some()
+                                                && !removed
                                                 && let Err(err) = self
                                                     .flush_pending(&mut ws_stream, &mut in_flight)
                                                     .await
@@ -798,7 +807,9 @@ impl SyncWorker {
         };
 
         for op in pending {
-            if in_flight.get(op.item_id()) == Some(&op) {
+            // Allow at most one in-flight operation per item id so an Ack for an earlier op
+            // can never discard a newer superseding op queued for the same id.
+            if in_flight.contains_key(op.item_id()) {
                 continue;
             }
             let frame = match &op {

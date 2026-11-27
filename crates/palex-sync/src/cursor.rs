@@ -134,16 +134,37 @@ impl SyncStateStore {
 
     /// Marks `id` as acknowledged at relay `seq`, removing it from the queue and advancing `last_seq`.
     pub fn acknowledge(&mut self, id: &str, seq: u64) -> Result<bool, SyncError> {
-        let (removed, _) = self.acknowledge_matching(id, None, seq)?;
+        let mut removed = false;
+        if let Some(pos) = self
+            .state
+            .pending_ops
+            .iter()
+            .position(|existing| existing.item_id() == id)
+        {
+            self.state.pending_ops.remove(pos);
+            removed = true;
+        }
+
+        let seq_advanced = if seq > self.state.last_seq {
+            self.state.last_seq = seq;
+            true
+        } else {
+            false
+        };
+
+        if removed || seq_advanced {
+            self.persist()?;
+        }
+
         Ok(removed)
     }
 
-    /// Marks `id` as acknowledged, removing the queued op only if it matches `expected` (when given).
+    /// Marks `id` as acknowledged, removing the queued op ONLY if it exactly matches `expected`.
     /// Returns `(op_removed, cursor_advanced)`.
-    pub(crate) fn acknowledge_matching(
+    pub(crate) fn acknowledge_if_matches(
         &mut self,
         id: &str,
-        expected: Option<&PendingOp>,
+        expected: &PendingOp,
         seq: u64,
     ) -> Result<(bool, bool), SyncError> {
         let mut removed = false;
@@ -152,15 +173,10 @@ impl SyncStateStore {
             .pending_ops
             .iter()
             .position(|existing| existing.item_id() == id)
+            && &self.state.pending_ops[pos] == expected
         {
-            let should_remove = match expected {
-                Some(exp) => &self.state.pending_ops[pos] == exp,
-                None => true,
-            };
-            if should_remove {
-                self.state.pending_ops.remove(pos);
-                removed = true;
-            }
+            self.state.pending_ops.remove(pos);
+            removed = true;
         }
 
         let seq_advanced = if seq > self.state.last_seq {
@@ -352,7 +368,7 @@ mod tests {
         store.enqueue_delete("x".to_string()).expect("delete");
 
         let (removed, advanced) = store
-            .acknowledge_matching("x", Some(&push_op), 20)
+            .acknowledge_if_matches("x", &push_op, 20)
             .expect("ack matching");
         assert!(!removed);
         assert!(advanced);

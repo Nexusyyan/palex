@@ -730,3 +730,159 @@ async fn ws_heartbeat_ping_pong_updates_latency_and_timeout_triggers_reconnect()
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn ws_superseding_delete_while_push_in_flight_and_validation_guards() {
+    let token = "inflight-test-token";
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let addr = listener.local_addr().expect("addr");
+
+    let (push_seen_tx, mut push_seen_rx) = mpsc::unbounded_channel::<String>();
+    let (delete_seen_tx, mut delete_seen_rx) = mpsc::unbounded_channel::<String>();
+    let (release_push_ack_tx, release_push_ack_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept tcp");
+        let mut ws = accept_with_bearer(stream, Some(token))
+            .await
+            .expect("accept ws");
+
+        // Consume Hello and reply SyncBatch.
+        let _ = ws.next().await;
+        let batch = ServerFrame::SyncBatch {
+            items: vec![],
+            latest_seq: 1,
+        };
+        ws.send(Message::text(serde_json::to_string(&batch).unwrap()))
+            .await
+            .expect("send batch");
+
+        // Expect PushItem("x") first.
+        let first_msg = ws.next().await.expect("first frame").expect("ok");
+        let first_frame: ClientFrame =
+            serde_json::from_str(first_msg.to_text().expect("text")).expect("parse");
+        match first_frame {
+            ClientFrame::PushItem { item } => {
+                push_seen_tx.send(item.id).expect("notify push seen");
+            }
+            other => panic!("expected PushItem, got {other:?}"),
+        }
+
+        // Wait until test queues DeleteItem("x") and checks no second frame was sent yet.
+        let _ = release_push_ack_rx.await;
+
+        // First send a spurious Ack for an id not in flight to verify it cannot remove queued ops.
+        let spurious_ack = ServerFrame::Ack {
+            id: "spurious-id".to_string(),
+            seq: 2,
+        };
+        ws.send(Message::text(serde_json::to_string(&spurious_ack).unwrap()))
+            .await
+            .expect("send spurious ack");
+
+        // Send Ack for the in-flight PushItem("x").
+        let push_ack = ServerFrame::Ack {
+            id: "x".to_string(),
+            seq: 3,
+        };
+        ws.send(Message::text(serde_json::to_string(&push_ack).unwrap()))
+            .await
+            .expect("send push ack");
+
+        // Now client must flush the superseding DeleteItem("x").
+        let second_msg = ws.next().await.expect("second frame").expect("ok");
+        let second_frame: ClientFrame =
+            serde_json::from_str(second_msg.to_text().expect("text")).expect("parse");
+        match second_frame {
+            ClientFrame::DeleteItem { id } => {
+                delete_seen_tx.send(id.clone()).expect("notify delete seen");
+                let del_ack = ServerFrame::Ack { id, seq: 4 };
+                ws.send(Message::text(serde_json::to_string(&del_ack).unwrap()))
+                    .await
+                    .expect("send del ack");
+            }
+            other => panic!("expected DeleteItem, got {other:?}"),
+        }
+
+        // Complete graceful close.
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(msg, Message::Close(_)) {
+                let _ = ws.close(None).await;
+                break;
+            }
+        }
+    });
+
+    let cfg = SyncConfig::new(
+        format!("ws://{addr}"),
+        token,
+        "mac-inflight",
+        DevicePlatform::Macos,
+    );
+    let (handle, mut events) = SyncClient::start(cfg).expect("start");
+
+    // Wait for Connected.
+    let _ = recv_until(&mut events, |e| {
+        matches!(e, SyncEvent::StatusChanged(SyncStatus::Connected { .. }))
+    })
+    .await;
+
+    // Empty / whitespace item.id must be rejected locally without enqueueing.
+    assert!(matches!(
+        handle.push_item(make_text_item("", "mac-inflight", 0, "bad", false)),
+        Err(SyncError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        handle.push_item(make_text_item("   ", "mac-inflight", 0, "bad", false)),
+        Err(SyncError::InvalidConfig(_))
+    ));
+    assert_eq!(handle.pending_count(), 0);
+
+    // 1. Push item "x" and wait until relay has received it (still un-acked).
+    handle
+        .push_item(make_text_item("x", "mac-inflight", 0, "hello", false))
+        .expect("push x");
+    let pushed_id = tokio::time::timeout(Duration::from_secs(3), push_seen_rx.recv())
+        .await
+        .expect("push timeout")
+        .expect("push id");
+    assert_eq!(pushed_id, "x");
+    assert_eq!(handle.pending_count(), 1);
+
+    // 2. Enqueue superseding Delete("x") while Push("x") is still in flight.
+    handle.delete_item("x".to_string()).expect("delete x");
+    assert_eq!(handle.pending_count(), 1);
+
+    // Delete must NOT be sent until Push("x") is acknowledged.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), delete_seen_rx.recv())
+            .await
+            .is_err(),
+        "superseding Delete must wait for in-flight Push Ack"
+    );
+
+    // 3. Release spurious Ack + Push Ack; client must keep Delete("x") and flush it immediately.
+    release_push_ack_tx.send(()).expect("release ack");
+
+    let first_x_ack = recv_until(&mut events, |e| {
+        matches!(e, SyncEvent::AckReceived { id, seq: 3 } if id == "x")
+    })
+    .await;
+    assert!(matches!(first_x_ack, SyncEvent::AckReceived { seq: 3, .. }));
+
+    let deleted_id = tokio::time::timeout(Duration::from_secs(3), delete_seen_rx.recv())
+        .await
+        .expect("delete flush timeout")
+        .expect("delete id");
+    assert_eq!(deleted_id, "x");
+
+    let second_x_ack = recv_until(&mut events, |e| {
+        matches!(e, SyncEvent::AckReceived { id, seq: 4 } if id == "x")
+    })
+    .await;
+    assert!(matches!(second_x_ack, SyncEvent::AckReceived { seq: 4, .. }));
+    assert_eq!(handle.pending_count(), 0);
+    assert_eq!(handle.last_seq(), 4);
+
+    handle.shutdown().await;
+}

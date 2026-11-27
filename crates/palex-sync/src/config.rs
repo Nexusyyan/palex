@@ -192,6 +192,16 @@ impl SyncConfig {
 
     /// Builds a sensitive `Authorization: Bearer <token>` header without leaking the token on error.
     pub(crate) fn authorization_header_value(&self) -> Result<HeaderValue, SyncError> {
+        if self.token.is_empty() {
+            return Err(SyncError::InvalidConfig(
+                "token must not be empty".to_string(),
+            ));
+        }
+        if self.token.bytes().any(|byte| byte.is_ascii_whitespace()) {
+            return Err(SyncError::InvalidConfig(
+                "token must not contain whitespace characters".to_string(),
+            ));
+        }
         let mut header_val = HeaderValue::from_str(&format!("Bearer {}", self.token)).map_err(
             |_| {
                 SyncError::InvalidConfig(
@@ -369,18 +379,35 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_header_chars_in_token_without_leaking_token() {
-        let bad_token = "leak-me-not\r\nX-Injected: 1";
-        let cfg = SyncConfig::new(
-            "https://relay.example.com",
-            bad_token,
-            "dev-1",
-            DevicePlatform::Macos,
-        );
-        let err = cfg.validate().expect_err("newline in token must fail");
-        let msg = err.to_string();
-        assert!(!msg.contains("leak-me-not"));
-        assert!(!msg.contains("X-Injected"));
+    fn rejects_empty_whitespace_and_invalid_header_tokens_without_leaking() {
+        let bad_tokens = [
+            ("", ""),
+            ("   ", ""),
+            ("secret with spaces", "secret"),
+            ("secret\ttab", "secret"),
+            (" leading-secret", "leading-secret"),
+            ("trailing-secret ", "trailing-secret"),
+            ("leak-me-not\r\nX-Injected: 1", "leak-me-not"),
+            ("ctrl\x07secret", "ctrl"),
+        ];
+
+        for (bad_token, needle) in bad_tokens {
+            let cfg = SyncConfig::new(
+                "https://relay.example.com",
+                bad_token,
+                "dev-1",
+                DevicePlatform::Macos,
+            );
+            let err = cfg
+                .validate()
+                .expect_err("empty, whitespace, or control-char token must fail");
+            assert!(matches!(err, SyncError::InvalidConfig(_)));
+            let msg = err.to_string();
+            if !needle.is_empty() {
+                assert!(!msg.contains(needle), "token leaked in error: {msg}");
+            }
+            assert!(!msg.contains("X-Injected"));
+        }
     }
 
     #[test]
