@@ -159,8 +159,15 @@ mod macos_impl {
                 if markers.iter().any(|m| m == "public.png")
                     && let Some(data) = unsafe { pb.dataForType(NSPasteboardTypePNG) }
                 {
-                    let bytes = data.to_vec();
-                    if !bytes.is_empty() {
+                    let len = data.len() as u64;
+                    if len > palex_protocol::MAX_BLOB_BYTES {
+                        return Err(ClipboardError::BlobTooLarge {
+                            actual: len,
+                            limit: palex_protocol::MAX_BLOB_BYTES,
+                        });
+                    }
+                    if len > 0 {
+                        let bytes = data.to_vec();
                         return Ok(Some(ClipboardSnapshot {
                             change_token,
                             markers,
@@ -179,8 +186,15 @@ mod macos_impl {
                     .any(|m| m == "public.tiff" || m == "NeXT TIFF v4.0 pasteboard type")
                     && let Some(data) = unsafe { pb.dataForType(NSPasteboardTypeTIFF) }
                 {
-                    let tiff_bytes = data.to_vec();
-                    if !tiff_bytes.is_empty() {
+                    let len = data.len();
+                    if len > MAX_RAW_TIFF_BYTES {
+                        return Err(ClipboardError::BlobTooLarge {
+                            actual: len as u64,
+                            limit: MAX_RAW_TIFF_BYTES as u64,
+                        });
+                    }
+                    if len > 0 {
+                        let tiff_bytes = data.to_vec();
                         let png_bytes = convert_tiff_to_png(&tiff_bytes)?;
                         return Ok(Some(ClipboardSnapshot {
                             change_token,

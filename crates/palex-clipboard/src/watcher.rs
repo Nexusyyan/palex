@@ -240,7 +240,18 @@ impl ClipboardService {
 
                 let asset = self.blob_store.store_image_bytes(&bytes, Some(&mime))?;
                 if asset.sha256 != raw_sha256 && self.is_echo_suppressed(&asset.sha256, now_ms)? {
-                    let _ = self.blob_store.delete_blob_and_thumb(&asset.blob_path);
+                    let blob_path_str = asset.blob_path.to_string_lossy();
+                    let is_referenced = {
+                        let store = self
+                            .store
+                            .lock()
+                            .map_err(|_| ClipboardError::LockPoisoned)?;
+                        store.get_by_sha256(&asset.sha256)?.is_some()
+                            || store.is_blob_path_referenced(&blob_path_str)?
+                    };
+                    if !is_referenced {
+                        let _ = self.blob_store.delete_blob_and_thumb(&asset.blob_path);
+                    }
                     return Ok(CaptureOutcome::SuppressedEcho {
                         sha256: asset.sha256,
                     });

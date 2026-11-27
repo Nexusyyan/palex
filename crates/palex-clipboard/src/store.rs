@@ -107,7 +107,8 @@ impl StoredClipItem {
             if raw.starts_with("data:") {
                 raw.clone()
             } else {
-                format!("data:image/webp;base64,{raw}")
+                let mime = detect_image_mime_from_base64(raw);
+                format!("data:{mime};base64,{raw}")
             }
         });
 
@@ -680,13 +681,25 @@ impl ClipboardStore {
         Ok((paths, hashes))
     }
 
-    fn is_blob_path_referenced(&self, blob_path: &str) -> ClipboardResult<bool> {
+    /// Returns true if any stored entry currently references `blob_path`.
+    pub fn is_blob_path_referenced(&self, blob_path: &str) -> ClipboardResult<bool> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM clipboard_items WHERE blob_path = ?1",
             params![blob_path],
             |row| row.get(0),
         )?;
         Ok(count > 0)
+    }
+}
+
+fn detect_image_mime_from_base64(raw_b64: &str) -> &'static str {
+    let trimmed = raw_b64.trim();
+    if trimmed.starts_with("/9j/") {
+        "image/jpeg"
+    } else if trimmed.starts_with("iVBOR") {
+        "image/png"
+    } else {
+        "image/webp"
     }
 }
 
