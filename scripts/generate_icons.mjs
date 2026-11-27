@@ -2,10 +2,11 @@
 // Deterministic zero-dependency Palex brand icon & tray asset generator.
 // Renders the approved Option 3 Twin-Sync Interlock emblem on the Terracotta
 // Accent Tile to:
-//   - src-tauri/icons/logo.svg      (1024x1024 master vector)
-//   - public/favicon.svg            (32x32 full-bleed web favicon vector)
-//   - src-tauri/icons/icon.png      (1024x1024 4x4 MSAA master PNG)
-//   - src-tauri/icons/tray-icon.png (44x44 6x6 MSAA monochrome template PNG)
+//   - src-tauri/icons/logo.svg                 (1024x1024 master vector)
+//   - public/favicon.svg                       (32x32 full-bleed web favicon vector)
+//   - src-tauri/icons/icon.png                 (1024x1024 4x4 MSAA master PNG)
+//   - src-tauri/icons/tray-icon.png            (44x44 6x6 MSAA monochrome template PNG)
+//   - src-tauri/icons/tray-{template,light,dark}{,-active,-warn}.png (9 tray variants)
 
 import fs from "node:fs";
 import path from "node:path";
@@ -272,23 +273,52 @@ function renderAppIconPng(size) {
   return encodeRgbaPng(size, size, rgba);
 }
 
-// 44x44 (@2x Retina) monochrome template PNG for macOS menu bar & Windows tray.
-// Exact match for the locked 24x24 Twin-Sync Interlock monochrome mark.
-function renderTrayTemplatePng(size) {
+// Renders a crisp MSAA Twin-Sync Interlock tray PNG with optional bottom-right
+// status indicator dot carved cleanly out of the mark for high-DPI legibility.
+function renderTrayVariantPng(size, options = {}) {
+  const {
+    inkRgb = [43, 41, 38],
+    dotRgb = null,
+    secondaryAlpha = 0.45,
+  } = options;
   const rgba = Buffer.alloc(size * size * 4);
   const samples = 6;
   const invSamples = 1 / (samples * samples);
   const invScale = 24 / size;
 
+  const dotCx = 19.2;
+  const dotCy = 19.2;
+  const dotR = 3.1;
+  const cutoutR = 4.45;
+
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
+      let accR = 0;
+      let accG = 0;
+      let accB = 0;
       let accA = 0;
+
       for (let sy = 0; sy < samples; sy++) {
         const v = (y + (sy + 0.5) / samples) * invScale;
         for (let sx = 0; sx < samples; sx++) {
           const u = (x + (sx + 0.5) / samples) * invScale;
 
-          // Upper-left card (x=3.2..14.4, y=3.4..14.6, rx=3.2) at 0.45 opacity
+          if (dotRgb) {
+            const distDot = sdCircle(u, v, dotCx, dotCy, dotR);
+            if (distDot <= 0) {
+              accR += dotRgb[0] * 255;
+              accG += dotRgb[1] * 255;
+              accB += dotRgb[2] * 255;
+              accA += 255;
+              continue;
+            }
+            // Transparent cutout ring around the status dot for contrast on any bar.
+            if (sdCircle(u, v, dotCx, dotCy, cutoutR) <= 0) {
+              continue;
+            }
+          }
+
+          // Upper-left card (x=3.2..14.4, y=3.4..14.6, rx=3.2)
           const inUpperLeft = sdRoundedBox(u, v, 8.8, 9.0, 5.6, 5.6, 3.2) <= 0;
 
           // Lower-right card (x=9.2..20.8, y=9.4..21.0, rx=3.4) with 4-point spark cutout
@@ -297,26 +327,40 @@ function renderTrayTemplatePng(size) {
             inLowerRightBox && isInsideFourPointSpark(u, v, 15.0, 14.4, 2.6, 0.35, 0.8);
           const inLowerRight = inLowerRightBox && !inSparkHole;
 
-          // Porter-Duff source-over alpha compositing
           let sampleAlpha = 0;
-          if (inUpperLeft) sampleAlpha = 0.45;
+          if (inUpperLeft) sampleAlpha = secondaryAlpha;
           if (inLowerRight) sampleAlpha = 1.0;
 
-          accA += sampleAlpha * 255;
+          if (sampleAlpha > 0) {
+            const a255 = sampleAlpha * 255;
+            accR += inkRgb[0] * a255;
+            accG += inkRgb[1] * a255;
+            accB += inkRgb[2] * a255;
+            accA += a255;
+          }
         }
       }
 
       const idx = (y * size + x) * 4;
-      const alpha = clamp(Math.round(accA * invSamples), 0, 255);
-      // Warm ink RGB (#2b2926); macOS template mode uses alpha channel only.
-      rgba[idx] = 43;
-      rgba[idx + 1] = 41;
-      rgba[idx + 2] = 38;
-      rgba[idx + 3] = alpha;
+      const alpha = accA * invSamples;
+      if (alpha > 0.5) {
+        rgba[idx] = clamp(Math.round(accR / accA), 0, 255);
+        rgba[idx + 1] = clamp(Math.round(accG / accA), 0, 255);
+        rgba[idx + 2] = clamp(Math.round(accB / accA), 0, 255);
+        rgba[idx + 3] = clamp(Math.round(alpha), 0, 255);
+      }
     }
   }
 
   return encodeRgbaPng(size, size, rgba);
+}
+
+function renderTrayTemplatePng(size) {
+  return renderTrayVariantPng(size, {
+    inkRgb: [43, 41, 38],
+    dotRgb: null,
+    secondaryAlpha: 0.45,
+  });
 }
 
 function buildMasterSvgBody() {
@@ -380,6 +424,31 @@ function main() {
   fs.writeFileSync(faviconPath, buildFaviconSvg(), "utf8");
   fs.writeFileSync(masterPngPath, renderAppIconPng(1024));
   fs.writeFileSync(trayPngPath, renderTrayTemplatePng(44));
+
+  // 9 state-aware tray icon variants (macOS template + light/dark taskbar x idle/active/warn).
+  const trayVariants = [
+    { name: "tray-template.png", size: 44, inkRgb: [43, 41, 38], dotRgb: null, secondaryAlpha: 0.45 },
+    { name: "tray-template-active.png", size: 44, inkRgb: [43, 41, 38], dotRgb: [45, 134, 83], secondaryAlpha: 0.48 },
+    { name: "tray-template-warn.png", size: 44, inkRgb: [43, 41, 38], dotRgb: [217, 119, 6], secondaryAlpha: 0.48 },
+    { name: "tray-light.png", size: 44, inkRgb: [43, 41, 38], dotRgb: null, secondaryAlpha: 0.48 },
+    { name: "tray-light-active.png", size: 44, inkRgb: [43, 41, 38], dotRgb: [45, 134, 83], secondaryAlpha: 0.48 },
+    { name: "tray-light-warn.png", size: 44, inkRgb: [43, 41, 38], dotRgb: [217, 119, 6], secondaryAlpha: 0.48 },
+    { name: "tray-dark.png", size: 44, inkRgb: [251, 250, 248], dotRgb: null, secondaryAlpha: 0.56 },
+    { name: "tray-dark-active.png", size: 44, inkRgb: [251, 250, 248], dotRgb: [74, 222, 128], secondaryAlpha: 0.56 },
+    { name: "tray-dark-warn.png", size: 44, inkRgb: [251, 250, 248], dotRgb: [251, 191, 36], secondaryAlpha: 0.56 },
+  ];
+  for (const variant of trayVariants) {
+    const outPath = path.join(ICONS_DIR, variant.name);
+    fs.writeFileSync(
+      outPath,
+      renderTrayVariantPng(variant.size, {
+        inkRgb: variant.inkRgb,
+        dotRgb: variant.dotRgb,
+        secondaryAlpha: variant.secondaryAlpha,
+      }),
+    );
+    console.log(`Generated ${path.relative(ROOT, outPath)} (${variant.size}x${variant.size})`);
+  }
 
   const icoSizes = [16, 24, 32, 48, 64, 128, 256];
   const icoEntries = icoSizes.map((size) => ({

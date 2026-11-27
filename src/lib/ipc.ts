@@ -301,10 +301,40 @@ export async function hidePaletteWindow(): Promise<void> {
   }
 }
 
+export async function showPaletteWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("show_palette_window_cmd", {});
+  }
+}
+
+export async function hideTrayPopup(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("hide_tray_popup", {});
+  }
+}
+
+export async function quitApp(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("quit_app", {});
+  }
+}
+
 export async function closeCurrentWindow(): Promise<void> {
   if (isTauriRuntime()) {
     await getCurrentWindow().close();
   }
+}
+
+export async function subscribeTrayOpened(
+  handler: () => void,
+): Promise<() => void> {
+  if (isTauriRuntime()) {
+    const unlisten = await listen("palex://tray-opened", () => {
+      handler();
+    });
+    return unlisten;
+  }
+  return () => {};
 }
 
 export async function subscribeClipboardUpdated(

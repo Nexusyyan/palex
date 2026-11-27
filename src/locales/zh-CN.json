@@ -421,5 +421,21 @@
       "previewTitle": "表面色板预览",
       "previewDesc": "锁定 Notion / Arc Warm 暖纸中性色与 9 组柔和分类标签。"
     }
+  },
+  "tray": {
+    "ariaLabel": "Palex 系统托盘快捷面板",
+    "openPalette": "打开面板",
+    "syncTitle": "跨设备同步",
+    "syncToggleAria": "开关跨设备同步",
+    "warnAuth": "同步认证失败，点击检查凭据",
+    "warnReconnecting": "中继暂不可达，后台重连中",
+    "appsCount": "{count} 应用",
+    "clipsCount": "{count} 剪贴",
+    "refreshApps": "刷新应用索引",
+    "latestClipBadge": "最近",
+    "copiedLatest": "已复制最近剪贴板",
+    "openSettings": "打开设置...",
+    "openExtensions": "扩展与插件...",
+    "quit": "退出 Palex"
   }
 }

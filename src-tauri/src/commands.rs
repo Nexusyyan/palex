@@ -43,6 +43,9 @@ pub const EVENT_SEARCH_PATCH: &str = "palex://search-patch";
 /// Event emitted as streaming Quick Shell tasks produce stdout/stderr output chunks.
 pub const EVENT_TASK_STREAM: &str = "palex://task-stream";
 
+/// Event emitted right before the custom tray popover becomes visible.
+pub const EVENT_TRAY_OPENED: &str = "palex://tray-opened";
+
 /// Shows and focuses the primary palette window, or hides it when currently visible.
 pub fn toggle_palette_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window(PALETTE_WINDOW_LABEL) else {
@@ -57,6 +60,7 @@ pub fn toggle_palette_window(app: &AppHandle) {
 
 /// Brings the primary palette window forward and gives it keyboard focus.
 pub fn show_palette_window(app: &AppHandle) {
+    crate::tray::hide_tray_popup(app);
     if let Some(window) = app.get_webview_window(PALETTE_WINDOW_LABEL) {
         let _ = window.unminimize();
         let _ = window.show();
@@ -361,6 +365,7 @@ pub async fn update_settings(
     }
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &saved);
     let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
+    crate::tray::update_tray_from_sync(&app, &sync_status);
     Ok(saved)
 }
 
@@ -378,6 +383,7 @@ pub async fn save_sync_token(
     let (response, updated_settings, sync_status) = state.save_sync_token_async(&token).await?;
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
     let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
+    crate::tray::update_tray_from_sync(&app, &sync_status);
     Ok(response)
 }
 
@@ -389,6 +395,7 @@ pub async fn clear_sync_token(
     let (response, updated_settings, sync_status) = state.clear_sync_token_async().await?;
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
     let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
+    crate::tray::update_tray_from_sync(&app, &sync_status);
     Ok(response)
 }
 
@@ -412,6 +419,7 @@ pub async fn save_lan_secret(
     let (response, updated_settings, sync_status) = state.save_lan_secret_async(&secret).await?;
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
     let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
+    crate::tray::update_tray_from_sync(&app, &sync_status);
     Ok(response)
 }
 
@@ -423,6 +431,7 @@ pub async fn clear_lan_secret(
     let (response, updated_settings, sync_status) = state.clear_lan_secret_async().await?;
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
     let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
+    crate::tray::update_tray_from_sync(&app, &sync_status);
     Ok(response)
 }
 
@@ -433,6 +442,7 @@ pub fn get_lan_peers(state: State<'_, Arc<DesktopState>>) -> Result<Vec<LanPeerD
 
 #[tauri::command]
 pub fn open_settings_window(app: AppHandle, section: Option<String>) -> Result<(), String> {
+    crate::tray::hide_tray_popup(&app);
     hide_palette(&app);
     open_or_focus_settings(&app, section.as_deref())
 }
@@ -440,4 +450,22 @@ pub fn open_settings_window(app: AppHandle, section: Option<String>) -> Result<(
 #[tauri::command]
 pub fn hide_palette_window(app: AppHandle) {
     hide_palette(&app);
+}
+
+#[tauri::command]
+pub fn show_palette_window_cmd(app: AppHandle) {
+    crate::tray::hide_tray_popup(&app);
+    show_palette_window(&app);
+}
+
+#[tauri::command]
+pub fn hide_tray_popup(app: AppHandle) {
+    crate::tray::hide_tray_popup(&app);
+}
+
+#[tauri::command]
+pub fn quit_app(app: AppHandle, state: State<'_, Arc<DesktopState>>) {
+    crate::tray::hide_tray_popup(&app);
+    state.shutdown();
+    app.exit(0);
 }

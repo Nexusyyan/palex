@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { CommandPalette } from "./components/CommandPalette";
 import { CheckIcon } from "./components/Icons";
 import { SettingsView } from "./components/SettingsView";
+import { TrayPopup } from "./components/TrayPopup";
 import { I18nProvider, translate } from "./lib/i18n";
 import {
   closeCurrentWindow,
@@ -34,7 +35,7 @@ import type {
   ThemeMode,
 } from "./types/ipc";
 
-export type AppViewMode = "palette" | "settings";
+export type AppViewMode = "palette" | "settings" | "tray";
 
 const VALID_SETTINGS_SECTIONS: readonly SettingsSectionId[] = [
   "general",
@@ -54,6 +55,9 @@ function resolveInitialView(): AppViewMode {
   const params = new URLSearchParams(window.location.search);
   const queryView = params.get("view");
   const hash = window.location.hash.replace(/^#\/?/, "").toLowerCase();
+  if (queryView === "tray" || hash === "tray") {
+    return "tray";
+  }
   if (queryView === "settings" || hash === "settings") {
     return "settings";
   }
@@ -351,6 +355,17 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
           onUpdateSettings={handleUpdateSettings}
           onRefreshState={refreshSettingsAndSync}
           onBackToPalette={handleBackToPalette}
+          onNotify={notify}
+        />
+      ) : view === "tray" ? (
+        <TrayPopup
+          settings={settings}
+          syncStatus={syncStatus}
+          resolvedTheme={resolvedTheme}
+          onUpdateSettings={handleUpdateSettings}
+          onOpenPalette={handleBackToPalette}
+          onOpenSettings={handleOpenSettings}
+          onRefreshState={refreshSettingsAndSync}
           onNotify={notify}
         />
       ) : (

@@ -7,6 +7,7 @@ pub mod settings;
 pub mod state;
 pub mod sync_manager;
 pub mod token_store;
+pub mod tray;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,16 +20,12 @@ use palex_clipboard::{
 use palex_core::{FrecencyStore, IconCache, IconCacheConfig, LauncherEngine};
 use palex_plugin_api::{SearchPatchEvent, TaskStreamEvent};
 use serde::Deserialize;
-use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
 
 use crate::commands::{
     EVENT_CLIPBOARD_UPDATED, EVENT_SEARCH_PATCH, EVENT_SETTINGS_UPDATED, EVENT_SYNC_STATUS,
-    EVENT_TASK_STREAM, PALETTE_WINDOW_LABEL, hide_palette, open_or_focus_settings,
-    register_global_hotkey, toggle_palette_window,
+    EVENT_TASK_STREAM, PALETTE_WINDOW_LABEL, register_global_hotkey, toggle_palette_window,
 };
 use crate::settings::{AppSettings, load_settings, save_settings};
 use crate::state::DesktopState;
@@ -50,6 +47,7 @@ impl DesktopEventSink for TauriEventSink {
 
     fn emit_sync_status(&self, status: &SyncStatusDto) {
         let _ = self.app.emit(EVENT_SYNC_STATUS, status);
+        tray::update_tray_from_sync(&self.app, status);
     }
 
     fn emit_search_patch(&self, patch: &SearchPatchEvent) {
@@ -109,65 +107,6 @@ fn resolve_data_and_cache_dirs(app: &tauri::App) -> Result<(PathBuf, PathBuf), S
         .app_cache_dir()
         .unwrap_or_else(|_| data_dir.join("cache"));
     Ok((data_dir, cache_dir))
-}
-
-fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    let toggle_item = MenuItem::with_id(app, "tray_toggle", "Toggle Palex", true, None::<&str>)?;
-    let settings_item = MenuItem::with_id(app, "tray_settings", "Settings...", true, None::<&str>)?;
-    let refresh_item =
-        MenuItem::with_id(app, "tray_refresh", "Refresh App Index", true, None::<&str>)?;
-    let separator = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "tray_quit", "Quit Palex", true, None::<&str>)?;
-
-    let menu = Menu::with_items(
-        app,
-        &[
-            &toggle_item,
-            &settings_item,
-            &refresh_item,
-            &separator,
-            &quit_item,
-        ],
-    )?;
-
-    let icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
-    let builder = TrayIconBuilder::with_id("palex-tray")
-        .icon(icon)
-        .tooltip("Palex")
-        .menu(&menu)
-        .show_menu_on_left_click(true)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "tray_toggle" => toggle_palette_window(app),
-            "tray_settings" => {
-                hide_palette(app);
-                if let Err(err) = open_or_focus_settings(app, None) {
-                    eprintln!("[palex] warning: {err}");
-                }
-            }
-            "tray_refresh" => {
-                let app_handle = app.clone();
-                let state = Arc::clone(app.state::<Arc<DesktopState>>().inner());
-                let _ = thread::Builder::new()
-                    .name("palex-tray-refresh".to_string())
-                    .spawn(move || {
-                        if state.refresh_app_index().is_ok() {
-                            let _ = app_handle.emit(EVENT_CLIPBOARD_UPDATED, ());
-                        }
-                    });
-            }
-            "tray_quit" => {
-                let state = app.state::<Arc<DesktopState>>();
-                state.shutdown();
-                app.exit(0);
-            }
-            _ => {}
-        });
-
-    #[cfg(target_os = "macos")]
-    let builder = builder.icon_as_template(true);
-
-    builder.build(app)?;
-    Ok(())
 }
 
 /// Boots the Palex desktop runtime, IPC commands, system tray, hotkey, and background watcher.
@@ -300,7 +239,7 @@ pub fn run() {
                 });
 
             app.manage(desktop_state);
-            setup_tray(app)?;
+            tray::setup_tray(app.handle())?;
 
             Ok(())
         })
@@ -329,6 +268,9 @@ pub fn run() {
             commands::get_lan_peers,
             commands::open_settings_window,
             commands::hide_palette_window,
+            commands::show_palette_window_cmd,
+            commands::hide_tray_popup,
+            commands::quit_app,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Palex desktop host");
