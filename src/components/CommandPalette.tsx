@@ -56,9 +56,11 @@ import {
   PinIcon,
   PowerIcon,
   PuzzleIcon,
+  RefreshIcon,
   SearchIcon,
   ServerIcon,
   SettingsIcon,
+  ShieldIcon,
   SunIcon,
   SwatchIcon,
   TerminalIcon,
@@ -182,22 +184,27 @@ function renderBuiltinGlyph(name: string) {
     case "file":
       return <FileIcon size={16} />;
     case "translate":
+    case "languages":
       return <TranslateIcon size={16} />;
     case "terminal":
       return <TerminalIcon size={16} />;
     case "server":
       return <ServerIcon size={16} />;
     case "globe":
+    case "network":
       return <GlobeIcon size={16} />;
     case "currency":
       return <CoinsIcon size={16} />;
     case "swatch":
+    case "palette":
       return <SwatchIcon size={16} />;
     case "code":
+    case "hash":
       return <CodeIcon size={16} />;
     case "power":
       return <PowerIcon size={16} />;
     case "calc":
+    case "calculator":
       return <EqualsIcon size={16} />;
     case "app":
       return <AppWindowIcon size={16} />;
@@ -205,6 +212,16 @@ function renderBuiltinGlyph(name: string) {
       return <ClipboardIcon size={16} />;
     case "search":
       return <SearchIcon size={16} />;
+    case "moon":
+      return <MoonIcon size={16} />;
+    case "contrast":
+      return <SunIcon size={16} />;
+    case "trash":
+      return <TrashIcon size={16} />;
+    case "refresh":
+      return <RefreshIcon size={16} />;
+    case "lock":
+      return <ShieldIcon size={16} />;
     default:
       return <PuzzleIcon size={16} />;
   }
@@ -954,9 +971,20 @@ export function CommandPalette({
         );
       } else if (item.icon.kind === "builtin") {
         const tone: PastelTone = item.icon.tone ?? "sand";
+        const isColorSwatch =
+          item.icon.name === "swatch" ||
+          item.icon.name === "palette" ||
+          item.preview?.kind === "color_swatch";
         return (
-          <span className={`palex-row-icon palex-tile--${tone}`}>
-            {renderBuiltinGlyph(item.icon.name)}
+          <span
+            className={`palex-row-icon palex-tile--${tone}`}
+            data-icon={isColorSwatch ? "swatch" : item.icon.name}
+          >
+            {isColorSwatch ? (
+              <SwatchIcon size={16} />
+            ) : (
+              renderBuiltinGlyph(item.icon.name)
+            )}
           </span>
         );
       }
@@ -971,6 +999,14 @@ export function CommandPalette({
             alt=""
             onError={() => markIconBroken(iconUrl)}
           />
+        </span>
+      );
+    }
+
+    if (item.preview?.kind === "color_swatch") {
+      return (
+        <span className="palex-row-icon palex-tile--peach" data-icon="swatch">
+          <SwatchIcon size={16} />
         </span>
       );
     }

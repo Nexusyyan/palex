@@ -75,6 +75,33 @@ function healthTagClass(health: ExtensionHealthState): string {
   }
 }
 
+export function formatFileSearchBadge(result: FileSearchTestDto): string {
+  const backendName = result.backendName.trim();
+  const version = result.version?.trim() ?? "";
+  if (!version) {
+    return backendName;
+  }
+  if (backendName.toLowerCase().includes(version.toLowerCase())) {
+    return backendName;
+  }
+  return `${backendName} (${version})`;
+}
+
+export function formatFileSearchBanner(result: FileSearchTestDto): string {
+  const backendName = result.backendName.trim();
+  const message = result.message.trim();
+  if (!backendName) {
+    return message;
+  }
+  if (!message) {
+    return backendName;
+  }
+  if (message.toLowerCase().startsWith(backendName.toLowerCase())) {
+    return message;
+  }
+  return `${backendName}: ${message}`;
+}
+
 interface ExtensionsSettingsSectionProps {
   settings: AppSettings;
   onUpdateSettings: (next: AppSettings, toastMessage?: string) => Promise<void>;
@@ -655,9 +682,7 @@ export function ExtensionsSettingsSection({
                   }`}
                 >
                   {fileSearchTest
-                    ? `${fileSearchTest.backendName}${
-                        fileSearchTest.version ? ` (${fileSearchTest.version})` : ""
-                      }`
+                    ? formatFileSearchBadge(fileSearchTest)
                     : builtinFileSummary?.healthMessage ||
                       (ext.fileSearch.enabled
                         ? t("settings.extensionsFields.healthReady")
@@ -819,7 +844,7 @@ export function ExtensionsSettingsSection({
             >
               {fileSearchTest.ok ? <CheckIcon size={14} /> : <AlertCircleIcon size={14} />}
               <span className="ui-tabular">
-                {`${fileSearchTest.backendName}: ${fileSearchTest.message}`}
+                {formatFileSearchBanner(fileSearchTest)}
               </span>
             </div>
           )}
