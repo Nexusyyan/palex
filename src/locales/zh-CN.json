@@ -1,0 +1,40 @@
+{
+  "app": {
+    "name": "Palex",
+    "tagline": "轻量跨平台命令面板与跨设备剪贴板同步"
+  },
+  "palette": {
+    "searchPlaceholder": "搜索应用、快捷命令或剪贴板历史...",
+    "tabs": {
+      "all": "全部",
+      "apps": "应用",
+      "clipboard": "剪贴板",
+      "pinned": "已置顶"
+    },
+    "empty": "没有找到匹配项",
+    "hints": {
+      "open": "打开 / 粘贴",
+      "copy": "复制",
+      "pin": "置顶",
+      "dismiss": "隐藏"
+    }
+  },
+  "sync": {
+    "connected": "已同步",
+    "offline": "离线",
+    "reconnecting": "正在重连..."
+  },
+  "settings": {
+    "title": "设置",
+    "general": "通用",
+    "clipboard": "剪贴板",
+    "sync": "同步与中继",
+    "appearance": "外观",
+    "language": "语言",
+    "theme": {
+      "light": "浅色",
+      "dark": "深色",
+      "system": "跟随系统"
+    }
+  }
+}

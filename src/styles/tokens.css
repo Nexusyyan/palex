@@ -1,0 +1,177 @@
+/* ============================================================================
+   UI Style Preset: 04-notion-arc-warm (Notion / Arc Warm)
+   Accent (Light / Dark): #e2573a / #f0785d (Terracotta / Coral)
+   Depth Physics: Warm paper/charcoal + warm-brown alpha lines + soft shadows
+   Supports: :root[data-theme="light"|"dark"] and .dark class
+   ============================================================================ */
+
+:root {
+  --ui-font-sans: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Inter", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --ui-font-display: var(--ui-font-sans);
+  --ui-font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+
+  --ui-space-unit: 4px;
+  --ui-titlebar-h: 48px;
+  --ui-sidebar-w: 240px;
+  --ui-row-h: 54px;
+
+  --ui-radius-xs: 6px;
+  --ui-radius-sm: 9px;
+  --ui-radius-md: 10px;
+  --ui-radius-lg: 14px;
+  --ui-radius-xl: 18px;
+  --ui-radius-pill: 9999px;
+
+  --ui-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --ui-ease-fast: 160ms ease;
+  --notion-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
+}
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Unified semantic surfaces */
+  --ui-bg-chrome: #f5f3ef;
+  --ui-bg-sidebar: #f5f3ef;
+  --ui-bg-canvas: #fbfaf8;
+  --ui-bg-surface: #ffffff;
+  --ui-bg-elevated: #ffffff;
+  --ui-bg-subtle: #f8f6f2;
+  --ui-bg-inset: rgba(70, 52, 28, 0.075);
+  --ui-bg-control: #ffffff;
+  --ui-bg-hover: rgba(70, 52, 28, 0.055);
+  --ui-bg-press: rgba(70, 52, 28, 0.09);
+  --ui-bg-selected: #f1ede6;
+
+  /* Unified semantic borders */
+  --ui-border-subtle: rgba(70, 52, 28, 0.12);
+  --ui-border-control: rgba(70, 52, 28, 0.2);
+  --ui-border-strong: rgba(70, 52, 28, 0.2);
+
+  /* Unified semantic typography */
+  --ui-text-primary: #2b2926;
+  --ui-text-secondary: #625c53;
+  --ui-text-muted: #6e685e;
+
+  /* Unified semantic accent */
+  --ui-accent: #cf4529;
+  --ui-accent-hover: #bd3d23;
+  --ui-accent-text: #b43a21;
+  --ui-on-accent: #ffffff;
+  --ui-accent-soft: rgba(226, 87, 58, 0.11);
+  --ui-accent-border: rgba(226, 87, 58, 0.32);
+
+  /* Unified semantic status */
+  --ui-ok: #2c7a4b;
+  --ui-ok-soft: #e4efe2;
+  --ui-warn: #8a6a07;
+  --ui-warn-soft: #f6eccb;
+  --ui-danger: #b3382c;
+  --ui-danger-soft: #f6e2e2;
+
+  /* Focus, scrim, shadows, toast */
+  --ui-focus: #cf4529;
+  --ui-scrim: rgba(40, 30, 18, 0.4);
+  --ui-shadow-card: 0 1px 2px rgba(60, 40, 10, 0.07), 0 1px 1px rgba(60, 40, 10, 0.04);
+  --ui-shadow-control: 0 1px 2px rgba(60, 40, 10, 0.07), 0 1px 1px rgba(60, 40, 10, 0.04);
+  --ui-shadow-popover: 0 6px 16px -2px rgba(60, 40, 10, 0.1), 0 1px 3px rgba(60, 40, 10, 0.07);
+  --ui-shadow-modal: 0 24px 56px -10px rgba(60, 40, 10, 0.28), 0 6px 16px rgba(60, 40, 10, 0.1);
+  --ui-toast-bg: #2b2926;
+  --ui-toast-fg: #fbfaf8;
+
+  /* Preset signature tokens: warm accent + 9 pastel tag pairs */
+  --notion-accent-dot: #e2573a;
+  --notion-accent-row: rgba(226, 87, 58, 0.065);
+  --notion-sw-on: #2b2926;
+  --notion-sw-off: #948c80;
+  --notion-sand-bg: #f1ebe0;   --notion-sand-fg: #6b5a3a;
+  --notion-sage-bg: #e4efe2;   --notion-sage-fg: #35653a;
+  --notion-sky-bg: #e1ecf5;    --notion-sky-fg: #2f5d86;
+  --notion-lilac-bg: #ece6f4;  --notion-lilac-fg: #5d4687;
+  --notion-butter-bg: #f6eccb; --notion-butter-fg: #745410;
+  --notion-rose-bg: #f6e2e2;   --notion-rose-fg: #8a3a3a;
+  --notion-teal-bg: #dcefee;   --notion-teal-fg: #25666a;
+  --notion-peach-bg: #fae5d8;  --notion-peach-fg: #94461f;
+  --notion-gray-bg: #eceae6;   --notion-gray-fg: #5d5850;
+}
+
+:root[data-theme="dark"],
+.dark {
+  color-scheme: dark;
+
+  /* Unified semantic surfaces */
+  --ui-bg-chrome: #262523;
+  --ui-bg-sidebar: #262523;
+  --ui-bg-canvas: #1f1e1c;
+  --ui-bg-surface: #2a2927;
+  --ui-bg-elevated: #302e2b;
+  --ui-bg-subtle: #302e2b;
+  --ui-bg-inset: rgba(0, 0, 0, 0.28);
+  --ui-bg-control: #2a2927;
+  --ui-bg-hover: rgba(255, 240, 220, 0.055);
+  --ui-bg-press: rgba(255, 240, 220, 0.1);
+  --ui-bg-selected: #34322e;
+
+  /* Unified semantic borders */
+  --ui-border-subtle: rgba(255, 240, 220, 0.09);
+  --ui-border-control: rgba(255, 240, 220, 0.17);
+  --ui-border-strong: rgba(255, 240, 220, 0.17);
+
+  /* Unified semantic typography */
+  --ui-text-primary: #eeeae3;
+  --ui-text-secondary: #b4ada2;
+  --ui-text-muted: #a39c91;
+
+  /* Unified semantic accent */
+  --ui-accent: #f0785d;
+  --ui-accent-hover: #f58d75;
+  --ui-accent-text: #f59a84;
+  --ui-on-accent: #1f1e1c;
+  --ui-accent-soft: rgba(240, 120, 93, 0.16);
+  --ui-accent-border: rgba(240, 120, 93, 0.36);
+
+  /* Unified semantic status */
+  --ui-ok: #74c493;
+  --ui-ok-soft: #2c3a2c;
+  --ui-warn: #e2bd5a;
+  --ui-warn-soft: #3d3720;
+  --ui-danger: #f28b7d;
+  --ui-danger-soft: #432b2b;
+
+  /* Focus, scrim, shadows, toast */
+  --ui-focus: #f58d75;
+  --ui-scrim: rgba(15, 12, 8, 0.56);
+  --ui-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --ui-shadow-control: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --ui-shadow-popover: 0 8px 20px -4px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --ui-shadow-modal: 0 28px 64px -10px rgba(0, 0, 0, 0.65), 0 6px 16px rgba(0, 0, 0, 0.4);
+  --ui-toast-bg: #eeeae3;
+  --ui-toast-fg: #1f1e1c;
+
+  /* Preset signature tokens: warm accent + 9 dark pastel tag pairs */
+  --notion-accent-dot: #f0785d;
+  --notion-accent-row: rgba(240, 120, 93, 0.08);
+  --notion-sw-on: #eeeae3;
+  --notion-sw-off: #7d766b;
+  --notion-sand-bg: #3a352b;   --notion-sand-fg: #dcc9a0;
+  --notion-sage-bg: #2c3a2c;   --notion-sage-fg: #a9d3a3;
+  --notion-sky-bg: #283643;    --notion-sky-fg: #9cc4e6;
+  --notion-lilac-bg: #352f43;  --notion-lilac-fg: #c5b3ea;
+  --notion-butter-bg: #3d3720; --notion-butter-fg: #e5cf85;
+  --notion-rose-bg: #432b2b;   --notion-rose-fg: #efaaa8;
+  --notion-teal-bg: #243a3a;   --notion-teal-fg: #8fd0d0;
+  --notion-peach-bg: #43302a;  --notion-peach-fg: #f2b394;
+  --notion-gray-bg: #34322f;   --notion-gray-fg: #bdb7ad;
+}
+
+.ui-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-theme-transition,
+  .ui-theme-transition * {
+    transition-duration: 0.001ms !important;
+  }
+}
