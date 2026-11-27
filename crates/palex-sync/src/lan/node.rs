@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::client::compute_backoff_ms;
@@ -22,7 +22,7 @@ use crate::lan::config::LanConfig;
 use crate::lan::crypto::derive_group_fingerprint;
 use crate::lan::discovery::{DiscoveredPeer, DiscoveryTaskConfig, run_discovery_loop};
 use crate::lan::error::LanError;
-use crate::lan::protocol::{BLOB_CHUNK_SIZE, LanFrame};
+use crate::lan::protocol::{BLOB_CHUNK_SIZE, LanFrame, MAX_DELETE_ID_BYTES};
 use crate::lan::transport::{
     DEFAULT_HANDSHAKE_TIMEOUT, EncryptedReader, EncryptedStream, EncryptedWriter, PeerIdentity,
     handshake_client, handshake_server,
@@ -30,9 +30,15 @@ use crate::lan::transport::{
 
 const CTRL_CHANNEL_CAPACITY: usize = 256;
 const BLOB_CHANNEL_CAPACITY: usize = 16;
+const PENDING_BLOB_CHANNEL_CAPACITY: usize = 16;
 const MAX_CONCURRENT_BLOB_SERVES: usize = 4;
+const MAX_QUEUED_BLOB_REQUESTS: usize = 32;
+const MAX_CONCURRENT_HANDSHAKES: usize = 32;
+const MAX_CONCURRENT_DIALS: usize = 16;
+const MAX_DISCOVERED_PEERS: usize = 64;
 const DIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const BLOB_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 const INITIAL_RECONNECT_BACKOFF_MS: u64 = 400;
 const MAX_RECONNECT_BACKOFF_MS: u64 = 15_000;
 const AUTH_REJECT_BACKOFF_MS: u64 = 5_000;
@@ -147,7 +153,7 @@ struct ActivePeerSender {
 struct SharedState {
     active_senders: RwLock<HashMap<String, ActivePeerSender>>,
     peers_snapshot: RwLock<Vec<LanPeerInfo>>,
-    pending_blobs: Mutex<HashMap<(u64, u64), mpsc::UnboundedSender<BlobResponse>>>,
+    pending_blobs: Mutex<HashMap<(u64, u64), mpsc::Sender<BlobResponse>>>,
     next_blob_req_id: AtomicU64,
 }
 
@@ -161,15 +167,15 @@ impl SharedState {
         }
     }
 
-    fn deliver_blob_response(&self, conn_id: u64, request_id: u64, response: BlobResponse) {
-        let sender = self
-            .pending_blobs
+    fn lookup_blob_sender(
+        &self,
+        conn_id: u64,
+        request_id: u64,
+    ) -> Option<mpsc::Sender<BlobResponse>> {
+        self.pending_blobs
             .lock()
             .ok()
-            .and_then(|map| map.get(&(conn_id, request_id)).cloned());
-        if let Some(tx) = sender {
-            let _ = tx.send(response);
-        }
+            .and_then(|map| map.get(&(conn_id, request_id)).cloned())
     }
 
     fn notify_connection_closed(&self, conn_id: u64) {
@@ -184,8 +190,9 @@ impl SharedState {
                 }
             });
         }
+        // Best-effort non-blocking signal; dropping the remaining senders closes the channels.
         for tx in to_notify {
-            let _ = tx.send(BlobResponse::Disconnected);
+            let _ = tx.try_send(BlobResponse::Disconnected);
         }
     }
 }
@@ -264,8 +271,11 @@ impl LanHandle {
             ));
         }
         item.validate()?;
-
         let origin = item.origin_device_id.clone();
+        let frame = LanFrame::PushItem { item };
+        // Validate wire encodability and max frame size BEFORE queuing to peer writers.
+        let _ = frame.encode().map_err(SyncError::from)?;
+
         let senders: Vec<ActivePeerSender> = self
             .shared
             .active_senders
@@ -278,11 +288,7 @@ impl LanHandle {
             if peer.device_id == origin {
                 continue;
             }
-            if peer
-                .ctrl_tx
-                .try_send(LanFrame::PushItem { item: item.clone() })
-                .is_ok()
-            {
+            if peer.ctrl_tx.try_send(frame.clone()).is_ok() {
                 sent += 1;
             }
         }
@@ -294,11 +300,16 @@ impl LanHandle {
         if self.shutdown_guard.is_shutting_down() {
             return Err(SyncError::Shutdown);
         }
-        if id.trim().is_empty() {
-            return Err(SyncError::InvalidConfig(
-                "delete item id must not be empty".to_string(),
-            ));
+        if id.trim().is_empty() || id.len() > MAX_DELETE_ID_BYTES {
+            return Err(SyncError::InvalidConfig(format!(
+                "delete item id must be non-empty and <= {MAX_DELETE_ID_BYTES} bytes"
+            )));
         }
+        let frame = LanFrame::DeleteItem { id };
+        // Validate wire encodability BEFORE queuing so peer writers never error on local input.
+        let _ = frame
+            .encode()
+            .map_err(|err| SyncError::InvalidConfig(err.to_string()))?;
 
         let senders: Vec<ActivePeerSender> = self
             .shared
@@ -309,11 +320,7 @@ impl LanHandle {
 
         let mut sent = 0usize;
         for peer in senders {
-            if peer
-                .ctrl_tx
-                .try_send(LanFrame::DeleteItem { id: id.clone() })
-                .is_ok()
-            {
+            if peer.ctrl_tx.try_send(frame.clone()).is_ok() {
                 sent += 1;
             }
         }
@@ -425,7 +432,7 @@ impl LanHandle {
     ) -> Result<Vec<u8>, SyncError> {
         let request_id = self.shared.next_blob_req_id.fetch_add(1, Ordering::Relaxed);
         let key = (peer.conn_id, request_id);
-        let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
+        let (resp_tx, mut resp_rx) = mpsc::channel(PENDING_BLOB_CHANNEL_CAPACITY);
 
         {
             let mut pending = self
@@ -495,6 +502,12 @@ impl LanHandle {
                             actual: total_size,
                             limit: MAX_BLOB_BYTES,
                         });
+                    }
+                    if data.is_empty() && (!is_last || total_size > 0) {
+                        return Err(SyncError::Io(
+                            "peer sent empty BlobChunk for non-zero or non-final transfer"
+                                .to_string(),
+                        ));
                     }
                     match expected_total {
                         None => {
@@ -598,7 +611,7 @@ impl LanNode {
         let worker = LanNodeWorker {
             config,
             listen_port,
-            listener,
+            listener: Some(listener),
             manual_peers,
             blob_provider,
             shared: Arc::clone(&shared),
@@ -712,7 +725,7 @@ enum CoordinatorMsg {
 struct LanNodeWorker {
     config: LanConfig,
     listen_port: u16,
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     manual_peers: Vec<String>,
     blob_provider: Arc<dyn LocalBlobProvider>,
     shared: Arc<SharedState>,
@@ -724,6 +737,8 @@ struct LanNodeWorker {
 
 impl LanNodeWorker {
     async fn run(mut self) {
+        let listener = self.listener.take().expect("LAN TCP listener initialized");
+        let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let (coord_tx, mut coord_rx) = mpsc::unbounded_channel::<CoordinatorMsg>();
         let (disc_tx, mut disc_rx) = mpsc::unbounded_channel::<DiscoveredPeer>();
 
@@ -790,14 +805,19 @@ impl LanNodeWorker {
                     break;
                 }
 
-                accept_res = self.listener.accept() => {
+                accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, peer_addr)) => {
+                            let Ok(hs_permit) = Arc::clone(&handshake_sem).try_acquire_owned() else {
+                                drop(stream);
+                                continue;
+                            };
                             let tx = coord_tx.clone();
                             let local_id = self.config.device_id.clone();
                             let local_platform = self.config.platform;
                             let secret = self.config.pairing_secret.clone();
                             tokio::spawn(async move {
+                                let _permit = hs_permit;
                                 let result = handshake_server(
                                     stream,
                                     &local_id,
@@ -960,8 +980,11 @@ impl LanNodeWorker {
                             let mut peer_addr_copy = None;
                             if let Some(record) = peers.get_mut(&peer_id)
                                 && record.active.as_ref().is_some_and(|a| a.conn_id == conn_id)
+                                && let Some(active) = record.active.take()
                             {
-                                record.active = None;
+                                // Immediately flip close_rx so sibling reader/writer and pending
+                                // serve_blob_request tasks abort promptly.
+                                let _ = active.close_tx.send(true);
                                 record.latency_ms = None;
                                 peer_addr_copy = Some(record.address.clone());
                                 closed_active = true;
@@ -1008,7 +1031,9 @@ impl LanNodeWorker {
             }
         }
 
-        // Cooperative shutdown: close all active peer connections and discovery task.
+        // Cooperative shutdown: drop listener first so listen_port is strictly released before
+        // signaling shutdown_done_tx, then close all active peer connections and discovery task.
+        drop(listener);
         for record in peers.values_mut() {
             if let Some(active) = record.active.take() {
                 let _ = active.close_tx.send(true);
@@ -1071,6 +1096,11 @@ impl LanNodeWorker {
             } else {
                 LanDiscoverySource::Multicast
             };
+            if source == LanDiscoverySource::Multicast
+                && unauthenticated_multicast_peer_count(peers) >= MAX_DISCOVERED_PEERS
+            {
+                return;
+            }
             peers.insert(
                 discovered.device_id.clone(),
                 PeerRecord {
@@ -1091,6 +1121,13 @@ impl LanNodeWorker {
             existing_target.resolved_addr = Some(discovered.address);
             existing_target.last_seen_instant = now;
         } else {
+            let multicast_targets = dial_targets
+                .values()
+                .filter(|t| t.source == LanDiscoverySource::Multicast)
+                .count();
+            if multicast_targets >= MAX_DISCOVERED_PEERS {
+                return;
+            }
             dial_targets.insert(
                 addr_str.clone(),
                 DialTarget {
@@ -1297,15 +1334,36 @@ impl LanNodeWorker {
             .map(|record| record.address.as_str())
             .collect();
 
+        let mut in_flight_count = dial_targets.values().filter(|t| t.in_flight).count();
+        let mut in_flight_device_ids: HashSet<String> = dial_targets
+            .values()
+            .filter(|t| t.in_flight)
+            .filter_map(|t| t.known_device_id.clone())
+            .collect();
+
         for target in dial_targets.values_mut() {
+            if in_flight_count >= MAX_CONCURRENT_DIALS {
+                break;
+            }
             if target.in_flight || target.next_retry_at > now {
                 continue;
             }
             if is_target_connected(target, peers, &connected_addrs) {
                 continue;
             }
+            if target
+                .known_device_id
+                .as_ref()
+                .is_some_and(|id| in_flight_device_ids.contains(id))
+            {
+                continue;
+            }
 
             target.in_flight = true;
+            in_flight_count += 1;
+            if let Some(ref dev_id) = target.known_device_id {
+                in_flight_device_ids.insert(dev_id.clone());
+            }
             let addr = target.address.clone();
             let source = target.source;
             let tx = coord_tx.clone();
@@ -1508,11 +1566,77 @@ impl LanNodeWorker {
             }
         };
 
-        if &next_status != last_published {
+        if !lan_status_semantically_eq(&next_status, last_published) {
             *last_published = next_status.clone();
             let _ = self.status_tx.send(next_status.clone());
             let _ = self.event_tx.send(LanEvent::StatusChanged(next_status));
         }
+    }
+}
+
+fn unauthenticated_multicast_peer_count(peers: &HashMap<String, PeerRecord>) -> usize {
+    peers
+        .values()
+        .filter(|record| {
+            record.discovered_via == LanDiscoverySource::Multicast && record.active.is_none()
+        })
+        .count()
+}
+
+fn lan_peer_semantically_eq(left: &LanPeerInfo, right: &LanPeerInfo) -> bool {
+    left.device_id == right.device_id
+        && left.platform == right.platform
+        && left.address == right.address
+        && left.connected == right.connected
+        && left.latency_ms == right.latency_ms
+        && left.discovered_via == right.discovered_via
+}
+
+fn lan_status_semantically_eq(left: &LanStatus, right: &LanStatus) -> bool {
+    match (left, right) {
+        (LanStatus::Disabled, LanStatus::Disabled) => true,
+        (
+            LanStatus::Listening {
+                listen_port: lp_a,
+                peers: peers_a,
+            },
+            LanStatus::Listening {
+                listen_port: lp_b,
+                peers: peers_b,
+            },
+        ) => {
+            lp_a == lp_b
+                && peers_a.len() == peers_b.len()
+                && peers_a
+                    .iter()
+                    .zip(peers_b.iter())
+                    .all(|(a, b)| lan_peer_semantically_eq(a, b))
+        }
+        (
+            LanStatus::Connected {
+                listen_port: lp_a,
+                latency_ms: lat_a,
+                peers: peers_a,
+            },
+            LanStatus::Connected {
+                listen_port: lp_b,
+                latency_ms: lat_b,
+                peers: peers_b,
+            },
+        ) => {
+            lp_a == lp_b
+                && lat_a == lat_b
+                && peers_a.len() == peers_b.len()
+                && peers_a
+                    .iter()
+                    .zip(peers_b.iter())
+                    .all(|(a, b)| lan_peer_semantically_eq(a, b))
+        }
+        (
+            LanStatus::Error { message: msg_a },
+            LanStatus::Error { message: msg_b },
+        ) => msg_a == msg_b,
+        _ => false,
     }
 }
 
@@ -1592,6 +1716,7 @@ async fn run_peer_reader(
     mut close_rx: watch::Receiver<bool>,
 ) {
     let blob_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_BLOB_SERVES));
+    let blob_queue_sem = Arc::new(Semaphore::new(MAX_QUEUED_BLOB_REQUESTS));
 
     loop {
         let frame_res = tokio::select! {
@@ -1620,29 +1745,49 @@ async fn run_peer_reader(
                 is_last,
                 data,
             } => {
-                shared.deliver_blob_response(
-                    conn_id,
-                    request_id,
-                    BlobResponse::Chunk {
+                if let Some(tx) = shared.lookup_blob_sender(conn_id, request_id) {
+                    let response = BlobResponse::Chunk {
                         sha256,
                         offset,
                         total_size,
                         is_last,
                         data,
-                    },
-                );
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut close_rx) => break,
+                        _ = tx.send(response) => {}
+                    }
+                }
             }
             LanFrame::BlobNotFound { request_id, .. } => {
-                shared.deliver_blob_response(conn_id, request_id, BlobResponse::NotFound);
+                if let Some(tx) = shared.lookup_blob_sender(conn_id, request_id) {
+                    tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut close_rx) => break,
+                        _ = tx.send(BlobResponse::NotFound) => {}
+                    }
+                }
             }
             LanFrame::BlobRequest { request_id, sha256 } => {
+                let Ok(queue_permit) = Arc::clone(&blob_queue_sem).try_acquire_owned() else {
+                    let _ = ctrl_tx.try_send(LanFrame::BlobNotFound { request_id, sha256 });
+                    continue;
+                };
                 let provider = Arc::clone(&blob_provider);
                 let ctrl = ctrl_tx.clone();
                 let bulk = blob_tx.clone();
                 let sem = Arc::clone(&blob_sem);
                 let close = close_rx.clone();
                 tokio::spawn(serve_blob_request(
-                    request_id, sha256, provider, ctrl, bulk, sem, close,
+                    request_id,
+                    sha256,
+                    provider,
+                    ctrl,
+                    bulk,
+                    sem,
+                    queue_permit,
+                    close,
                 ));
             }
             other @ (LanFrame::PushItem { .. }
@@ -1692,15 +1837,21 @@ async fn run_peer_writer(
             }
         };
 
-        if writer.send_frame(&next_frame).await.is_err() {
+        let send_ok = tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut close_rx) => false,
+            res = writer.send_frame(&next_frame) => res.is_ok(),
+        };
+        if !send_ok {
             break;
         }
     }
 
-    writer.shutdown().await;
+    let _ = tokio::time::timeout(WRITER_SHUTDOWN_TIMEOUT, writer.shutdown()).await;
     let _ = coord_tx.send(CoordinatorMsg::ConnectionClosed { peer_id, conn_id });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_blob_request(
     request_id: u64,
     sha256: String,
@@ -1708,11 +1859,18 @@ async fn serve_blob_request(
     ctrl_tx: mpsc::Sender<LanFrame>,
     blob_tx: mpsc::Sender<LanFrame>,
     sem: Arc<Semaphore>,
-    close_rx: watch::Receiver<bool>,
+    _queue_permit: OwnedSemaphorePermit,
+    mut close_rx: watch::Receiver<bool>,
 ) {
-    let Ok(_permit) = sem.acquire_owned().await else {
-        return;
+    let permit = tokio::select! {
+        biased;
+        _ = wait_shutdown(&mut close_rx) => return,
+        res = sem.acquire_owned() => match res {
+            Ok(p) => p,
+            Err(_) => return,
+        },
     };
+    let _serve_permit = permit;
     if *close_rx.borrow() {
         return;
     }
@@ -1726,24 +1884,29 @@ async fn serve_blob_request(
     };
 
     let Some(bytes) = maybe_bytes else {
-        let _ = ctrl_tx
-            .send(LanFrame::BlobNotFound { request_id, sha256 })
-            .await;
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut close_rx) => {}
+            _ = ctrl_tx.send(LanFrame::BlobNotFound { request_id, sha256 }) => {}
+        }
         return;
     };
 
     let total_size = bytes.len() as u64;
     if bytes.is_empty() {
-        let _ = blob_tx
-            .send(LanFrame::BlobChunk {
-                request_id,
-                sha256,
-                offset: 0,
-                total_size: 0,
-                is_last: true,
-                data: Vec::new(),
-            })
-            .await;
+        let frame = LanFrame::BlobChunk {
+            request_id,
+            sha256,
+            offset: 0,
+            total_size: 0,
+            is_last: true,
+            data: Vec::new(),
+        };
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut close_rx) => {}
+            _ = blob_tx.send(frame) => {}
+        }
         return;
     }
 
@@ -1762,7 +1925,12 @@ async fn serve_blob_request(
             is_last,
             data: bytes[offset..end].to_vec(),
         };
-        if blob_tx.send(frame).await.is_err() {
+        let sent = tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut close_rx) => false,
+            res = blob_tx.send(frame) => res.is_ok(),
+        };
+        if !sent {
             return;
         }
         offset = end;
@@ -1838,5 +2006,96 @@ mod tests {
         assert_eq!(json["state"], "connected");
         assert_eq!(json["listen_port"], 48787);
         assert_eq!(json["peers"][0]["discovered_via"], "multicast");
+    }
+
+    #[test]
+    fn semantic_status_equality_ignores_last_seen_ms_only() {
+        let peer_t1 = LanPeerInfo {
+            device_id: "win-desktop".to_string(),
+            platform: DevicePlatform::Windows,
+            address: "192.168.1.25:48787".to_string(),
+            connected: true,
+            latency_ms: Some(3),
+            last_seen_ms: 1_795_755_000_000,
+            discovered_via: LanDiscoverySource::Multicast,
+        };
+        let mut peer_t2 = peer_t1.clone();
+        peer_t2.last_seen_ms += 30_000;
+
+        let s1 = LanStatus::Connected {
+            listen_port: 48787,
+            latency_ms: Some(3),
+            peers: vec![peer_t1],
+        };
+        let s2 = LanStatus::Connected {
+            listen_port: 48787,
+            latency_ms: Some(3),
+            peers: vec![peer_t2.clone()],
+        };
+        assert_ne!(s1, s2);
+        assert!(lan_status_semantically_eq(&s1, &s2));
+
+        // Latency change MUST count as a semantic change.
+        let mut peer_lat = peer_t2;
+        peer_lat.latency_ms = Some(9);
+        let s3 = LanStatus::Connected {
+            listen_port: 48787,
+            latency_ms: Some(9),
+            peers: vec![peer_lat],
+        };
+        assert!(!lan_status_semantically_eq(&s1, &s3));
+    }
+
+    #[test]
+    fn bounded_pending_blob_channel_enforces_capacity_limit() {
+        let shared = SharedState::new();
+        let (tx, _rx) = mpsc::channel(PENDING_BLOB_CHANNEL_CAPACITY);
+        shared
+            .pending_blobs
+            .lock()
+            .expect("lock")
+            .insert((1, 42), tx);
+
+        let sender = shared.lookup_blob_sender(1, 42).expect("sender");
+        for _ in 0..PENDING_BLOB_CHANNEL_CAPACITY {
+            assert!(sender.try_send(BlobResponse::NotFound).is_ok());
+        }
+        // Capacity + 1 must apply backpressure instead of growing unboundedly.
+        assert!(sender.try_send(BlobResponse::NotFound).is_err());
+    }
+
+    #[test]
+    fn unauthenticated_multicast_peer_count_excludes_manual_and_connected_peers() {
+        let now = Instant::now();
+        let mut peers = HashMap::new();
+        for idx in 0..MAX_DISCOVERED_PEERS {
+            peers.insert(
+                format!("mcast-{idx}"),
+                PeerRecord {
+                    device_id: format!("mcast-{idx}"),
+                    platform: DevicePlatform::Linux,
+                    address: format!("192.168.1.{}:48787", (idx % 200) + 10),
+                    discovered_via: LanDiscoverySource::Multicast,
+                    latency_ms: None,
+                    last_seen_ms: 0,
+                    last_seen_instant: now,
+                    active: None,
+                },
+            );
+        }
+        peers.insert(
+            "manual-peer".to_string(),
+            PeerRecord {
+                device_id: "manual-peer".to_string(),
+                platform: DevicePlatform::Macos,
+                address: "10.0.0.5:48787".to_string(),
+                discovered_via: LanDiscoverySource::Manual,
+                latency_ms: None,
+                last_seen_ms: 0,
+                last_seen_instant: now,
+                active: None,
+            },
+        );
+        assert_eq!(unauthenticated_multicast_peer_count(&peers), MAX_DISCOVERED_PEERS);
     }
 }
