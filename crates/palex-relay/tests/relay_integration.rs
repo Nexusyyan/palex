@@ -805,8 +805,8 @@ async fn blob_quota_lru_eviction_and_background_ttl_sweeper() {
     let mut config = RelayConfig::for_testing(dir.path().to_path_buf(), TEST_TOKEN);
     // Quota holds 250 bytes -> three 100-byte blobs force LRU eviction of the oldest unused blob.
     config.max_blob_bytes = 250;
-    config.ttl = Duration::from_millis(80);
-    config.sweep_interval = Duration::from_millis(40);
+    config.ttl = Duration::from_millis(1200);
+    config.sweep_interval = Duration::from_millis(50);
 
     let relay = start_server(config).await.expect("start relay");
     let addr = relay.addr();
@@ -827,7 +827,7 @@ async fn blob_quota_lru_eviction_and_background_ttl_sweeper() {
         .await
         .expect("put a");
     assert_eq!(put_a.status(), StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
 
     let put_b = http
         .put(http_url(addr, &format!("/v1/blobs/{db}")))
@@ -837,7 +837,7 @@ async fn blob_quota_lru_eviction_and_background_ttl_sweeper() {
         .await
         .expect("put b");
     assert_eq!(put_b.status(), StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
 
     // GET blob A refreshes its last_accessed_at_ms so B becomes least recently used.
     let get_a = http
@@ -847,7 +847,7 @@ async fn blob_quota_lru_eviction_and_background_ttl_sweeper() {
         .await
         .expect("get a");
     assert_eq!(get_a.status(), StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
 
     let put_c = http
         .put(http_url(addr, &format!("/v1/blobs/{dc}")))
@@ -857,6 +857,37 @@ async fn blob_quota_lru_eviction_and_background_ttl_sweeper() {
         .await
         .expect("put c");
     assert_eq!(put_c.status(), StatusCode::OK);
+
+    // Assert LRU eviction immediately after PUT c (before 413 checks) so it never races the TTL sweeper:
+    // B must be evicted while A and C remain present.
+    assert_eq!(
+        http.head(http_url(addr, &format!("/v1/blobs/{db}")))
+            .bearer_auth(TEST_TOKEN)
+            .send()
+            .await
+            .expect("head b")
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(!dir.path().join("blobs").join(format!("{db}.bin")).exists());
+    assert_eq!(
+        http.head(http_url(addr, &format!("/v1/blobs/{da}")))
+            .bearer_auth(TEST_TOKEN)
+            .send()
+            .await
+            .expect("head a")
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.head(http_url(addr, &format!("/v1/blobs/{dc}")))
+            .bearer_auth(TEST_TOKEN)
+            .send()
+            .await
+            .expect("head c")
+            .status(),
+        StatusCode::OK
+    );
 
     // Single blob exceeding operator's configured max_blob_bytes (250) via Content-Length -> 413.
     let too_big_for_quota = vec![b'Z'; 251];
@@ -903,36 +934,6 @@ async fn blob_quota_lru_eviction_and_background_ttl_sweeper() {
         .collect();
     assert!(stray_tmps.is_empty(), "found stray temp files after chunked 413: {stray_tmps:?}");
 
-    // B must be evicted while A and C remain present.
-    assert_eq!(
-        http.head(http_url(addr, &format!("/v1/blobs/{db}")))
-            .bearer_auth(TEST_TOKEN)
-            .send()
-            .await
-            .expect("head b")
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert!(!dir.path().join("blobs").join(format!("{db}.bin")).exists());
-    assert_eq!(
-        http.head(http_url(addr, &format!("/v1/blobs/{da}")))
-            .bearer_auth(TEST_TOKEN)
-            .send()
-            .await
-            .expect("head a")
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        http.head(http_url(addr, &format!("/v1/blobs/{dc}")))
-            .bearer_auth(TEST_TOKEN)
-            .send()
-            .await
-            .expect("head c")
-            .status(),
-        StatusCode::OK
-    );
-
     // Push a short-TTL clip item, wait for the periodic background sweeper to fire,
     // and verify both expired items and aged unreferenced blobs are swept automatically.
     let (mut ws, _, _) = connect_and_hello(addr, "mac-ttl", DevicePlatform::Macos, 0).await;
@@ -948,8 +949,8 @@ async fn blob_quota_lru_eviction_and_background_ttl_sweeper() {
     drop(ws);
 
     let mut swept = false;
-    for _ in 0..25 {
-        tokio::time::sleep(Duration::from_millis(30)).await;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let head_a = http
             .head(http_url(addr, &format!("/v1/blobs/{da}")))
             .bearer_auth(TEST_TOKEN)
