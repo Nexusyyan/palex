@@ -7,8 +7,8 @@ import {
   type KeyboardEvent,
 } from "react";
 import { useI18n } from "../lib/i18n";
-import { formatPrimaryShortcut, isMacPlatform } from "../lib/platform";
 import {
+  cancelStreamTask,
   deleteClip,
   executePaletteItem,
   hidePaletteWindow,
@@ -16,39 +16,59 @@ import {
   resolveIconSrc,
   searchPalette,
   subscribeClipboardUpdated,
+  subscribeSearchPatch,
+  subscribeTaskStream,
   togglePinClip,
 } from "../lib/ipc";
+import { normalizeExtensionsSettings } from "../lib/mockBackend";
+import { formatPrimaryShortcut, isMacPlatform } from "../lib/platform";
 import type {
+  DetailView,
   ExecuteMode,
+  ExtensionsSettings,
   PaletteResultItem,
   PaletteTab,
+  PastelTone,
   ResolvedTheme,
+  ScopeBadgeDto,
   SettingsSectionId,
   SyncStatusDto,
 } from "../types/ipc";
-import { ClipboardPreviewPane, platformTagClass } from "./ClipboardPreviewPane";
+import { platformTagClass } from "./ClipboardPreviewPane";
 import { HighlightedText } from "./HighlightedText";
 import {
   AlertCircleIcon,
+  AlertTriangleIcon,
   AppWindowIcon,
   ClipboardIcon,
   CloseIcon,
+  CodeIcon,
+  CoinsIcon,
   CopyIcon,
   EqualsIcon,
   FileIcon,
   FileTextIcon,
+  FolderIcon,
+  GlobeIcon,
   ImageIcon,
   MoonIcon,
   PinFilledIcon,
   PinIcon,
+  PowerIcon,
+  PuzzleIcon,
   SearchIcon,
+  ServerIcon,
   SettingsIcon,
   SunIcon,
+  SwatchIcon,
   TerminalIcon,
+  TranslateIcon,
   TrashIcon,
 } from "./Icons";
+import { PaletteDetailPane } from "./PaletteDetailPane";
 
 const TABS: readonly PaletteTab[] = ["all", "apps", "clipboard", "pinned"];
+const MAX_STREAM_BUFFER_CHARS = 65_536;
 
 const COMMAND_LOCALE_KEY: Record<string, string> = {
   "cmd:settings": "palette.commands.settings",
@@ -58,17 +78,150 @@ const COMMAND_LOCALE_KEY: Record<string, string> = {
   "cmd:quit": "palette.commands.quit",
 };
 
+interface PendingConfirmationState {
+  item: PaletteResultItem;
+  mode: ExecuteMode;
+  actionId?: string | null;
+  prompt: string;
+  commandPreview?: string | null;
+}
+
 interface CommandPaletteProps {
   resolvedTheme: ResolvedTheme;
   syncStatus: SyncStatusDto;
+  extensions?: ExtensionsSettings;
   onToggleTheme: () => void;
   onOpenSettings: (section?: SettingsSectionId) => void;
   onNotify: (message: string) => void;
 }
 
+function detectPrefixScope(
+  value: string,
+  ext: ExtensionsSettings,
+  labels: { files: string; translate: string; shell: string; ssh: string },
+): { scope: ScopeBadgeDto; rest: string } | null {
+  const match = /^([^\s]+)\s(.*)$/.exec(value);
+  if (!match) return null;
+  const triggerRaw = match[1];
+  const token = triggerRaw.toLowerCase();
+  const rest = match[2];
+
+  const fileTrigger = (ext.fileSearch.trigger || "f").toLowerCase();
+  if (ext.fileSearch.enabled && (token === fileTrigger || token === "file")) {
+    return {
+      scope: {
+        id: "file_search",
+        trigger: triggerRaw,
+        label: labels.files,
+        tone: "teal",
+      },
+      rest,
+    };
+  }
+
+  const trTrigger = (ext.translator.trigger || "tr").toLowerCase();
+  if (ext.translator.enabled && (token === trTrigger || token === "fy")) {
+    return {
+      scope: {
+        id: "translator",
+        trigger: triggerRaw,
+        label: labels.translate,
+        tone: "lilac",
+      },
+      rest,
+    };
+  }
+
+  const shellTrigger = (ext.shell.trigger || ">").toLowerCase();
+  if (ext.shell.enabled && (token === shellTrigger || token === "$")) {
+    return {
+      scope: {
+        id: "shell",
+        trigger: triggerRaw,
+        label: labels.shell,
+        tone: "peach",
+      },
+      rest,
+    };
+  }
+
+  if (ext.shell.sshEnabled && token === "ssh") {
+    return {
+      scope: {
+        id: "ssh",
+        trigger: "ssh",
+        label: labels.ssh,
+        tone: "sky",
+      },
+      rest,
+    };
+  }
+
+  if (ext.quicklinks.enabled) {
+    const ql = ext.quicklinks.items.find((item) => item.keyword.toLowerCase() === token);
+    if (ql) {
+      return {
+        scope: {
+          id: `quicklink:${ql.keyword}`,
+          trigger: ql.keyword,
+          label: ql.title,
+          tone: "sky",
+        },
+        rest,
+      };
+    }
+  }
+
+  return null;
+}
+
+function renderBuiltinGlyph(name: string) {
+  switch (name) {
+    case "folder":
+      return <FolderIcon size={16} />;
+    case "file":
+      return <FileIcon size={16} />;
+    case "translate":
+      return <TranslateIcon size={16} />;
+    case "terminal":
+      return <TerminalIcon size={16} />;
+    case "server":
+      return <ServerIcon size={16} />;
+    case "globe":
+      return <GlobeIcon size={16} />;
+    case "currency":
+      return <CoinsIcon size={16} />;
+    case "swatch":
+      return <SwatchIcon size={16} />;
+    case "code":
+      return <CodeIcon size={16} />;
+    case "power":
+      return <PowerIcon size={16} />;
+    case "calc":
+      return <EqualsIcon size={16} />;
+    case "app":
+      return <AppWindowIcon size={16} />;
+    case "clipboard":
+      return <ClipboardIcon size={16} />;
+    case "search":
+      return <SearchIcon size={16} />;
+    default:
+      return <PuzzleIcon size={16} />;
+  }
+}
+
+function appendCappedStream(existing: string, chunk: string): string {
+  const combined = existing + chunk;
+  if (combined.length <= MAX_STREAM_BUFFER_CHARS) {
+    return combined;
+  }
+  return combined.slice(combined.length - MAX_STREAM_BUFFER_CHARS);
+}
+
 export function CommandPalette({
   resolvedTheme,
   syncStatus,
+  extensions,
   onToggleTheme,
   onOpenSettings,
   onNotify,
@@ -77,7 +230,15 @@ export function CommandPalette({
   const isMac = isMacPlatform();
   const copyShortcut = formatPrimaryShortcut("C", isMac);
   const pinShortcut = formatPrimaryShortcut("P", isMac);
+  const normalizedExt = useMemo(
+    () => normalizeExtensionsSettings(extensions),
+    [extensions],
+  );
+
   const [query, setQuery] = useState("");
+  const [lockedScope, setLockedScope] = useState<ScopeBadgeDto | null>(null);
+  const [responseScope, setResponseScope] = useState<ScopeBadgeDto | null>(null);
+  const [pendingProviders, setPendingProviders] = useState<string[]>([]);
   const [tab, setTab] = useState<PaletteTab>("all");
   const [items, setItems] = useState<PaletteResultItem[]>([]);
   const [indexedAppCount, setIndexedAppCount] = useState(0);
@@ -87,34 +248,63 @@ export function CommandPalette({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [brokenIcons, setBrokenIcons] = useState<Record<string, true>>({});
+  const [activeDetail, setActiveDetail] = useState<DetailView | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmationState | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const queryIdRef = useRef(0);
+  const selectedIdRef = useRef<string | null>(null);
+  const baseItemsRef = useRef<PaletteResultItem[]>([]);
+  const patchedByProviderRef = useRef<Map<string, PaletteResultItem[]>>(new Map());
+  const activeTaskIdRef = useRef<string | null>(null);
+
+  const scopeLabels = useMemo(
+    () => ({
+      files: t("palette.scopes.files"),
+      translate: t("palette.scopes.translate"),
+      shell: t("palette.scopes.shell"),
+      ssh: t("palette.scopes.ssh"),
+    }),
+    [t],
+  );
 
   useEffect(() => {
     let active = true;
+    const currentQueryId = ++queryIdRef.current;
+    patchedByProviderRef.current.clear();
     setErrorMsg(null);
+    setPendingConfirm(null);
 
     const runSearch = async () => {
       try {
-        const res = await searchPalette({ query, tab, limit: 50 });
-        if (!active) return;
+        const res = await searchPalette({
+          query,
+          tab,
+          limit: 50,
+          queryId: currentQueryId,
+          scope: lockedScope?.id ?? null,
+        });
+        if (!active || currentQueryId !== queryIdRef.current) return;
+        baseItemsRef.current = res.items;
         setItems(res.items);
         setIndexedAppCount(res.indexedAppCount);
         setClipboardCount(res.clipboardCount);
+        setResponseScope(res.activeScope ?? null);
+        setPendingProviders(res.pendingProviders ?? []);
         setSelectedIndex((prev) => {
           if (res.items.length === 0) return 0;
           return prev < res.items.length ? prev : 0;
         });
       } catch (err) {
-        if (!active) return;
+        if (!active || currentQueryId !== queryIdRef.current) return;
         setErrorMsg(
           err instanceof Error && err.message
             ? err.message
             : t("palette.errorFallback"),
         );
       } finally {
-        if (active) {
+        if (active && currentQueryId === queryIdRef.current) {
           setLoading(false);
         }
       }
@@ -124,18 +314,98 @@ export function CommandPalette({
     return () => {
       active = false;
     };
-  }, [query, tab, refreshTick, t]);
+  }, [query, lockedScope?.id, tab, refreshTick, t]);
 
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
+    let unlistenClipboard: (() => void) | null = null;
+    let unlistenPatch: (() => void) | null = null;
+    let unlistenTask: (() => void) | null = null;
     let mounted = true;
+
     void subscribeClipboardUpdated(() => {
       if (mounted) {
         setRefreshTick((tick) => tick + 1);
       }
     }).then((fn) => {
       if (mounted) {
-        unlisten = fn;
+        unlistenClipboard = fn;
+      } else {
+        fn();
+      }
+    });
+
+    void subscribeSearchPatch((patch) => {
+      if (!mounted) return;
+      if (patch.queryId !== queryIdRef.current) {
+        return;
+      }
+      patchedByProviderRef.current.set(patch.providerId, patch.items);
+      const patchedIds = new Set(patchedByProviderRef.current.keys());
+      const mergedMap = new Map<string, PaletteResultItem>();
+      for (const baseItem of baseItemsRef.current) {
+        if (baseItem.providerId && patchedIds.has(baseItem.providerId)) {
+          continue;
+        }
+        mergedMap.set(baseItem.id, baseItem);
+      }
+      for (const providerItems of patchedByProviderRef.current.values()) {
+        for (const item of providerItems) {
+          mergedMap.set(item.id, item);
+        }
+      }
+      const merged = Array.from(mergedMap.values()).sort((a, b) => b.score - a.score);
+      const prevSelectedId = selectedIdRef.current;
+      setItems(merged);
+      setSelectedIndex((prev) => {
+        if (merged.length === 0) return 0;
+        if (prevSelectedId) {
+          const stableIdx = merged.findIndex((entry) => entry.id === prevSelectedId);
+          if (stableIdx >= 0) return stableIdx;
+        }
+        return prev < merged.length ? prev : 0;
+      });
+      if (patch.done) {
+        setPendingProviders((prev) => prev.filter((id) => id !== patch.providerId));
+      }
+    }).then((fn) => {
+      if (mounted) {
+        unlistenPatch = fn;
+      } else {
+        fn();
+      }
+    });
+
+    void subscribeTaskStream((evt) => {
+      if (!mounted) return;
+      setActiveDetail((prev) => {
+        if (
+          prev &&
+          prev.kind === "terminal_stream" &&
+          (prev.taskId === evt.taskId || activeTaskIdRef.current === evt.taskId)
+        ) {
+          return {
+            ...prev,
+            taskId: evt.taskId,
+            command: evt.command || prev.command,
+            cwd: evt.cwd ?? prev.cwd,
+            stdout:
+              evt.stream === "stdout"
+                ? appendCappedStream(prev.stdout, evt.chunk)
+                : prev.stdout,
+            stderr:
+              evt.stream === "stderr"
+                ? appendCappedStream(prev.stderr, evt.chunk)
+                : prev.stderr,
+            running: !evt.done,
+            exitCode: evt.done ? (evt.exitCode ?? prev.exitCode ?? 0) : prev.exitCode,
+            durationMs: evt.durationMs ?? prev.durationMs,
+          };
+        }
+        return prev;
+      });
+    }).then((fn) => {
+      if (mounted) {
+        unlistenTask = fn;
       } else {
         fn();
       }
@@ -143,7 +413,9 @@ export function CommandPalette({
 
     return () => {
       mounted = false;
-      if (unlisten) unlisten();
+      if (unlistenClipboard) unlistenClipboard();
+      if (unlistenPatch) unlistenPatch();
+      if (unlistenTask) unlistenTask();
     };
   }, []);
 
@@ -164,10 +436,14 @@ export function CommandPalette({
   }, [selectedIndex, items.length]);
 
   const selectedItem = items[selectedIndex] ?? null;
+  selectedIdRef.current = selectedItem?.id ?? null;
+
   const selectedClip =
     selectedItem?.category === "clipboard" && selectedItem.clip
       ? selectedItem.clip
       : null;
+
+  const displayedScope = lockedScope ?? responseScope;
 
   const pinnedCount = useMemo(
     () =>
@@ -178,17 +454,126 @@ export function CommandPalette({
     [items],
   );
 
+  const handleCopyTextDirect = useCallback(
+    async (text: string, toastMessage?: string) => {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch {
+          // Ignore clipboard write restrictions in headless contexts.
+        }
+      }
+      onNotify(toastMessage ?? t("toast.copied"));
+    },
+    [onNotify, t],
+  );
+
+  const applyInputValue = useCallback(
+    (nextValue: string, allowScopeDetect: boolean) => {
+      setPendingConfirm(null);
+      setActiveDetail(null);
+      activeTaskIdRef.current = null;
+      if (allowScopeDetect && !lockedScope && tab === "all") {
+        const detected = detectPrefixScope(nextValue, normalizedExt, scopeLabels);
+        if (detected) {
+          setLockedScope(detected.scope);
+          setQuery(detected.rest);
+          setSelectedIndex(0);
+          return;
+        }
+      }
+      setQuery(nextValue);
+      setSelectedIndex(0);
+    },
+    [lockedScope, normalizedExt, scopeLabels, tab],
+  );
+
+  const handleExitScope = useCallback(() => {
+    setLockedScope(null);
+    setResponseScope(null);
+    setPendingConfirm(null);
+    setActiveDetail(null);
+    if (!lockedScope) {
+      setQuery("");
+    }
+    setSelectedIndex(0);
+    inputRef.current?.focus();
+  }, [lockedScope]);
+
   const handleExecute = useCallback(
-    async (item: PaletteResultItem, mode: ExecuteMode = "default") => {
+    async (
+      item: PaletteResultItem,
+      mode: ExecuteMode = "default",
+      actionId?: string | null,
+      confirmed?: boolean,
+    ) => {
       try {
         const res = await executePaletteItem({
           id: item.id,
           category: item.category,
           mode,
+          ...(actionId ? { actionId } : {}),
+          ...(item.providerId ? { providerId: item.providerId } : {}),
+          ...(item.payload !== undefined ? { payload: item.payload } : {}),
+          ...(confirmed !== undefined ? { confirmed } : {}),
         });
 
+        if (res.needsConfirmation) {
+          setPendingConfirm({
+            item,
+            mode,
+            actionId,
+            prompt: res.needsConfirmation.prompt,
+            commandPreview: res.needsConfirmation.commandPreview,
+          });
+          return;
+        }
+
+        setPendingConfirm(null);
+
+        if (typeof res.replaceQuery === "string" && res.replaceQuery.length > 0) {
+          setLockedScope(null);
+          const detected = detectPrefixScope(
+            res.replaceQuery,
+            normalizedExt,
+            scopeLabels,
+          );
+          if (detected) {
+            setLockedScope(detected.scope);
+            setQuery(detected.rest);
+          } else {
+            setQuery(res.replaceQuery);
+          }
+          setSelectedIndex(0);
+          setActiveDetail(null);
+          activeTaskIdRef.current = null;
+          inputRef.current?.focus();
+          if (res.message) {
+            onNotify(res.message);
+          }
+          return;
+        }
+
+        if (res.detail) {
+          setActiveDetail(res.detail);
+          if (res.detail.kind === "terminal_stream") {
+            activeTaskIdRef.current = res.taskId ?? res.detail.taskId ?? null;
+          }
+        }
+
         if (res.action === "open_settings") {
-          onOpenSettings();
+          const validSections: SettingsSectionId[] = [
+            "general",
+            "clipboard",
+            "privacy",
+            "sync",
+            "extensions",
+            "appearance",
+          ];
+          const targetSection = validSections.includes(res.message as SettingsSectionId)
+            ? (res.message as SettingsSectionId)
+            : undefined;
+          onOpenSettings(targetSection);
           return;
         }
         if (res.action === "toggled_theme") {
@@ -216,10 +601,15 @@ export function CommandPalette({
           return;
         }
         if (res.action === "copied_calculator") {
-          onNotify(t("toast.copiedValue", { value: item.calculatorValue ?? res.message }));
+          onNotify(t("toast.copiedValue", { value: res.message || item.calculatorValue || "" }));
           return;
         }
-        if (res.action === "copied_clip" || res.action === "copied_plain" || res.action === "copied_path") {
+        if (
+          res.action === "copied_clip" ||
+          res.action === "copied_plain" ||
+          res.action === "copied_path" ||
+          res.action === "copied_text"
+        ) {
           onNotify(t("toast.copied"));
           return;
         }
@@ -231,7 +621,7 @@ export function CommandPalette({
           onNotify(t("toast.quitRequested"));
           return;
         }
-        if (res.message) {
+        if (res.message && !res.detail) {
           onNotify(res.message);
         }
       } catch (err) {
@@ -242,7 +632,38 @@ export function CommandPalette({
         );
       }
     },
-    [indexedAppCount, onNotify, onOpenSettings, t],
+    [indexedAppCount, normalizedExt, onNotify, onOpenSettings, scopeLabels, t],
+  );
+
+  const handleCancelTask = useCallback(
+    async (taskId: string) => {
+      try {
+        await cancelStreamTask({ taskId });
+        onNotify(t("toast.taskCancelled"));
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error && err.message
+            ? err.message
+            : t("palette.errorFallback"),
+        );
+      }
+    },
+    [onNotify, t],
+  );
+
+  const handleOpenInTerminal = useCallback(
+    (command: string, cwd?: string | null) => {
+      if (selectedItem && selectedItem.providerId === "shell") {
+        void handleExecute(selectedItem, "default", "open_terminal");
+        return;
+      }
+      onNotify(
+        t("toast.openedTerminal", {
+          target: cwd ? `${command} (${cwd})` : command,
+        }),
+      );
+    },
+    [handleExecute, onNotify, selectedItem, t],
   );
 
   const handleTogglePin = useCallback(
@@ -324,6 +745,7 @@ export function CommandPalette({
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (items.length > 0) {
+        setPendingConfirm(null);
         setSelectedIndex((prev) => (prev + 1) % items.length);
       }
       return;
@@ -332,15 +754,45 @@ export function CommandPalette({
     if (event.key === "ArrowUp") {
       event.preventDefault();
       if (items.length > 0) {
+        setPendingConfirm(null);
         setSelectedIndex((prev) => (prev - 1 + items.length) % items.length);
       }
       return;
     }
 
-    if (event.key === "Enter" && selectedItem) {
-      event.preventDefault();
-      void handleExecute(selectedItem, event.shiftKey ? "copy_plain" : "default");
-      return;
+    if (event.key === "Enter") {
+      if (pendingConfirm) {
+        event.preventDefault();
+        void handleExecute(
+          pendingConfirm.item,
+          pendingConfirm.mode,
+          pendingConfirm.actionId,
+          true,
+        );
+        return;
+      }
+      if (selectedItem) {
+        event.preventDefault();
+        if (event.altKey) {
+          const termAction = selectedItem.actions?.find((a) => a.id === "open_terminal");
+          if (termAction) {
+            void handleExecute(selectedItem, "default", termAction.id);
+            return;
+          }
+        }
+        if (event.shiftKey) {
+          const secondaryAction = selectedItem.actions?.find((a) => !a.isDefault);
+          if (secondaryAction) {
+            void handleExecute(selectedItem, "default", secondaryAction.id);
+            return;
+          }
+          void handleExecute(selectedItem, "copy_plain");
+          return;
+        }
+        const defaultAction = selectedItem.actions?.find((a) => a.isDefault);
+        void handleExecute(selectedItem, "default", defaultAction?.id);
+        return;
+      }
     }
 
     if (mod && event.key.toLowerCase() === "c" && selectedItem) {
@@ -353,7 +805,10 @@ export function CommandPalette({
         input.selectionStart !== input.selectionEnd;
       if (!hasInputSelection) {
         event.preventDefault();
-        void handleExecute(selectedItem, "copy_plain");
+        const copyAction = selectedItem.actions?.find(
+          (a) => a.id === "copy_path" || a.id === "copy" || a.id.startsWith("copy_"),
+        );
+        void handleExecute(selectedItem, "copy_plain", copyAction?.id);
       }
       return;
     }
@@ -372,8 +827,21 @@ export function CommandPalette({
 
     if (event.key === "Escape") {
       event.preventDefault();
+      if (pendingConfirm) {
+        setPendingConfirm(null);
+        return;
+      }
+      if (activeDetail) {
+        setActiveDetail(null);
+        activeTaskIdRef.current = null;
+        return;
+      }
       if (query.length > 0) {
         setQuery("");
+        setSelectedIndex(0);
+      } else if (lockedScope) {
+        setLockedScope(null);
+        setResponseScope(null);
         setSelectedIndex(0);
       } else if (isTauriRuntime()) {
         void hidePaletteWindow();
@@ -383,15 +851,24 @@ export function CommandPalette({
     }
   };
 
+  const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Backspace" && query.length === 0 && lockedScope) {
+      event.preventDefault();
+      handleExitScope();
+    }
+  };
+
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIdx: number) => {
     if (event.key === "ArrowRight") {
       event.preventDefault();
       const next = TABS[(currentIdx + 1) % TABS.length];
+      setLockedScope(null);
       setTab(next);
       setSelectedIndex(0);
     } else if (event.key === "ArrowLeft") {
       event.preventDefault();
       const prev = TABS[(currentIdx - 1 + TABS.length) % TABS.length];
+      setLockedScope(null);
       setTab(prev);
       setSelectedIndex(0);
     }
@@ -410,7 +887,7 @@ export function CommandPalette({
       const base = COMMAND_LOCALE_KEY[item.commandId];
       if (base) return t(`${base}.subtitle`);
     }
-    if (item.category === "calculator") {
+    if (item.category === "calculator" && !item.providerId) {
       return `${item.subtitle} - ${t("palette.calculator.copyHint")}`;
     }
     return item.subtitle;
@@ -421,6 +898,39 @@ export function CommandPalette({
   }, []);
 
   const renderRowIcon = (item: PaletteResultItem) => {
+    if (item.icon) {
+      if (item.icon.kind === "cached_path") {
+        const url = resolveIconSrc(item.icon.path);
+        if (url && !brokenIcons[url]) {
+          return (
+            <span className="palex-row-icon palex-row-icon--native">
+              <img src={url} alt="" onError={() => markIconBroken(url)} />
+            </span>
+          );
+        }
+      } else if (item.icon.kind === "data_url") {
+        return (
+          <span className="palex-row-icon palex-row-icon--native">
+            <img src={item.icon.url} alt="" />
+          </span>
+        );
+      } else if (item.icon.kind === "ext_badge") {
+        const tone: PastelTone = item.icon.tone ?? "teal";
+        return (
+          <span className={`palex-row-icon palex-tile--${tone} palex-row-ext-badge`}>
+            {item.icon.ext.slice(0, 4).toUpperCase()}
+          </span>
+        );
+      } else if (item.icon.kind === "builtin") {
+        const tone: PastelTone = item.icon.tone ?? "sand";
+        return (
+          <span className={`palex-row-icon palex-tile--${tone}`}>
+            {renderBuiltinGlyph(item.icon.name)}
+          </span>
+        );
+      }
+    }
+
     const iconUrl = resolveIconSrc(item.iconPath);
     if (iconUrl && !brokenIcons[iconUrl]) {
       return (
@@ -455,6 +965,20 @@ export function CommandPalette({
         </span>
       );
     }
+    if (item.category === "file") {
+      return (
+        <span className="palex-row-icon palex-tile--teal">
+          <FileIcon size={16} />
+        </span>
+      );
+    }
+    if (item.category === "plugin") {
+      return (
+        <span className="palex-row-icon palex-tile--lilac">
+          <PuzzleIcon size={16} />
+        </span>
+      );
+    }
     if (item.clip?.kind === "image") {
       if (item.clip.thumbDataUrl) {
         return (
@@ -484,6 +1008,13 @@ export function CommandPalette({
   };
 
   const renderCategoryTag = (item: PaletteResultItem) => {
+    if (item.badge) {
+      return (
+        <span className={`palex-tag palex-tag--${item.badge.tone}`}>
+          {item.badge.label}
+        </span>
+      );
+    }
     if (item.category === "calculator") {
       return (
         <span className="palex-tag palex-tag--butter">
@@ -505,6 +1036,20 @@ export function CommandPalette({
         </span>
       );
     }
+    if (item.category === "file") {
+      return (
+        <span className="palex-tag palex-tag--teal">
+          {t("palette.categories.file")}
+        </span>
+      );
+    }
+    if (item.category === "plugin") {
+      return (
+        <span className="palex-tag palex-tag--lilac">
+          {t("palette.categories.plugin")}
+        </span>
+      );
+    }
     if (item.clip) {
       return (
         <span className={`palex-tag ${platformTagClass(item.clip.originPlatform)}`}>
@@ -516,7 +1061,7 @@ export function CommandPalette({
   };
 
   const renderEmptyState = () => {
-    if (query.trim().length > 0) {
+    if (query.trim().length > 0 || lockedScope) {
       return (
         <div className="palex-state-box" role="status">
           <span className="palex-state-icon palex-tile--sand">
@@ -607,6 +1152,7 @@ export function CommandPalette({
   })();
 
   const syncBtnModifier = isLanListening ? "listening" : syncStatus.state;
+  const secondaryAction = selectedItem?.actions?.find((a) => !a.isDefault) ?? null;
 
   return (
     <main
@@ -618,16 +1164,38 @@ export function CommandPalette({
           <span className="palex-search-icon">
             <SearchIcon size={17} />
           </span>
+
+          {displayedScope && (
+            <span
+              className={`palex-scope-pill palex-tag--${displayedScope.tone}`}
+              data-testid="palex-scope-pill"
+            >
+              <span className="palex-scope-trigger">{displayedScope.trigger}</span>
+              <span className="palex-scope-label">{displayedScope.label}</span>
+              <button
+                type="button"
+                className="palex-chip-remove"
+                aria-label={t("palette.scope.exit")}
+                title={t("palette.scope.exit")}
+                onClick={handleExitScope}
+              >
+                <CloseIcon size={11} />
+              </button>
+            </span>
+          )}
+
           <input
             ref={inputRef}
             type="text"
             className="palex-search-input"
             value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setSelectedIndex(0);
-            }}
-            placeholder={t("palette.searchPlaceholder")}
+            onChange={(e) => applyInputValue(e.target.value, true)}
+            onKeyDown={handleInputKeyDown}
+            placeholder={
+              lockedScope
+                ? t("palette.scope.placeholder", { scope: lockedScope.label })
+                : t("palette.searchPlaceholder")
+            }
             aria-label={t("palette.searchAriaLabel")}
             role="combobox"
             aria-expanded="true"
@@ -636,13 +1204,28 @@ export function CommandPalette({
             autoComplete="off"
             spellCheck={false}
           />
-          {query.length > 0 ? (
+
+          {pendingProviders.length > 0 && (
+            <span
+              className="palex-search-pending"
+              aria-label={t("palette.loading")}
+              title={t("palette.loading")}
+            >
+              <span className="palex-status-dot palex-status-dot--warn" />
+            </span>
+          )}
+
+          {query.length > 0 || lockedScope ? (
             <button
               type="button"
               className="palex-icon-btn"
               aria-label={t("palette.clearSearch")}
               onClick={() => {
                 setQuery("");
+                setLockedScope(null);
+                setResponseScope(null);
+                setPendingConfirm(null);
+                setActiveDetail(null);
                 setSelectedIndex(0);
                 inputRef.current?.focus();
               }}
@@ -671,6 +1254,7 @@ export function CommandPalette({
                   aria-selected={active}
                   className={`palex-tab-pill${active ? " palex-tab-pill--active" : ""}`}
                   onClick={() => {
+                    setLockedScope(null);
                     setTab(tabId);
                     setSelectedIndex(0);
                     inputRef.current?.focus();
@@ -686,6 +1270,52 @@ export function CommandPalette({
             })}
           </div>
         </div>
+
+        {pendingConfirm && (
+          <div
+            className="palex-confirm-bar"
+            role="alertdialog"
+            aria-label={t("palette.confirm.title")}
+          >
+            <div className="palex-confirm-main">
+              <span className="palex-confirm-icon">
+                <AlertTriangleIcon size={15} />
+              </span>
+              <div className="palex-confirm-text">
+                <span className="palex-confirm-prompt">{pendingConfirm.prompt}</span>
+                {pendingConfirm.commandPreview && (
+                  <code className="palex-confirm-cmd">{pendingConfirm.commandPreview}</code>
+                )}
+              </div>
+            </div>
+            <div className="palex-confirm-actions">
+              <button
+                type="button"
+                className="palex-btn palex-btn--sm"
+                onClick={() => {
+                  setPendingConfirm(null);
+                  inputRef.current?.focus();
+                }}
+              >
+                {t("palette.confirm.cancel")}
+              </button>
+              <button
+                type="button"
+                className="palex-btn palex-btn--sm palex-btn--primary"
+                onClick={() =>
+                  void handleExecute(
+                    pendingConfirm.item,
+                    pendingConfirm.mode,
+                    pendingConfirm.actionId,
+                    true,
+                  )
+                }
+              >
+                {t("palette.confirm.confirm")}
+              </button>
+            </div>
+          </div>
+        )}
 
         {errorMsg && (
           <div className="palex-error-banner" role="alert">
@@ -729,6 +1359,7 @@ export function CommandPalette({
             ) : (
               items.map((item, idx) => {
                 const isSelected = idx === selectedIndex;
+                const isHighlight = item.category === "calculator" || Boolean(item.highlightCard);
                 const displayTitle = renderDisplayTitle(item);
                 const displaySubtitle = renderDisplaySubtitle(item);
                 const useMatchHighlight =
@@ -744,12 +1375,13 @@ export function CommandPalette({
                     role="option"
                     aria-selected={isSelected}
                     className={`palex-row${isSelected ? " palex-row--selected" : ""}${
-                      item.category === "calculator" ? " palex-row--calc" : ""
-                    }`}
+                      isHighlight ? " palex-row--calc" : ""
+                    }${item.risk === "destructive" ? " palex-row--destructive" : ""}`}
                     onMouseEnter={() => setSelectedIndex(idx)}
                     onClick={() => {
                       setSelectedIndex(idx);
-                      void handleExecute(item, "default");
+                      const defaultAction = item.actions?.find((a) => a.isDefault);
+                      void handleExecute(item, "default", defaultAction?.id);
                     }}
                   >
                     {renderRowIcon(item)}
@@ -766,9 +1398,7 @@ export function CommandPalette({
                         )}
                         <span
                           className={`palex-row-title${
-                            item.category === "calculator"
-                              ? " palex-row-title--calc ui-tabular"
-                              : ""
+                            isHighlight ? " palex-row-title--calc ui-tabular" : ""
                           }`}
                         >
                           {useMatchHighlight ? (
@@ -840,7 +1470,7 @@ export function CommandPalette({
                         </div>
                       )}
 
-                      {item.category === "calculator" ? (
+                      {item.category === "calculator" && !item.badge ? (
                         <kbd className="palex-kbd">Enter</kbd>
                       ) : (
                         renderCategoryTag(item)
@@ -852,14 +1482,17 @@ export function CommandPalette({
             )}
           </div>
 
-          {selectedClip && (
-            <ClipboardPreviewPane
-              clip={selectedClip}
-              onPin={(id) => void handleTogglePin(id)}
-              onCopy={(id) => void handleCopyClip(id)}
-              onDelete={(id) => void handleDeleteClip(id)}
-            />
-          )}
+          <PaletteDetailPane
+            item={selectedItem}
+            overrideDetail={activeDetail}
+            onPinClip={(id) => void handleTogglePin(id)}
+            onCopyClip={(id) => void handleCopyClip(id)}
+            onDeleteClip={(id) => void handleDeleteClip(id)}
+            onExecuteAction={(item, actionId) => void handleExecute(item, "default", actionId)}
+            onCopyText={(text, label) => void handleCopyTextDirect(text, label)}
+            onCancelTask={(taskId) => void handleCancelTask(taskId)}
+            onOpenInTerminal={handleOpenInTerminal}
+          />
         </div>
 
         <footer className="palex-footer" data-tauri-drag-region>
@@ -895,6 +1528,12 @@ export function CommandPalette({
                 <kbd className="palex-kbd">Enter</kbd>
                 <span>{t("palette.hints.open")}</span>
               </span>
+              {secondaryAction && !selectedClip && (
+                <span className="palex-hint">
+                  <kbd className="palex-kbd">Shift+Enter</kbd>
+                  <span>{secondaryAction.label}</span>
+                </span>
+              )}
               <span className="palex-hint">
                 <kbd className="palex-kbd">{copyShortcut}</kbd>
                 <span>{t("palette.hints.copy")}</span>

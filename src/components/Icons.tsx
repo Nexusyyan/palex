@@ -196,6 +196,14 @@ export function FileIcon(props: IconProps) {
   );
 }
 
+export function FolderIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M3 7a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.5.7L12 7h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
+    </BaseSvg>
+  );
+}
+
 export function ShieldIcon(props: IconProps) {
   return (
     <BaseSvg {...props}>
@@ -267,6 +275,16 @@ export function AlertCircleIcon(props: IconProps) {
   );
 }
 
+export function AlertTriangleIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M10.3 4.3 2.7 17.5A1.8 1.8 0 0 0 4.3 20h15.4a1.8 1.8 0 0 0 1.6-2.5L13.7 4.3a1.9 1.9 0 0 0-3.4 0Z" />
+      <path d="M12 9.5v4" />
+      <path d="M12 16.8h.01" />
+    </BaseSvg>
+  );
+}
+
 export function CloudSyncIcon(props: IconProps) {
   return (
     <BaseSvg {...props}>
@@ -323,6 +341,104 @@ export function SparkleIcon(props: IconProps) {
   return (
     <BaseSvg {...props}>
       <path d="M12 3.5 14 9l5.5 2L14 13l-2 5.5L10 13l-5.5-2L10 9l2-5.5Z" />
+    </BaseSvg>
+  );
+}
+
+export function PuzzleIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M14.5 4.5a2 2 0 1 1 3 1.7V9h2a1.5 1.5 0 0 1 1.5 1.5V14h-2a2 2 0 1 0 0 4h2v1.5A1.5 1.5 0 0 1 19.5 21H14v-2a2 2 0 1 0-4 0v2H4.5A1.5 1.5 0 0 1 3 19.5V14h2a2 2 0 1 0 0-4H3V5.5A1.5 1.5 0 0 1 4.5 4H10v2a2 2 0 1 0 4 0V4.5h.5Z" />
+    </BaseSvg>
+  );
+}
+
+export function TranslateIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M4 6h10" />
+      <path d="M9 4v2c0 4-2 7-5 9" />
+      <path d="M6 10c1.4 1.8 3.2 3.4 5.5 4.5" />
+      <path d="m13 20 3.5-9L20 20" />
+      <path d="M14.3 17h4.4" />
+    </BaseSvg>
+  );
+}
+
+export function GlobeIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18" />
+      <path d="M12 3a13 13 0 0 1 0 18" />
+      <path d="M12 3a13 13 0 0 0 0 18" />
+    </BaseSvg>
+  );
+}
+
+export function ServerIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <rect width="18" height="7" x="3" y="4" rx="2" />
+      <rect width="18" height="7" x="3" y="13" rx="2" />
+      <path d="M7 7.5h.01" />
+      <path d="M7 16.5h.01" />
+    </BaseSvg>
+  );
+}
+
+export function CodeIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="m8 8-4 4 4 4" />
+      <path d="m16 8 4 4-4 4" />
+      <path d="m13.5 5-3 14" />
+    </BaseSvg>
+  );
+}
+
+export function CoinsIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <circle cx="9.5" cy="9.5" r="5.5" />
+      <path d="M15.4 9.7a5.5 5.5 0 1 1-5.7 5.7" />
+      <path d="M9.5 7v5" />
+    </BaseSvg>
+  );
+}
+
+export function StopIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <rect width="12" height="12" x="6" y="6" rx="2" fill="currentColor" stroke="none" />
+    </BaseSvg>
+  );
+}
+
+export function ExternalLinkIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M14 5h5v5" />
+      <path d="M10 14 19 5" />
+      <path d="M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4" />
+    </BaseSvg>
+  );
+}
+
+export function PlusIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M12 5v14" />
+      <path d="M5 12h14" />
+    </BaseSvg>
+  );
+}
+
+export function PowerIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M12 3v8" />
+      <path d="M6.8 6.8a8 8 0 1 0 10.4 0" />
     </BaseSvg>
   );
 }
