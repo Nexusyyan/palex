@@ -5,6 +5,10 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+use crate::provider_hub::{
+    CancelStreamTaskResponse, ClearProviderSecretResponse, CurrencyRatesRefreshDto,
+    ExtensionSummaryDto, FileSearchTestDto, SaveProviderSecretResponse,
+};
 use crate::settings::AppSettings;
 use crate::state::{
     ClearUnpinnedClipsResponse, DeleteClipResponse, DesktopState, ExecuteMode,
@@ -32,6 +36,12 @@ pub const EVENT_SYNC_STATUS: &str = "palex://sync-status";
 
 /// Event emitted to jump an already-open Settings window to a specific section.
 pub const EVENT_SETTINGS_SECTION: &str = "palex://settings-section";
+
+/// Event emitted when Phase 2 asynchronous providers push incremental search results.
+pub const EVENT_SEARCH_PATCH: &str = "palex://search-patch";
+
+/// Event emitted as streaming Quick Shell tasks produce stdout/stderr output chunks.
+pub const EVENT_TASK_STREAM: &str = "palex://task-stream";
 
 /// Shows and focuses the primary palette window, or hides it when currently visible.
 pub fn toggle_palette_window(app: &AppHandle) {
@@ -67,6 +77,7 @@ fn sanitize_settings_section(section: Option<&str>) -> Option<&'static str> {
         Some("clipboard") => Some("clipboard"),
         Some("privacy") => Some("privacy"),
         Some("sync") => Some("sync"),
+        Some("extensions") => Some("extensions"),
         Some("appearance") => Some("appearance"),
         _ => None,
     }
@@ -158,23 +169,39 @@ pub async fn search_palette(
     query: String,
     tab: PaletteTab,
     limit: Option<usize>,
+    query_id: Option<u64>,
+    scope: Option<String>,
 ) -> Result<PaletteSearchResponse, String> {
-    let state = Arc::clone(state.inner());
     let limit = limit.unwrap_or(50);
-    tauri::async_runtime::spawn_blocking(move || state.search_palette(&query, tab, limit))
+    state
+        .search_palette_async(&query, tab, limit, query_id, scope.as_deref())
         .await
-        .map_err(|err| format!("search task join failed: {err}"))?
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_palette_item(
     app: AppHandle,
     state: State<'_, Arc<DesktopState>>,
     id: String,
     category: PaletteCategory,
     mode: ExecuteMode,
+    action_id: Option<String>,
+    provider_id: Option<String>,
+    payload: Option<serde_json::Value>,
+    confirmed: Option<bool>,
 ) -> Result<ExecutePaletteItemResponse, String> {
-    let outcome = state.execute_palette_item_async(&id, category, mode).await?;
+    let outcome = state
+        .execute_palette_item_with_context_async(
+            &id,
+            category,
+            mode,
+            action_id.as_deref(),
+            provider_id.as_deref(),
+            payload,
+            confirmed.unwrap_or(false),
+        )
+        .await?;
 
     if outcome.emit_clipboard_updated {
         let _ = app.emit(EVENT_CLIPBOARD_UPDATED, ());
@@ -186,7 +213,7 @@ pub async fn execute_palette_item(
         hide_palette(&app);
     }
     if outcome.open_settings {
-        open_or_focus_settings(&app, None)?;
+        open_or_focus_settings(&app, outcome.open_settings_section.as_deref())?;
     }
     if outcome.request_quit {
         state.shutdown();
@@ -194,6 +221,67 @@ pub async fn execute_palette_item(
     }
 
     Ok(outcome.response)
+}
+
+#[tauri::command]
+pub async fn cancel_stream_task(
+    state: State<'_, Arc<DesktopState>>,
+    task_id: String,
+) -> Result<CancelStreamTaskResponse, String> {
+    Ok(state.cancel_stream_task(&task_id).await)
+}
+
+#[tauri::command]
+pub async fn list_extensions(
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Vec<ExtensionSummaryDto>, String> {
+    state.list_extensions().await
+}
+
+#[tauri::command]
+pub async fn refresh_extensions(
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Vec<ExtensionSummaryDto>, String> {
+    state.refresh_extensions().await
+}
+
+#[tauri::command]
+pub fn save_provider_secret(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    provider_id: String,
+    key: String,
+    value: String,
+) -> Result<SaveProviderSecretResponse, String> {
+    let (response, updated_settings) = state.save_provider_secret(&provider_id, &key, &value)?;
+    let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
+    Ok(response)
+}
+
+#[tauri::command]
+pub fn clear_provider_secret(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    provider_id: String,
+    key: String,
+) -> Result<ClearProviderSecretResponse, String> {
+    let (response, updated_settings) = state.clear_provider_secret(&provider_id, &key)?;
+    let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
+    Ok(response)
+}
+
+#[tauri::command]
+pub async fn test_file_search_backend(
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<FileSearchTestDto, String> {
+    Ok(state.test_file_search_backend().await)
+}
+
+#[tauri::command]
+pub async fn refresh_currency_rates(
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<CurrencyRatesRefreshDto, String> {
+    Ok(state.refresh_currency_rates().await)
 }
 
 #[tauri::command]
@@ -256,11 +344,20 @@ pub async fn update_settings(
     state: State<'_, Arc<DesktopState>>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
+    let prev_launch_at_login = state
+        .get_settings()
+        .map(|s| s.launch_at_login)
+        .unwrap_or(false);
     let (saved, hotkey_changed, sync_status) = state.update_settings_async(settings).await?;
     if hotkey_changed
         && let Err(err) = register_global_hotkey(&app, &saved.hotkey)
     {
         eprintln!("[palex] warning: {err}");
+    }
+    if saved.launch_at_login != prev_launch_at_login
+        && let Err(err) = crate::autostart::sync_launch_at_login(saved.launch_at_login)
+    {
+        eprintln!("[palex] warning: failed to sync launch_at_login: {err}");
     }
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &saved);
     let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);

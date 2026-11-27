@@ -8,6 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use palex_clipboard::{ClipboardError, ClipboardService, StoredClipItem, sha256_hex};
+use palex_plugin_api::{SearchPatchEvent, TaskStreamEvent};
 use palex_protocol::{ClipItem, ClipKind, DevicePlatform};
 use palex_sync::{
     DEFAULT_LAN_DISCOVERY_PORT, LanConfig, LanDiscoverySource, LanEvent, LanHandle, LanNode,
@@ -131,6 +132,9 @@ pub trait DesktopEventSink: Send + Sync {
     fn emit_clipboard_updated(&self);
     fn emit_settings_updated(&self, settings: &AppSettings);
     fn emit_sync_status(&self, status: &SyncStatusDto);
+
+    fn emit_search_patch(&self, _patch: &SearchPatchEvent) {}
+    fn emit_task_stream(&self, _event: &TaskStreamEvent) {}
 }
 
 /// Default no-op event sink for headless tests.
@@ -141,6 +145,8 @@ impl DesktopEventSink for NoopEventSink {
     fn emit_clipboard_updated(&self) {}
     fn emit_settings_updated(&self, _settings: &AppSettings) {}
     fn emit_sync_status(&self, _status: &SyncStatusDto) {}
+    fn emit_search_patch(&self, _patch: &SearchPatchEvent) {}
+    fn emit_task_stream(&self, _event: &TaskStreamEvent) {}
 }
 
 struct ClipboardBlobProvider(Arc<ClipboardService>);
