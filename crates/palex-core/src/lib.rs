@@ -1,7 +1,36 @@
-//! Platform-agnostic launcher indexing, ranking, and bounded cache primitives.
+//! Platform-agnostic launcher indexing, fuzzy ranking, inline calculator,
+//! frecency weighting, and bounded 64px icon disk cache primitives.
+
+pub mod app_provider;
+pub mod calculator;
+pub mod command_provider;
+pub mod engine;
+pub mod error;
+pub mod frecency;
+pub mod fuzzy;
+pub mod icon_cache;
 
 use serde::{Deserialize, Serialize};
 
+pub use app_provider::{
+    AppEntry, MAX_APP_SCAN_DEPTH, default_app_directories, discover_installed_apps,
+    launch_application, parse_macos_app_bundle, scan_app_directories, scan_macos_app_bundles,
+};
+pub use calculator::{CalcResult, evaluate_expression, format_number};
+pub use command_provider::{
+    BuiltinCommand, CMD_CLEAR_CLIPBOARD, CMD_QUIT, CMD_REFRESH_APPS, CMD_SETTINGS,
+    CMD_TOGGLE_THEME, builtin_commands,
+};
+pub use engine::{LauncherEngine, ScoredPaletteEntry, SearchFilter};
+pub use error::CoreError;
+pub use frecency::{FrecencyEntry, FrecencyStore, MAX_FRECENCY_BOOST};
+pub use fuzzy::{MAX_FUZZY_SCORE, fuzzy_score_text};
+pub use icon_cache::{
+    DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_CACHE_ENTRIES, IconCache, IconCacheConfig,
+    IconCacheStats, MAX_ICON_EDGE_PX,
+};
+
+/// Category of an entry displayed in the command palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResultCategory {
@@ -11,6 +40,7 @@ pub enum ResultCategory {
     Calculator,
 }
 
+/// Minimal unscored palette entry descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaletteEntry {
     pub id: String,
@@ -26,7 +56,7 @@ mod tests {
     #[test]
     fn palette_entry_constructs() {
         let entry = PaletteEntry {
-            id: "cmd:settings".to_string(),
+            id: CMD_SETTINGS.to_string(),
             title: "Open Settings".to_string(),
             subtitle: "Palex preferences".to_string(),
             category: ResultCategory::Command,
