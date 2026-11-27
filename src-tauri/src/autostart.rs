@@ -3,7 +3,9 @@
 //! Automatically becomes a clean no-op whenever `PALEX_DATA_DIR` is set (non-empty) so
 //! automated tests never touch real host login items or registry entries.
 
+#[cfg(any(target_os = "macos", test))]
 use std::fs;
+#[cfg(any(target_os = "macos", test))]
 use std::io::ErrorKind;
 use std::path::Path;
 

@@ -242,13 +242,13 @@ struct LanSession {
 }
 
 enum ActiveTransport {
-    Relay(RelaySession),
+    Relay(Box<RelaySession>),
     Lan(LanSession),
 }
 
 #[derive(Clone)]
 enum ActiveHandle {
-    Relay(SyncHandle),
+    Relay(Box<SyncHandle>),
     Lan(LanHandle),
 }
 
@@ -381,7 +381,7 @@ impl SyncManager {
     /// Returns a clone of the active Relay `SyncHandle` if Relay sync is currently running.
     pub fn active_handle(&self) -> Option<SyncHandle> {
         match self.current_handle() {
-            Some(ActiveHandle::Relay(handle)) => Some(handle),
+            Some(ActiveHandle::Relay(handle)) => Some(*handle),
             _ => None,
         }
     }
@@ -590,7 +590,7 @@ impl SyncManager {
         };
 
         if let Ok(mut guard) = self.active_handle.write() {
-            *guard = Some(ActiveHandle::Relay(handle.clone()));
+            *guard = Some(ActiveHandle::Relay(Box::new(handle.clone())));
         }
 
         let initial_dto =
@@ -648,11 +648,11 @@ impl SyncManager {
             }
         });
 
-        *session_guard = Some(ActiveTransport::Relay(RelaySession {
+        *session_guard = Some(ActiveTransport::Relay(Box::new(RelaySession {
             fingerprint,
             handle,
             event_task,
-        }));
+        })));
 
         initial_dto
     }
