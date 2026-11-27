@@ -581,14 +581,14 @@ const MOCK_SSH_HOSTS: MockSshHostEntry[] = [
   },
   {
     alias: "workstation-win",
-    hostName: "192.168.1.42",
+    hostName: "198.51.100.42",
     user: "studio",
     port: 22,
     note: "Windows desktop build workstation",
   },
   {
     alias: "prod-eu-01",
-    hostName: "10.24.0.14",
+    hostName: "203.0.113.14",
     user: "deploy",
     port: 22,
     note: "Staging release mirror",

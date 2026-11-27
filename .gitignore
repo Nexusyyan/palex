@@ -26,5 +26,7 @@ palex-relay-data/
 Thumbs.db
 *.log
 *.swp
+*.tmp
+*.tmp.*
 .idea/
 .vscode/*.log
