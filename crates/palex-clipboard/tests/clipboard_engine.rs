@@ -203,7 +203,41 @@ fn blob_store_persists_dedups_generates_bounded_thumbnails_and_transcodes_tiff()
         last_used_at_ms: 1_000,
         pinned: false,
     };
-    assert!(noisy_stored.to_protocol_item(1, 999_999).is_ok());
+    let proto_noisy = noisy_stored
+        .to_protocol_item(1, 999_999)
+        .expect("noisy thumbnail should validate for protocol sync");
+    let roundtrip_noisy = StoredClipItem::from_protocol_item(
+        &proto_noisy,
+        noisy_stored.blob_path.clone(),
+        Some((noisy_asset.width, noisy_asset.height)),
+        None,
+    );
+    assert_eq!(roundtrip_noisy.thumb_b64, noisy_stored.thumb_b64);
+    assert!(
+        roundtrip_noisy
+            .thumb_b64
+            .as_deref()
+            .is_some_and(|url| url.starts_with("data:image/jpeg;base64,/9j/")),
+        "JPEG fallback thumbnail MIME must survive protocol round-trip, got {:?}",
+        roundtrip_noisy.thumb_b64
+    );
+
+    // Also verify PNG and WebP magic-byte MIME detection on protocol round-trip.
+    let mut proto_png = proto_noisy.clone();
+    proto_png.thumb_webp_b64 = Some("iVBORw0KGgoAAAANSUhEUg==".to_string());
+    let roundtrip_png = StoredClipItem::from_protocol_item(&proto_png, None, None, None);
+    assert_eq!(
+        roundtrip_png.thumb_b64.as_deref(),
+        Some("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==")
+    );
+
+    let mut proto_webp = proto_noisy;
+    proto_webp.thumb_webp_b64 = Some("UklGRh4AAABXRUJQ".to_string());
+    let roundtrip_webp = StoredClipItem::from_protocol_item(&proto_webp, None, None, None);
+    assert_eq!(
+        roundtrip_webp.thumb_b64.as_deref(),
+        Some("data:image/webp;base64,UklGRh4AAABXRUJQ")
+    );
 
     // 4. TIFF input (macOS pasteboard fallback) transcodes cleanly to canonical PNG blob.
     let tiff = encode_gradient_image(320, 200, ImageFormat::Tiff);
@@ -652,6 +686,37 @@ fn service_echo_guard_privacy_and_disk_gc_with_mock_backend() {
         service.poll_once_at(11_500).expect("poll image echo"),
         CaptureOutcome::SuppressedEcho { .. }
     ));
+
+    // Regression: when echo arrives as alternate encoding (TIFF -> same normalized PNG sha256),
+    // echo suppression must NOT delete the live SQLite item's existing blob or thumbnail.
+    let tiff_same_pixels = encode_gradient_image(400, 300, ImageFormat::Tiff);
+    assert_ne!(sha256_hex(&tiff_same_pixels), captured_img.sha256);
+    backend.push_image(
+        tiff_same_pixels,
+        "image/tiff",
+        vec!["public.tiff".to_string()],
+        Some("Preview".to_string()),
+        Some("com.apple.Preview".to_string()),
+    );
+    assert!(matches!(
+        service.poll_once_at(11_750).expect("poll tiff echo"),
+        CaptureOutcome::SuppressedEcho { ref sha256 } if sha256 == &captured_img.sha256
+    ));
+    assert!(
+        Path::new(&blob_path).is_file(),
+        "live image blob must survive TIFF echo suppression"
+    );
+    assert!(
+        service
+            .blob_store()
+            .read_thumbnail(&captured_img.sha256)
+            .expect("read live thumb")
+            .is_some(),
+        "live image thumbnail must survive TIFF echo suppression"
+    );
+    service
+        .copy_item_to_clipboard_at(&captured_img.id, 12_000)
+        .expect("subsequent copy after TIFF echo suppression must succeed");
 
     // Deleting the image item cleans up its blob and thumbnail on disk automatically.
     assert!(service.delete_item(&captured_img.id).expect("delete image"));
