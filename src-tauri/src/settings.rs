@@ -1,5 +1,6 @@
 //! Persistent desktop preferences (`settings.json`) matching the frontend IPC schema.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -13,6 +14,12 @@ pub const DEFAULT_HOTKEY: &str = "Alt+Space";
 
 /// Maximum number of manual LAN peer entries persisted in `settings.json`.
 pub const MAX_LAN_PEERS: usize = 64;
+
+/// Maximum number of configured web quicklinks persisted in `settings.json`.
+pub const MAX_QUICKLINKS: usize = 128;
+
+/// Maximum number of disabled plugin IDs persisted in `settings.json`.
+pub const MAX_DISABLED_PLUGINS: usize = 128;
 
 /// Active cross-device sync transport mode matching `src/types/ipc.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -59,6 +66,372 @@ impl LocaleCode {
             Self::En => "en",
             Self::ZhCn => "zh-CN",
         }
+    }
+}
+
+/// Translation backend mode matching `src/types/ipc.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslatorBackend {
+    #[default]
+    Free,
+    #[serde(rename = "openai_compatible", alias = "open_ai_compatible")]
+    OpenAiCompatible,
+    #[serde(rename = "deepl", alias = "deep_l")]
+    DeepL,
+}
+
+/// Native file search provider settings (`palex-files`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSearchSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_file_search_trigger")]
+    pub trigger: String,
+    #[serde(default = "default_true")]
+    pub ambient_enabled: bool,
+    #[serde(default)]
+    pub everything_instance: String,
+    #[serde(default = "default_file_search_max_results")]
+    pub max_results: usize,
+}
+
+impl Default for FileSearchSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            trigger: default_file_search_trigger(),
+            ambient_enabled: true,
+            everything_instance: String::new(),
+            max_results: default_file_search_max_results(),
+        }
+    }
+}
+
+impl FileSearchSettings {
+    pub fn sanitized(mut self) -> Self {
+        let trimmed_trigger = self.trigger.trim();
+        self.trigger = if trimmed_trigger.is_empty() {
+            default_file_search_trigger()
+        } else {
+            trimmed_trigger.to_string()
+        };
+        self.everything_instance = self.everything_instance.trim().to_string();
+        self.max_results = self.max_results.clamp(5, 100);
+        self
+    }
+}
+
+/// Smart evaluator and currency conversion settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartEvalSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_currency")]
+    pub default_currency: String,
+    #[serde(default = "default_true")]
+    pub currency_auto_refresh: bool,
+}
+
+impl Default for SmartEvalSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_currency: default_currency(),
+            currency_auto_refresh: true,
+        }
+    }
+}
+
+impl SmartEvalSettings {
+    pub fn sanitized(mut self) -> Self {
+        let cleaned: String = self
+            .default_currency
+            .trim()
+            .chars()
+            .filter(char::is_ascii_alphabetic)
+            .map(|ch| ch.to_ascii_uppercase())
+            .take(3)
+            .collect();
+        self.default_currency = if cleaned.len() == 3 {
+            cleaned
+        } else {
+            default_currency()
+        };
+        self
+    }
+}
+
+/// Translator provider settings.
+///
+/// NOTE: `has_openai_key` and `has_deepl_key` are computed dynamically from OS Keychain
+/// (`TokenStore`) and are NEVER persisted to `settings.json` nor trusted on deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslatorSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_translator_trigger")]
+    pub trigger: String,
+    #[serde(default)]
+    pub backend: TranslatorBackend,
+    #[serde(default = "default_translator_target_lang")]
+    pub default_target_lang: String,
+    #[serde(default = "default_openai_base_url")]
+    pub openai_base_url: String,
+    #[serde(default = "default_openai_model")]
+    pub openai_model: String,
+    #[serde(default)]
+    pub deepl_pro: bool,
+    #[serde(default, skip_deserializing)]
+    pub has_openai_key: bool,
+    #[serde(default, skip_deserializing)]
+    pub has_deepl_key: bool,
+}
+
+impl Default for TranslatorSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            trigger: default_translator_trigger(),
+            backend: TranslatorBackend::Free,
+            default_target_lang: default_translator_target_lang(),
+            openai_base_url: default_openai_base_url(),
+            openai_model: default_openai_model(),
+            deepl_pro: false,
+            has_openai_key: false,
+            has_deepl_key: false,
+        }
+    }
+}
+
+impl TranslatorSettings {
+    pub fn sanitized(mut self) -> Self {
+        let trimmed_trigger = self.trigger.trim();
+        self.trigger = if trimmed_trigger.is_empty() {
+            default_translator_trigger()
+        } else {
+            trimmed_trigger.to_string()
+        };
+
+        let trimmed_lang = self.default_target_lang.trim();
+        self.default_target_lang = if trimmed_lang.is_empty() {
+            default_translator_target_lang()
+        } else {
+            trimmed_lang.to_string()
+        };
+
+        let trimmed_url = self.openai_base_url.trim().trim_end_matches('/');
+        self.openai_base_url = if trimmed_url.is_empty() {
+            default_openai_base_url()
+        } else {
+            trimmed_url.to_string()
+        };
+
+        let trimmed_model = self.openai_model.trim();
+        self.openai_model = if trimmed_model.is_empty() {
+            default_openai_model()
+        } else {
+            trimmed_model.to_string()
+        };
+
+        self
+    }
+}
+
+/// Quick shell and SSH host provider settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_shell_trigger")]
+    pub trigger: String,
+    #[serde(default = "default_true")]
+    pub confirm_destructive: bool,
+    #[serde(default)]
+    pub preferred_terminal: String,
+    #[serde(default = "default_true")]
+    pub ssh_enabled: bool,
+}
+
+impl Default for ShellSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            trigger: default_shell_trigger(),
+            confirm_destructive: true,
+            preferred_terminal: String::new(),
+            ssh_enabled: true,
+        }
+    }
+}
+
+impl ShellSettings {
+    pub fn sanitized(mut self) -> Self {
+        let trimmed_trigger = self.trigger.trim();
+        self.trigger = if trimmed_trigger.is_empty() {
+            default_shell_trigger()
+        } else {
+            trimmed_trigger.to_string()
+        };
+        self.preferred_terminal = self.preferred_terminal.trim().to_string();
+        self
+    }
+}
+
+/// Individual web quicklink configuration (`{query}` URL template).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuicklinkConfig {
+    pub id: String,
+    pub keyword: String,
+    pub title: String,
+    pub url_template: String,
+}
+
+/// Web quicklinks provider settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuicklinksSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_quicklinks")]
+    pub items: Vec<QuicklinkConfig>,
+}
+
+impl Default for QuicklinksSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            items: default_quicklinks(),
+        }
+    }
+}
+
+impl QuicklinksSettings {
+    pub fn sanitized(mut self) -> Self {
+        let mut deduped: Vec<QuicklinkConfig> =
+            Vec::with_capacity(self.items.len().min(MAX_QUICKLINKS));
+        for item in self.items {
+            if deduped.len() >= MAX_QUICKLINKS {
+                break;
+            }
+            let keyword = item.keyword.trim().to_ascii_lowercase();
+            let url_template = item.url_template.trim().to_string();
+            if keyword.is_empty() || url_template.is_empty() {
+                continue;
+            }
+            if deduped
+                .iter()
+                .any(|existing| existing.keyword.eq_ignore_ascii_case(&keyword))
+            {
+                continue;
+            }
+            let raw_id = item.id.trim();
+            let id = if raw_id.is_empty() {
+                format!("quicklink-{keyword}")
+            } else {
+                raw_id.to_string()
+            };
+            let raw_title = item.title.trim();
+            let title = if raw_title.is_empty() {
+                keyword.clone()
+            } else {
+                raw_title.to_string()
+            };
+            deduped.push(QuicklinkConfig {
+                id,
+                keyword,
+                title,
+                url_template,
+            });
+        }
+        self.items = deduped;
+        self
+    }
+}
+
+/// Combined Tier 1 built-in providers and Tier 2 external plugin settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionsSettings {
+    #[serde(default)]
+    pub file_search: FileSearchSettings,
+    #[serde(default)]
+    pub smart_eval: SmartEvalSettings,
+    #[serde(default)]
+    pub translator: TranslatorSettings,
+    #[serde(default)]
+    pub shell: ShellSettings,
+    #[serde(default)]
+    pub quicklinks: QuicklinksSettings,
+    #[serde(default = "default_true")]
+    pub system_actions_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dev_utils_enabled: bool,
+    #[serde(default)]
+    pub disabled_plugins: Vec<String>,
+    #[serde(default)]
+    pub plugin_configs: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for ExtensionsSettings {
+    fn default() -> Self {
+        Self {
+            file_search: FileSearchSettings::default(),
+            smart_eval: SmartEvalSettings::default(),
+            translator: TranslatorSettings::default(),
+            shell: ShellSettings::default(),
+            quicklinks: QuicklinksSettings::default(),
+            system_actions_enabled: true,
+            dev_utils_enabled: true,
+            disabled_plugins: Vec::new(),
+            plugin_configs: BTreeMap::new(),
+        }
+    }
+}
+
+impl ExtensionsSettings {
+    pub fn sanitized(mut self) -> Self {
+        self.file_search = self.file_search.sanitized();
+        self.smart_eval = self.smart_eval.sanitized();
+        self.translator = self.translator.sanitized();
+        self.shell = self.shell.sanitized();
+        self.quicklinks = self.quicklinks.sanitized();
+
+        let mut deduped_plugins =
+            Vec::with_capacity(self.disabled_plugins.len().min(MAX_DISABLED_PLUGINS));
+        for plugin_id in self.disabled_plugins {
+            if deduped_plugins.len() >= MAX_DISABLED_PLUGINS {
+                break;
+            }
+            let trimmed = plugin_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !deduped_plugins
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+            {
+                deduped_plugins.push(trimmed.to_string());
+            }
+        }
+        self.disabled_plugins = deduped_plugins;
+
+        let mut cleaned_configs = BTreeMap::new();
+        for (plugin_id, value) in self.plugin_configs {
+            let trimmed = plugin_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            cleaned_configs.insert(trimmed.to_string(), value);
+        }
+        self.plugin_configs = cleaned_configs;
+
+        self
     }
 }
 
@@ -138,7 +511,8 @@ pub fn generate_default_device_id() -> String {
 
 /// Persisted user preferences exchanged over Tauri IPC.
 ///
-/// NOTE: `has_sync_token` and `has_lan_secret` are computed dynamically from the OS Keychain /
+/// NOTE: `has_sync_token`, `has_lan_secret`, `extensions.translator.has_openai_key`, and
+/// `extensions.translator.has_deepl_key` are computed dynamically from the OS Keychain /
 /// `TokenStore` and are NEVER persisted to `settings.json` nor trusted from client deserialization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -177,6 +551,34 @@ pub struct AppSettings {
     pub lan_peers: Vec<String>,
     #[serde(default, skip_deserializing)]
     pub has_lan_secret: bool,
+    #[serde(default)]
+    pub extensions: ExtensionsSettings,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedTranslatorSettings<'a> {
+    enabled: bool,
+    trigger: &'a str,
+    backend: TranslatorBackend,
+    default_target_lang: &'a str,
+    openai_base_url: &'a str,
+    openai_model: &'a str,
+    deepl_pro: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedExtensionsSettings<'a> {
+    file_search: &'a FileSearchSettings,
+    smart_eval: &'a SmartEvalSettings,
+    translator: PersistedTranslatorSettings<'a>,
+    shell: &'a ShellSettings,
+    quicklinks: &'a QuicklinksSettings,
+    system_actions_enabled: bool,
+    dev_utils_enabled: bool,
+    disabled_plugins: &'a [String],
+    plugin_configs: &'a BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -197,6 +599,11 @@ struct PersistedAppSettings<'a> {
     lan_port: u16,
     lan_discovery_enabled: bool,
     lan_peers: &'a [String],
+    extensions: PersistedExtensionsSettings<'a>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_hotkey() -> String {
@@ -223,6 +630,86 @@ fn default_lan_discovery_enabled() -> bool {
     true
 }
 
+fn default_file_search_trigger() -> String {
+    "f".to_string()
+}
+
+fn default_file_search_max_results() -> usize {
+    30
+}
+
+fn default_currency() -> String {
+    "CNY".to_string()
+}
+
+fn default_translator_trigger() -> String {
+    "tr".to_string()
+}
+
+fn default_translator_target_lang() -> String {
+    "zh-CN".to_string()
+}
+
+fn default_openai_base_url() -> String {
+    "https://api.openai.com/v1".to_string()
+}
+
+fn default_openai_model() -> String {
+    "gpt-4o-mini".to_string()
+}
+
+fn default_shell_trigger() -> String {
+    ">".to_string()
+}
+
+/// Returns the default built-in web quicklinks.
+pub fn default_quicklinks() -> Vec<QuicklinkConfig> {
+    vec![
+        QuicklinkConfig {
+            id: "google".to_string(),
+            keyword: "g".to_string(),
+            title: "Google".to_string(),
+            url_template: "https://www.google.com/search?q={query}".to_string(),
+        },
+        QuicklinkConfig {
+            id: "github".to_string(),
+            keyword: "gh".to_string(),
+            title: "GitHub".to_string(),
+            url_template: "https://github.com/search?q={query}".to_string(),
+        },
+        QuicklinkConfig {
+            id: "duckduckgo".to_string(),
+            keyword: "ddg".to_string(),
+            title: "DuckDuckGo".to_string(),
+            url_template: "https://duckduckgo.com/?q={query}".to_string(),
+        },
+        QuicklinkConfig {
+            id: "wikipedia".to_string(),
+            keyword: "wiki".to_string(),
+            title: "Wikipedia".to_string(),
+            url_template: "https://en.wikipedia.org/wiki/Special:Search?search={query}".to_string(),
+        },
+        QuicklinkConfig {
+            id: "mdn".to_string(),
+            keyword: "mdn".to_string(),
+            title: "MDN".to_string(),
+            url_template: "https://developer.mozilla.org/en-US/search?q={query}".to_string(),
+        },
+        QuicklinkConfig {
+            id: "crates".to_string(),
+            keyword: "crates".to_string(),
+            title: "Crates.io".to_string(),
+            url_template: "https://crates.io/search?q={query}".to_string(),
+        },
+        QuicklinkConfig {
+            id: "youtube".to_string(),
+            keyword: "yt".to_string(),
+            title: "YouTube".to_string(),
+            url_template: "https://www.youtube.com/results?search_query={query}".to_string(),
+        },
+    ]
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -243,12 +730,13 @@ impl Default for AppSettings {
             lan_discovery_enabled: default_lan_discovery_enabled(),
             lan_peers: Vec::new(),
             has_lan_secret: false,
+            extensions: ExtensionsSettings::default(),
         }
     }
 }
 
 impl AppSettings {
-    /// Clamps numeric bounds, trims shortcut/relay/device/LAN fields, and deduplicates lists.
+    /// Clamps numeric bounds, trims shortcut/relay/device/LAN/extension fields, and deduplicates lists.
     pub fn sanitized(mut self) -> Self {
         let trimmed_hotkey = self.hotkey.trim();
         self.hotkey = if trimmed_hotkey.is_empty() {
@@ -313,6 +801,8 @@ impl AppSettings {
         }
         self.lan_peers = deduped_peers;
 
+        self.extensions = self.extensions.sanitized();
+
         self
     }
 
@@ -328,10 +818,21 @@ impl AppSettings {
         self
     }
 
-    /// Returns a copy stamped with both live OS Keychain credential flags.
+    /// Returns a copy stamped with both live OS Keychain sync credential flags.
     pub fn with_secret_flags(mut self, has_sync_token: bool, has_lan_secret: bool) -> Self {
         self.has_sync_token = has_sync_token;
         self.has_lan_secret = has_lan_secret;
+        self
+    }
+
+    /// Returns a copy stamped with live OS Keychain translator API key flags.
+    pub fn with_translator_secret_flags(
+        mut self,
+        has_openai_key: bool,
+        has_deepl_key: bool,
+    ) -> Self {
+        self.extensions.translator.has_openai_key = has_openai_key;
+        self.extensions.translator.has_deepl_key = has_deepl_key;
         self
     }
 }
@@ -354,7 +855,8 @@ pub fn load_settings(path: &Path) -> AppSettings {
 
 /// Persists non-secret settings atomically via a temporary sibling file and rename.
 ///
-/// `hasSyncToken`, `hasLanSecret`, and any raw Keychain secrets are strictly excluded.
+/// `hasSyncToken`, `hasLanSecret`, `hasOpenaiKey`, `hasDeeplKey`, and any raw Keychain secrets
+/// are strictly excluded.
 pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -379,6 +881,25 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> 
         lan_port: settings.lan_port,
         lan_discovery_enabled: settings.lan_discovery_enabled,
         lan_peers: &settings.lan_peers,
+        extensions: PersistedExtensionsSettings {
+            file_search: &settings.extensions.file_search,
+            smart_eval: &settings.extensions.smart_eval,
+            translator: PersistedTranslatorSettings {
+                enabled: settings.extensions.translator.enabled,
+                trigger: &settings.extensions.translator.trigger,
+                backend: settings.extensions.translator.backend,
+                default_target_lang: &settings.extensions.translator.default_target_lang,
+                openai_base_url: &settings.extensions.translator.openai_base_url,
+                openai_model: &settings.extensions.translator.openai_model,
+                deepl_pro: settings.extensions.translator.deepl_pro,
+            },
+            shell: &settings.extensions.shell,
+            quicklinks: &settings.extensions.quicklinks,
+            system_actions_enabled: settings.extensions.system_actions_enabled,
+            dev_utils_enabled: settings.extensions.dev_utils_enabled,
+            disabled_plugins: &settings.extensions.disabled_plugins,
+            plugin_configs: &settings.extensions.plugin_configs,
+        },
     };
 
     let payload = serde_json::to_vec_pretty(&persisted)
@@ -386,8 +907,7 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> 
     let tmp_path = path.with_extension("json.tmp");
     fs::write(&tmp_path, payload)
         .map_err(|err| format!("failed to write temporary settings file: {err}"))?;
-    fs::rename(&tmp_path, path)
-        .map_err(|err| format!("failed to persist settings file: {err}"))?;
+    fs::rename(&tmp_path, path).map_err(|err| format!("failed to persist settings file: {err}"))?;
     Ok(())
 }
 
@@ -411,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn first_run_load_settings_uses_detected_system_locale_and_generates_device_id() {
+    fn first_run_load_settings_uses_detected_system_locale_and_extensions_defaults() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let missing = tmp.path().join("settings.json");
         let loaded = load_settings(&missing);
@@ -428,10 +948,47 @@ mod tests {
         assert!(!loaded.has_lan_secret);
         assert!(loaded.device_id.contains('-'));
         assert!(loaded.device_id.is_ascii());
+
+        let ext = &loaded.extensions;
+        assert!(ext.file_search.enabled);
+        assert_eq!(ext.file_search.trigger, "f");
+        assert!(ext.file_search.ambient_enabled);
+        assert!(ext.file_search.everything_instance.is_empty());
+        assert_eq!(ext.file_search.max_results, 30);
+
+        assert!(ext.smart_eval.enabled);
+        assert_eq!(ext.smart_eval.default_currency, "CNY");
+        assert!(ext.smart_eval.currency_auto_refresh);
+
+        assert!(ext.translator.enabled);
+        assert_eq!(ext.translator.trigger, "tr");
+        assert_eq!(ext.translator.backend, TranslatorBackend::Free);
+        assert_eq!(ext.translator.default_target_lang, "zh-CN");
+        assert_eq!(ext.translator.openai_base_url, "https://api.openai.com/v1");
+        assert_eq!(ext.translator.openai_model, "gpt-4o-mini");
+        assert!(!ext.translator.deepl_pro);
+        assert!(!ext.translator.has_openai_key);
+        assert!(!ext.translator.has_deepl_key);
+
+        assert!(ext.shell.enabled);
+        assert_eq!(ext.shell.trigger, ">");
+        assert!(ext.shell.confirm_destructive);
+        assert!(ext.shell.preferred_terminal.is_empty());
+        assert!(ext.shell.ssh_enabled);
+
+        assert!(ext.quicklinks.enabled);
+        assert_eq!(ext.quicklinks.items.len(), 7);
+        assert_eq!(ext.quicklinks.items[0].keyword, "g");
+        assert_eq!(ext.quicklinks.items[6].keyword, "yt");
+
+        assert!(ext.system_actions_enabled);
+        assert!(ext.dev_utils_enabled);
+        assert!(ext.disabled_plugins.is_empty());
+        assert!(ext.plugin_configs.is_empty());
     }
 
     #[test]
-    fn phase1_and_phase2_settings_json_deserialize_cleanly_with_dual_mode_defaults() {
+    fn phase1_phase2_and_phase3_settings_json_deserialize_cleanly_with_extensions_defaults() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("settings.json");
         let phase1_json = r#"{
@@ -460,6 +1017,7 @@ mod tests {
         assert!(loaded.lan_peers.is_empty());
         assert!(!loaded.has_lan_secret);
         assert!(!loaded.device_id.is_empty());
+        assert_eq!(loaded.extensions, ExtensionsSettings::default());
 
         let phase2_json = r#"{
             "theme": "light",
@@ -487,15 +1045,91 @@ mod tests {
         assert_eq!(loaded_p2.lan_port, DEFAULT_LAN_PORT);
         assert!(loaded_p2.lan_discovery_enabled);
         assert!(loaded_p2.lan_peers.is_empty());
+        assert_eq!(loaded_p2.extensions, ExtensionsSettings::default());
         // skip_deserializing guarantees client-supplied or forged flags are never trusted.
         assert!(!loaded_p2.has_sync_token);
         assert!(!loaded_p2.has_lan_secret);
+
+        let phase3_json = r#"{
+            "theme": "system",
+            "locale": "en",
+            "hotkey": "Alt+Space",
+            "maxClipboardItems": 500,
+            "clipboardRetentionDays": 30,
+            "denylistApps": ["1Password"],
+            "launchAtLogin": false,
+            "syncEnabled": true,
+            "syncMode": "lan_p2p",
+            "relayUrl": "",
+            "deviceId": "win-phase3id",
+            "autoCopyRemoteText": false,
+            "lanPort": 48787,
+            "lanDiscoveryEnabled": true,
+            "lanPeers": ["192.168.1.5:48787"]
+        }"#;
+        fs::write(&path, phase3_json).expect("write phase3 json");
+
+        let loaded_p3 = load_settings(&path);
+        assert_eq!(loaded_p3.sync_mode, SyncMode::LanP2p);
+        assert_eq!(loaded_p3.device_id, "win-phase3id");
+        assert_eq!(loaded_p3.extensions, ExtensionsSettings::default());
+
+        // Forged translator secret flags in settings.json must also be ignored on load.
+        let forged_ext_json = r#"{
+            "extensions": {
+                "translator": {
+                    "backend": "openai_compatible",
+                    "hasOpenaiKey": true,
+                    "hasDeeplKey": true
+                }
+            }
+        }"#;
+        fs::write(&path, forged_ext_json).expect("write forged ext json");
+        let loaded_forged = load_settings(&path);
+        assert_eq!(
+            loaded_forged.extensions.translator.backend,
+            TranslatorBackend::OpenAiCompatible
+        );
+        assert!(!loaded_forged.extensions.translator.has_openai_key);
+        assert!(!loaded_forged.extensions.translator.has_deepl_key);
     }
 
     #[test]
-    fn save_settings_never_persists_secret_flags_and_persists_lan_fields() {
+    fn translator_backend_wire_format_matches_frontend_contract() {
+        assert_eq!(
+            serde_json::to_string(&TranslatorBackend::Free).expect("free"),
+            "\"free\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TranslatorBackend::OpenAiCompatible).expect("openai"),
+            "\"openai_compatible\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TranslatorBackend::DeepL).expect("deepl"),
+            "\"deepl\""
+        );
+
+        assert_eq!(
+            serde_json::from_str::<TranslatorBackend>("\"openai_compatible\"").expect("de openai"),
+            TranslatorBackend::OpenAiCompatible
+        );
+        assert_eq!(
+            serde_json::from_str::<TranslatorBackend>("\"deepl\"").expect("de deepl"),
+            TranslatorBackend::DeepL
+        );
+    }
+
+    #[test]
+    fn save_settings_never_persists_secret_flags_and_persists_extensions_fields() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("settings.json");
+
+        let mut plugin_configs = BTreeMap::new();
+        plugin_configs.insert(
+            "demo-plugin".to_string(),
+            serde_json::json!({ "endpoint": "https://example.invalid", "limit": 10 }),
+        );
+
         let settings = AppSettings {
             sync_enabled: true,
             sync_mode: SyncMode::LanP2p,
@@ -507,8 +1141,57 @@ mod tests {
             lan_discovery_enabled: false,
             lan_peers: vec!["192.168.1.25:48787".to_string()],
             has_lan_secret: true,
+            extensions: ExtensionsSettings {
+                file_search: FileSearchSettings {
+                    enabled: true,
+                    trigger: "file".to_string(),
+                    ambient_enabled: false,
+                    everything_instance: "1.5a".to_string(),
+                    max_results: 45,
+                },
+                smart_eval: SmartEvalSettings {
+                    enabled: true,
+                    default_currency: "USD".to_string(),
+                    currency_auto_refresh: false,
+                },
+                translator: TranslatorSettings {
+                    enabled: true,
+                    trigger: "fy".to_string(),
+                    backend: TranslatorBackend::DeepL,
+                    default_target_lang: "en".to_string(),
+                    openai_base_url: "http://127.0.0.1:11434/v1".to_string(),
+                    openai_model: "qwen2.5:7b".to_string(),
+                    deepl_pro: true,
+                    has_openai_key: true,
+                    has_deepl_key: true,
+                },
+                shell: ShellSettings {
+                    enabled: true,
+                    trigger: "$".to_string(),
+                    confirm_destructive: true,
+                    preferred_terminal: "Ghostty".to_string(),
+                    ssh_enabled: false,
+                },
+                quicklinks: QuicklinksSettings {
+                    enabled: true,
+                    items: vec![QuicklinkConfig {
+                        id: "docs".to_string(),
+                        keyword: "rs".to_string(),
+                        title: "docs.rs".to_string(),
+                        url_template: "https://docs.rs/releases/search?query={query}".to_string(),
+                    }],
+                },
+                system_actions_enabled: false,
+                dev_utils_enabled: true,
+                disabled_plugins: vec!["slow-plugin".to_string()],
+                plugin_configs,
+            },
             ..AppSettings::default()
-        };
+        }
+        .with_translator_secret_flags(true, true);
+
+        assert!(settings.extensions.translator.has_openai_key);
+        assert!(settings.extensions.translator.has_deepl_key);
 
         save_settings(&path, &settings).expect("save");
         let raw = fs::read_to_string(&path).expect("read raw settings.json");
@@ -516,16 +1199,29 @@ mod tests {
         assert!(!raw.contains("has_sync_token"));
         assert!(!raw.contains("hasLanSecret"));
         assert!(!raw.contains("has_lan_secret"));
+        assert!(!raw.contains("hasOpenaiKey"));
+        assert!(!raw.contains("has_openai_key"));
+        assert!(!raw.contains("hasDeeplKey"));
+        assert!(!raw.contains("has_deepl_key"));
         assert!(raw.contains("\"deviceId\": \"mac-1234abcd\""));
         assert!(raw.contains("\"relayUrl\": \"https://relay.example.com\""));
         assert!(raw.contains("\"syncMode\": \"lan_p2p\""));
         assert!(raw.contains("\"lanPort\": 49001"));
         assert!(raw.contains("\"lanDiscoveryEnabled\": false"));
         assert!(raw.contains("192.168.1.25:48787"));
+        assert!(raw.contains("\"everythingInstance\": \"1.5a\""));
+        assert!(raw.contains("\"backend\": \"deepl\""));
+        assert!(raw.contains("\"deeplPro\": true"));
+        assert!(raw.contains("\"preferredTerminal\": \"Ghostty\""));
+        assert!(raw.contains("\"systemActionsEnabled\": false"));
+        assert!(raw.contains("\"disabledPlugins\""));
+        assert!(raw.contains("\"pluginConfigs\""));
 
         let reloaded = load_settings(&path);
         assert!(!reloaded.has_sync_token);
         assert!(!reloaded.has_lan_secret);
+        assert!(!reloaded.extensions.translator.has_openai_key);
+        assert!(!reloaded.extensions.translator.has_deepl_key);
         assert_eq!(reloaded.device_id, "mac-1234abcd");
         assert!(reloaded.sync_enabled);
         assert_eq!(reloaded.sync_mode, SyncMode::LanP2p);
@@ -533,6 +1229,24 @@ mod tests {
         assert_eq!(reloaded.lan_port, 49001);
         assert!(!reloaded.lan_discovery_enabled);
         assert_eq!(reloaded.lan_peers, vec!["192.168.1.25:48787".to_string()]);
+        assert_eq!(reloaded.extensions.file_search.trigger, "file");
+        assert_eq!(reloaded.extensions.file_search.max_results, 45);
+        assert_eq!(reloaded.extensions.smart_eval.default_currency, "USD");
+        assert_eq!(
+            reloaded.extensions.translator.backend,
+            TranslatorBackend::DeepL
+        );
+        assert!(reloaded.extensions.translator.deepl_pro);
+        assert_eq!(reloaded.extensions.shell.preferred_terminal, "Ghostty");
+        assert!(!reloaded.extensions.shell.ssh_enabled);
+        assert_eq!(reloaded.extensions.quicklinks.items.len(), 1);
+        assert_eq!(reloaded.extensions.quicklinks.items[0].keyword, "rs");
+        assert!(!reloaded.extensions.system_actions_enabled);
+        assert_eq!(reloaded.extensions.disabled_plugins, vec!["slow-plugin"]);
+        assert_eq!(
+            reloaded.extensions.plugin_configs["demo-plugin"]["limit"],
+            serde_json::json!(10)
+        );
     }
 
     #[test]
@@ -571,5 +1285,130 @@ mod tests {
         assert_eq!(cleaned.lan_peers.len(), MAX_LAN_PEERS);
         assert_eq!(cleaned.lan_peers[0], "192.168.1.10:48787");
         assert_eq!(cleaned.lan_peers[1], "Mac-Mini.local:48787");
+    }
+
+    #[test]
+    fn sanitized_cleans_extensions_triggers_bounds_and_deduplicates_lists() {
+        let mut plugin_configs = BTreeMap::new();
+        plugin_configs.insert("   ".to_string(), serde_json::json!({ "drop": true }));
+        plugin_configs.insert(
+            "  my-plugin  ".to_string(),
+            serde_json::json!({ "enabled": true }),
+        );
+
+        let dirty = AppSettings {
+            extensions: ExtensionsSettings {
+                file_search: FileSearchSettings {
+                    enabled: true,
+                    trigger: "   ".to_string(),
+                    ambient_enabled: true,
+                    everything_instance: "  1.5a  ".to_string(),
+                    max_results: 999,
+                },
+                smart_eval: SmartEvalSettings {
+                    enabled: true,
+                    default_currency: "  jpy ".to_string(),
+                    currency_auto_refresh: true,
+                },
+                translator: TranslatorSettings {
+                    enabled: true,
+                    trigger: "  fy  ".to_string(),
+                    backend: TranslatorBackend::OpenAiCompatible,
+                    default_target_lang: " ".to_string(),
+                    openai_base_url: "  https://api.example.com/v1/// ".to_string(),
+                    openai_model: "".to_string(),
+                    deepl_pro: false,
+                    has_openai_key: false,
+                    has_deepl_key: false,
+                },
+                shell: ShellSettings {
+                    enabled: true,
+                    trigger: "".to_string(),
+                    confirm_destructive: true,
+                    preferred_terminal: "  iTerm2  ".to_string(),
+                    ssh_enabled: true,
+                },
+                quicklinks: QuicklinksSettings {
+                    enabled: true,
+                    items: vec![
+                        QuicklinkConfig {
+                            id: " ".to_string(),
+                            keyword: "  GH ".to_string(),
+                            title: " ".to_string(),
+                            url_template: "  https://github.com/search?q={query}  ".to_string(),
+                        },
+                        QuicklinkConfig {
+                            id: "dup".to_string(),
+                            keyword: "gh".to_string(),
+                            title: "Duplicate".to_string(),
+                            url_template: "https://duplicate.invalid/{query}".to_string(),
+                        },
+                        QuicklinkConfig {
+                            id: "missing-url".to_string(),
+                            keyword: "bad".to_string(),
+                            title: "Bad".to_string(),
+                            url_template: "   ".to_string(),
+                        },
+                    ],
+                },
+                system_actions_enabled: true,
+                dev_utils_enabled: true,
+                disabled_plugins: vec![
+                    "  Plugin-A  ".to_string(),
+                    "plugin-a".to_string(),
+                    "".to_string(),
+                    "plugin-b".to_string(),
+                ],
+                plugin_configs,
+            },
+            ..AppSettings::default()
+        }
+        .sanitized();
+
+        assert_eq!(dirty.extensions.file_search.trigger, "f");
+        assert_eq!(dirty.extensions.file_search.everything_instance, "1.5a");
+        assert_eq!(dirty.extensions.file_search.max_results, 100);
+        assert_eq!(dirty.extensions.smart_eval.default_currency, "JPY");
+        assert_eq!(dirty.extensions.translator.trigger, "fy");
+        assert_eq!(dirty.extensions.translator.default_target_lang, "zh-CN");
+        assert_eq!(
+            dirty.extensions.translator.openai_base_url,
+            "https://api.example.com/v1"
+        );
+        assert_eq!(dirty.extensions.translator.openai_model, "gpt-4o-mini");
+        assert_eq!(dirty.extensions.shell.trigger, ">");
+        assert_eq!(dirty.extensions.shell.preferred_terminal, "iTerm2");
+        assert_eq!(dirty.extensions.quicklinks.items.len(), 1);
+        assert_eq!(dirty.extensions.quicklinks.items[0].id, "quicklink-gh");
+        assert_eq!(dirty.extensions.quicklinks.items[0].keyword, "gh");
+        assert_eq!(dirty.extensions.quicklinks.items[0].title, "gh");
+        assert_eq!(
+            dirty.extensions.quicklinks.items[0].url_template,
+            "https://github.com/search?q={query}"
+        );
+        assert_eq!(
+            dirty.extensions.disabled_plugins,
+            vec!["Plugin-A".to_string(), "plugin-b".to_string()]
+        );
+        assert_eq!(dirty.extensions.plugin_configs.len(), 1);
+        assert!(dirty.extensions.plugin_configs.contains_key("my-plugin"));
+
+        let low_results = AppSettings {
+            extensions: ExtensionsSettings {
+                file_search: FileSearchSettings {
+                    max_results: 1,
+                    ..FileSearchSettings::default()
+                },
+                smart_eval: SmartEvalSettings {
+                    default_currency: "12".to_string(),
+                    ..SmartEvalSettings::default()
+                },
+                ..ExtensionsSettings::default()
+            },
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_eq!(low_results.extensions.file_search.max_results, 5);
+        assert_eq!(low_results.extensions.smart_eval.default_currency, "CNY");
     }
 }

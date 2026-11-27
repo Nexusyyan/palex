@@ -1,5 +1,6 @@
 //! Palex Tauri v2 desktop host library wiring `palex-core`, `palex-clipboard`, `palex-sync`, and the React UI.
 
+pub mod autostart;
 pub mod commands;
 pub mod settings;
 pub mod state;
