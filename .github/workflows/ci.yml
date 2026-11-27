@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-desktop:
+    name: Verify Desktop (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS arm64
+          - os: windows-latest
+            label: Windows x64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify pure 7-bit ASCII source files
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const exts = new Set(['.rs', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.css', '.ps1', '.yml']);
+          const skipDirs = new Set(['target', 'node_modules', 'dist', 'dist-release', 'release-artifacts', 'release-stage', '.git']);
+          const offending = [];
+
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (entry.isDirectory()) {
+                if (!skipDirs.has(entry.name)) {
+                  walk(path.join(dir, entry.name));
+                }
+                continue;
+              }
+              if (!entry.isFile()) continue;
+              if (!exts.has(path.extname(entry.name).toLowerCase())) continue;
+              const fullPath = path.join(dir, entry.name);
+              const buf = fs.readFileSync(fullPath);
+              for (let i = 0; i < buf.length; i += 1) {
+                if (buf[i] > 127) {
+                  offending.push(fullPath);
+                  break;
+                }
+              }
+            }
+          }
+
+          walk('.');
+          if (offending.length > 0) {
+            console.error('Non-ASCII characters found in:\n' + offending.join('\n'));
+            process.exit(1);
+          }
+          console.log('OK: all audited source files are pure 7-bit ASCII');
+          EOF
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+
+      - name: TypeScript typecheck
+        run: pnpm typecheck
+
+      - name: Frontend unit tests
+        run: pnpm test
+
+      - name: Build frontend bundle
+        run: pnpm build
+
+      - name: Rust Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust workspace tests
+        run: cargo test --workspace
+
+  verify-relay-linux:
+    name: Verify Relay & Sync (Linux x64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Rust Clippy for relay and sync crates
+        run: cargo clippy -p palex-protocol -p palex-sync -p palex-relay --all-targets -- -D warnings
+
+      - name: Rust tests for relay and sync crates
+        run: cargo test -p palex-protocol -p palex-sync -p palex-relay
+
+      - name: Build standalone palex-relay binary
+        run: cargo build -p palex-relay --release
