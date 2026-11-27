@@ -2779,15 +2779,21 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 name = "palex"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "image",
  "keyring",
  "objc2",
  "objc2-foundation",
  "palex-clipboard",
  "palex-core",
+ "palex-files",
+ "palex-plugin-api",
+ "palex-plugins",
  "palex-protocol",
  "palex-relay",
  "palex-sync",
+ "palex-tools",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tauri",
@@ -2795,6 +2801,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tempfile",
  "tokio",
+ "tokio-util",
  "uuid",
  "windows-sys 0.59.0",
 ]
