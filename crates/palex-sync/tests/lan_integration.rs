@@ -11,7 +11,9 @@ use palex_sync::{
     NoopBlobProvider, SyncError, sha256_hex,
 };
 use palex_sync::lan::{
-    BLOB_CHUNK_SIZE, DEFAULT_HANDSHAKE_TIMEOUT, LanFrame, handshake_client, handshake_server,
+    BLOB_CHUNK_SIZE, CipherState, ClientAuth, ClientHello, DEFAULT_HANDSHAKE_TIMEOUT,
+    LAN_PROTOCOL_VERSION, LanFrame, ServerAuthResult, ServerHello, compute_handshake_mac,
+    derive_session_keys, handshake_client, handshake_server,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -580,4 +582,213 @@ async fn udp_multicast_discovery_connects_matching_group_and_ignores_wrong_secre
     handle_intruder.shutdown().await;
     handle_b.shutdown().await;
     handle_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_delete_item_is_rejected_without_dropping_connected_peers() {
+    let cfg_a = loopback_config("mac-alpha", DevicePlatform::Macos, TEST_SECRET);
+    let (handle_a, _rx_a) =
+        LanNode::start(cfg_a, Arc::new(NoopBlobProvider)).expect("start A");
+    let port_a = handle_a.listen_port();
+
+    let mut cfg_b = loopback_config("win-beta", DevicePlatform::Windows, TEST_SECRET);
+    cfg_b.manual_peers = vec![format!("127.0.0.1:{port_a}")];
+    let (handle_b, mut rx_b) =
+        LanNode::start(cfg_b, Arc::new(NoopBlobProvider)).expect("start B");
+
+    wait_until(Duration::from_secs(5), || {
+        connected_peer_count(&handle_a) == 1 && connected_peer_count(&handle_b) == 1
+    })
+    .await;
+
+    // Oversized (> 256 bytes) delete ID must be rejected locally BEFORE queuing to peer writers.
+    let oversized_id = "x".repeat(300);
+    assert!(matches!(
+        handle_a.delete_item(oversized_id),
+        Err(SyncError::InvalidConfig(_))
+    ));
+
+    // Connected peer must NOT have been dropped; normal PushItem continues flowing immediately.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(connected_peer_count(&handle_a), 1);
+    assert_eq!(connected_peer_count(&handle_b), 1);
+
+    let item = sample_text_item("still-alive", "mac-alpha", "connection survived bad delete");
+    assert_eq!(handle_a.push_item(item.clone()).expect("push"), 1);
+    let ev = wait_for_event(&mut rx_b, Duration::from_secs(3), |ev| {
+        matches!(ev, LanEvent::RemoteItemReceived(it) if it.id == "still-alive")
+    })
+    .await;
+    assert_eq!(ev, LanEvent::RemoteItemReceived(item));
+
+    handle_b.shutdown().await;
+    handle_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_multicast_beacons_do_not_spam_status_changed_events() {
+    let disc_port: u16 = 56_888 + ((std::process::id() % 1000) as u16);
+
+    let mut cfg_a = loopback_config("quiet-alpha", DevicePlatform::Macos, TEST_SECRET);
+    cfg_a.discovery_enabled = true;
+    cfg_a.discovery_port = disc_port;
+    cfg_a.beacon_interval = Duration::from_millis(80);
+    cfg_a.heartbeat_interval = Duration::from_secs(30);
+    cfg_a.peer_timeout = Duration::from_secs(75);
+
+    let mut cfg_b = loopback_config("quiet-beta", DevicePlatform::Windows, TEST_SECRET);
+    cfg_b.discovery_enabled = true;
+    cfg_b.discovery_port = disc_port;
+    cfg_b.beacon_interval = Duration::from_millis(80);
+    cfg_b.heartbeat_interval = Duration::from_secs(30);
+    cfg_b.peer_timeout = Duration::from_secs(75);
+
+    let (handle_a, mut rx_a) =
+        LanNode::start(cfg_a, Arc::new(NoopBlobProvider)).expect("start A");
+    let (handle_b, _rx_b) =
+        LanNode::start(cfg_b, Arc::new(NoopBlobProvider)).expect("start B");
+
+    // Wait for connection and initial RTT Pong to settle.
+    wait_until(Duration::from_secs(6), || {
+        matches!(
+            handle_a.status(),
+            LanStatus::Connected {
+                latency_ms: Some(_),
+                ..
+            }
+        )
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Drain all startup StatusChanged events.
+    while rx_a.try_recv().is_ok() {}
+    let seen_before = handle_a.peers()[0].last_seen_ms;
+
+    // Wait across ~6 multicast beacon intervals (80ms each).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut spurious_status_events = 0usize;
+    while let Ok(ev) = rx_a.try_recv() {
+        if matches!(ev, LanEvent::StatusChanged(_)) {
+            spurious_status_events += 1;
+        }
+    }
+    assert_eq!(
+        spurious_status_events, 0,
+        "idle multicast beacons must not emit redundant StatusChanged events"
+    );
+    assert!(
+        handle_a.peers()[0].last_seen_ms >= seen_before,
+        "peers snapshot should continue refreshing last_seen_ms quietly"
+    );
+
+    handle_b.shutdown().await;
+    handle_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn empty_non_last_blob_chunk_from_malicious_peer_is_rejected_immediately() {
+    // Raw authenticated peer server that sends a malicious encrypted 0-byte non-final BlobChunk
+    // when asked for a blob, verifying immediate rejection without stalling until timeout.
+    let fake_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let fake_addr = fake_listener.local_addr().expect("addr");
+    let target_sha = sha256_hex(b"target-blob-data");
+    let target_sha_for_server = target_sha.clone();
+
+    let server_task = tokio::spawn(async move {
+        async fn write_frame(sock: &mut TcpStream, data: &[u8]) {
+            let len = (data.len() as u32).to_be_bytes();
+            sock.write_all(&len).await.expect("write len");
+            sock.write_all(data).await.expect("write body");
+            sock.flush().await.expect("flush");
+        }
+        async fn read_frame(sock: &mut TcpStream) -> Vec<u8> {
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).await.expect("read len");
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut buf = vec![0u8; len];
+            sock.read_exact(&mut buf).await.expect("read body");
+            buf
+        }
+
+        let (mut sock, _) = fake_listener.accept().await.expect("accept");
+        let hello_bytes = read_frame(&mut sock).await;
+        let hello: ClientHello = serde_json::from_slice(&hello_bytes).expect("parse hello");
+        let nonce_b = [0x42u8; 32];
+        let keys = derive_session_keys(TEST_SECRET, &hello.nonce_a, &nonce_b).expect("hkdf");
+        let mac_s = compute_handshake_mac(
+            &keys.auth_key,
+            b"server",
+            &hello.device_id,
+            "malicious-peer",
+            &hello.nonce_a,
+            &nonce_b,
+        );
+        let srv_hello = ServerHello {
+            version: LAN_PROTOCOL_VERSION,
+            device_id: "malicious-peer".to_string(),
+            platform: DevicePlatform::Linux,
+            nonce_b,
+            mac_s,
+        };
+        write_frame(&mut sock, &serde_json::to_vec(&srv_hello).expect("enc")).await;
+        let auth_bytes = read_frame(&mut sock).await;
+        let _auth: ClientAuth = serde_json::from_slice(&auth_bytes).expect("parse auth");
+        let ack = ServerAuthResult {
+            accepted: true,
+            reason: None,
+        };
+        write_frame(&mut sock, &serde_json::to_vec(&ack).expect("enc")).await;
+
+        let mut send_cipher = CipherState::new(&keys.key_s2c);
+        let mut recv_cipher = CipherState::new(&keys.key_c2s);
+
+        // Read frames until we see BlobRequest, replying to Ping cleanly first.
+        loop {
+            let ct = read_frame(&mut sock).await;
+            let pt = recv_cipher.decrypt(&ct).expect("decrypt");
+            match LanFrame::decode(&pt).expect("decode") {
+                LanFrame::Ping { ts_ms } => {
+                    let pong_pt = LanFrame::Pong { ts_ms }.encode().expect("enc pong");
+                    let pong_ct = send_cipher.encrypt(&pong_pt).expect("enc");
+                    write_frame(&mut sock, &pong_ct).await;
+                }
+                LanFrame::BlobRequest { request_id, .. } => {
+                    // Handcraft raw TAG_BLOB_CHUNK (0x04) with 0 data bytes and is_last = false.
+                    let mut bad_chunk = Vec::with_capacity(90);
+                    bad_chunk.push(0x04);
+                    bad_chunk.extend_from_slice(&request_id.to_be_bytes());
+                    bad_chunk.extend_from_slice(target_sha_for_server.as_bytes());
+                    bad_chunk.extend_from_slice(&0u64.to_be_bytes());
+                    bad_chunk.extend_from_slice(&128u64.to_be_bytes());
+                    bad_chunk.push(0x00); // is_last = false, 0 payload bytes!
+                    let bad_ct = send_cipher.encrypt(&bad_chunk).expect("encrypt bad chunk");
+                    write_frame(&mut sock, &bad_ct).await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let mut cfg_a = loopback_config("victim-alpha", DevicePlatform::Macos, TEST_SECRET);
+    cfg_a.manual_peers = vec![fake_addr.to_string()];
+    let (handle_a, _rx_a) =
+        LanNode::start(cfg_a, Arc::new(NoopBlobProvider)).expect("start victim");
+
+    wait_until(Duration::from_secs(5), || connected_peer_count(&handle_a) == 1).await;
+
+    // fetch_blob must reject immediately (<< 15s BLOB_CHUNK_TIMEOUT) and drop the misbehaving peer.
+    let started = Instant::now();
+    let res = handle_a.fetch_blob(&target_sha, Some("malicious-peer")).await;
+    assert!(res.is_err(), "malicious 0-byte non-final BlobChunk must fail");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "malicious 0-byte BlobChunk must fail immediately, took {:?}",
+        started.elapsed()
+    );
+
+    handle_a.shutdown().await;
+    let _ = server_task.await;
 }

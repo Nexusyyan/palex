@@ -13,7 +13,8 @@ pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 4 * 1024;
 /// Maximum raw binary payload carried inside a single `LanFrame::BlobChunk` (256 KiB).
 pub const BLOB_CHUNK_SIZE: usize = 256 * 1024;
 
-const MAX_DELETE_ID_BYTES: usize = 256;
+/// Maximum UTF-8 byte length accepted for a `DeleteItem` identifier.
+pub const MAX_DELETE_ID_BYTES: usize = 256;
 
 const TAG_PUSH_ITEM: u8 = 0x01;
 const TAG_DELETE_ITEM: u8 = 0x02;
@@ -147,6 +148,12 @@ impl LanFrame {
                         limit: MAX_BLOB_BYTES,
                     });
                 }
+                if data.is_empty() && (!*is_last || *total_size > 0) {
+                    return Err(LanError::Protocol(
+                        "BlobChunk must carry non-empty data unless total_size == 0 and is_last"
+                            .to_string(),
+                    ));
+                }
                 let end = offset.saturating_add(data.len() as u64);
                 if end > *total_size {
                     return Err(LanError::Protocol(
@@ -258,6 +265,13 @@ impl LanFrame {
                     });
                 }
                 let data = payload[HEADER_LEN..].to_vec();
+                let is_last = (flags & FLAG_IS_LAST) != 0;
+                if data.is_empty() && (!is_last || total_size > 0) {
+                    return Err(LanError::Protocol(
+                        "BlobChunk must carry non-empty data unless total_size == 0 and is_last"
+                            .to_string(),
+                    ));
+                }
                 let end = offset.saturating_add(data.len() as u64);
                 if end > total_size {
                     return Err(LanError::Protocol(
@@ -269,7 +283,7 @@ impl LanFrame {
                     sha256,
                     offset,
                     total_size,
-                    is_last: (flags & FLAG_IS_LAST) != 0,
+                    is_last,
                     data,
                 })
             }
@@ -483,6 +497,50 @@ mod tests {
             LanFrame::decode(&[0xfe, 0x01, 0x02]),
             Err(LanError::Protocol(_))
         ));
+
+        // Reject empty non-last BlobChunk and empty BlobChunk for non-zero total_size.
+        let sha = sha256_hex(b"non-empty");
+        let empty_non_last = LanFrame::BlobChunk {
+            request_id: 1,
+            sha256: sha.clone(),
+            offset: 0,
+            total_size: 10,
+            is_last: false,
+            data: Vec::new(),
+        };
+        assert!(matches!(empty_non_last.encode(), Err(LanError::Protocol(_))));
+
+        // Craft raw wire bytes for an empty non-last BlobChunk to verify decode rejection too.
+        let mut raw_empty_chunk = Vec::with_capacity(90);
+        raw_empty_chunk.push(TAG_BLOB_CHUNK);
+        raw_empty_chunk.extend_from_slice(&1u64.to_be_bytes());
+        raw_empty_chunk.extend_from_slice(sha.as_bytes());
+        raw_empty_chunk.extend_from_slice(&0u64.to_be_bytes());
+        raw_empty_chunk.extend_from_slice(&10u64.to_be_bytes());
+        raw_empty_chunk.push(0); // is_last = false
+        assert!(matches!(
+            LanFrame::decode(&raw_empty_chunk),
+            Err(LanError::Protocol(_))
+        ));
+
+        // Empty last chunk with total_size > 0 must also be rejected.
+        raw_empty_chunk[89] = FLAG_IS_LAST;
+        assert!(matches!(
+            LanFrame::decode(&raw_empty_chunk),
+            Err(LanError::Protocol(_))
+        ));
+
+        // Genuine 0-byte blob (total_size == 0, is_last == true, data = []) remains valid.
+        let zero_blob = LanFrame::BlobChunk {
+            request_id: 2,
+            sha256: sha256_hex(b""),
+            offset: 0,
+            total_size: 0,
+            is_last: true,
+            data: Vec::new(),
+        };
+        let encoded_zero = zero_blob.encode().expect("0-byte blob valid");
+        assert_eq!(LanFrame::decode(&encoded_zero).expect("decode 0-byte"), zero_blob);
     }
 
     #[test]
