@@ -52,6 +52,10 @@ impl Hub {
     }
 
     /// Broadcasts `frame` to every connected client except `exclude_conn_id`.
+    ///
+    /// Lagging clients whose bounded queue is full are evicted from the hub so
+    /// their outbound receiver closes and they reconnect via `SyncBatch` rather
+    /// than silently skipping events.
     pub fn broadcast_except(&self, exclude_conn_id: ConnId, frame: ServerFrame) {
         let recipients: Vec<(ConnId, mpsc::Sender<ServerFrame>)> = match self.clients.read() {
             Ok(guard) => guard
@@ -62,23 +66,27 @@ impl Hub {
             Err(_) => return,
         };
 
-        let mut closed_ids = Vec::new();
+        let mut remove_ids = Vec::new();
         for (id, tx) in recipients {
             match tx.try_send(frame.clone()) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::warn!(conn_id = id.0, "dropping broadcast frame for slow client");
+                    tracing::warn!(
+                        conn_id = id.0,
+                        "disconnecting lagging client after outbound queue overflow"
+                    );
+                    remove_ids.push(id);
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    closed_ids.push(id);
+                    remove_ids.push(id);
                 }
             }
         }
 
-        if !closed_ids.is_empty()
+        if !remove_ids.is_empty()
             && let Ok(mut guard) = self.clients.write()
         {
-            for id in closed_ids {
+            for id in remove_ids {
                 guard.remove(&id);
             }
         }
@@ -150,5 +158,33 @@ mod tests {
         assert_eq!(hub.connected_devices(), 1);
         drop(reg_b);
         assert_eq!(hub.connected_devices(), 0);
+    }
+
+    #[test]
+    fn hub_evicts_lagging_client_when_outbound_queue_overflows() {
+        let hub = Arc::new(Hub::new());
+        let (reg_sender, _rx_sender) = hub.register("sender".to_string());
+        let (_reg_slow, mut rx_slow) = hub.register("slow".to_string());
+        assert_eq!(hub.connected_devices(), 2);
+
+        // Fill the bounded queue completely.
+        for i in 0..CLIENT_QUEUE_CAPACITY {
+            hub.broadcast_except(reg_sender.conn_id(), ServerFrame::Pong { ts_ms: i as i64 });
+        }
+        assert_eq!(hub.connected_devices(), 2);
+
+        // One more frame overflows slow client and removes it from hub, closing its channel.
+        hub.broadcast_except(reg_sender.conn_id(), ServerFrame::Pong { ts_ms: 9999 });
+        assert_eq!(hub.connected_devices(), 1);
+
+        let mut drained = 0;
+        while rx_slow.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, CLIENT_QUEUE_CAPACITY);
+        assert_eq!(
+            rx_slow.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
     }
 }

@@ -48,6 +48,12 @@ impl RelayState {
     }
 }
 
+/// Resolves as soon as the shutdown watch channel is `true` (including if already `true`),
+/// dropping the non-`Send` `watch::Ref` guard immediately so callers remain `Send` in `select!`.
+pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&flag| flag).await;
+}
+
 /// Cloneable cooperative shutdown handle for a running relay instance.
 #[derive(Clone)]
 pub struct RelayShutdown {

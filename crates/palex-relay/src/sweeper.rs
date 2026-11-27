@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use crate::storage::{RelayStore, now_unix_ms};
+use crate::wait_for_shutdown;
 
 /// Spawns the periodic background sweeper task until `shutdown_rx` signals true.
 pub fn spawn_sweeper(
@@ -22,10 +23,8 @@ pub fn spawn_sweeper(
         loop {
             tokio::select! {
                 biased;
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
+                () = wait_for_shutdown(&mut shutdown_rx) => {
+                    break;
                 }
                 _ = ticker.tick() => {
                     let store_clone = Arc::clone(&store);

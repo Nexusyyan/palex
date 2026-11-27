@@ -132,13 +132,17 @@ impl RelayConfig {
 
     /// Validates all security and capacity invariants before starting the server.
     pub fn validate(&self) -> Result<(), RelayError> {
-        let trimmed = self.bearer_token.trim();
-        if trimmed.is_empty() {
+        if self.bearer_token.is_empty() {
             return Err(RelayError::Config(
                 "PALEX_RELAY_TOKEN must not be empty".to_string(),
             ));
         }
-        if trimmed == PLACEHOLDER_TOKEN {
+        if self.bearer_token.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(RelayError::Config(
+                "PALEX_RELAY_TOKEN must not contain ASCII whitespace".to_string(),
+            ));
+        }
+        if self.bearer_token == PLACEHOLDER_TOKEN {
             return Err(RelayError::Config(
                 "PALEX_RELAY_TOKEN must not use the example placeholder value".to_string(),
             ));
@@ -200,6 +204,15 @@ mod tests {
         assert!(
             RelayConfig::from_lookup(|k| placeholder.get(k).map(|v| (*v).to_string())).is_err()
         );
+
+        for bad_ws in ["token with space", " leading", "trailing\n", "tab\there"] {
+            let mut map = HashMap::new();
+            map.insert("PALEX_RELAY_TOKEN", bad_ws);
+            assert!(
+                RelayConfig::from_lookup(|k| map.get(k).map(|v| (*v).to_string())).is_err(),
+                "expected whitespace token '{bad_ws:?}' to be rejected"
+            );
+        }
     }
 
     #[test]
