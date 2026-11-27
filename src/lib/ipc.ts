@@ -10,7 +10,13 @@ import type {
   ExecutePaletteItemResponse,
   PaletteSearchResponse,
   RefreshAppIndexResponse,
+  SaveSyncTokenParams,
+  SaveSyncTokenResponse,
   SearchPaletteParams,
+  SettingsSectionId,
+  SyncConnectionTestDto,
+  SyncStatusDto,
+  TestSyncConnectionParams,
   TogglePinClipParams,
   TogglePinClipResponse,
   UpdateSettingsParams,
@@ -121,9 +127,46 @@ export async function updateSettings(
   return mockBackend.updateSettings(params);
 }
 
-export async function openSettingsWindow(): Promise<void> {
+export async function getSyncStatus(): Promise<SyncStatusDto> {
   if (isTauriRuntime()) {
-    await invoke<void>("open_settings_window", {});
+    return invoke<SyncStatusDto>("get_sync_status", {});
+  }
+  return mockBackend.getSyncStatus();
+}
+
+export async function saveSyncToken(
+  params: SaveSyncTokenParams,
+): Promise<SaveSyncTokenResponse> {
+  if (isTauriRuntime()) {
+    return invoke<SaveSyncTokenResponse>("save_sync_token", {
+      token: params.token,
+    });
+  }
+  return mockBackend.saveSyncToken(params);
+}
+
+export async function clearSyncToken(): Promise<SaveSyncTokenResponse> {
+  if (isTauriRuntime()) {
+    return invoke<SaveSyncTokenResponse>("clear_sync_token", {});
+  }
+  return mockBackend.clearSyncToken();
+}
+
+export async function testSyncConnection(
+  params: TestSyncConnectionParams,
+): Promise<SyncConnectionTestDto> {
+  if (isTauriRuntime()) {
+    return invoke<SyncConnectionTestDto>("test_sync_connection", {
+      relayUrl: params.relayUrl,
+      token: params.token ?? null,
+    });
+  }
+  return mockBackend.testSyncConnection(params);
+}
+
+export async function openSettingsWindow(section?: SettingsSectionId): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("open_settings_window", { section: section ?? null });
   }
 }
 
@@ -163,4 +206,32 @@ export async function subscribeSettingsUpdated(
     return unlisten;
   }
   return mockBackend.onSettingsUpdated(handler);
+}
+
+export async function subscribeSyncStatus(
+  handler: (status: SyncStatusDto) => void,
+): Promise<() => void> {
+  if (isTauriRuntime()) {
+    const unlisten = await listen<SyncStatusDto>("palex://sync-status", (event) => {
+      if (event.payload) {
+        handler(event.payload);
+      }
+    });
+    return unlisten;
+  }
+  return mockBackend.onSyncStatus(handler);
+}
+
+export async function subscribeSettingsSection(
+  handler: (section: SettingsSectionId) => void,
+): Promise<() => void> {
+  if (isTauriRuntime()) {
+    const unlisten = await listen<SettingsSectionId>("palex://settings-section", (event) => {
+      if (event.payload) {
+        handler(event.payload);
+      }
+    });
+    return unlisten;
+  }
+  return () => {};
 }

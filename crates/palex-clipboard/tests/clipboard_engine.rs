@@ -807,3 +807,71 @@ fn macos_native_backend_reads_change_token_safely_in_autoreleasepool() {
     let token_b = backend.change_token().expect("read NSPasteboard changeCount");
     assert!(token_b >= token_a);
 }
+
+#[test]
+fn remote_image_upsert_keeps_blob_lazy_until_attached_for_copy() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = Arc::new(MemoryClipboardBackend::new());
+    let config = ClipboardConfig::new(tmp.path(), "win-receiver");
+    let service = ClipboardService::new(config, backend.clone()).expect("service");
+
+    let png_bytes = encode_gradient_image(96, 48, ImageFormat::Png);
+    let digest = sha256_hex(&png_bytes);
+    let remote_clip = palex_protocol::ClipItem {
+        id: "remote-img-01".to_string(),
+        seq: 7,
+        origin_device_id: "mac-sender".to_string(),
+        origin_platform: DevicePlatform::Macos,
+        created_at_ms: 1_795_800_000_000,
+        kind: ClipKind::Image,
+        mime: "image/png".to_string(),
+        sha256: digest.clone(),
+        byte_size: png_bytes.len() as u64,
+        inline_text: None,
+        thumb_webp_b64: Some("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=".to_string()),
+        blob_sha256: Some(digest.clone()),
+        ttl_expires_at_ms: 1_796_404_800_000,
+        deleted: false,
+    };
+
+    let stored = service
+        .upsert_remote_item(&remote_clip)
+        .expect("upsert remote image");
+    assert_eq!(stored.id, "remote-img-01");
+    assert_eq!(stored.origin_device_id, "mac-sender");
+    assert_eq!(stored.origin_platform, DevicePlatform::Macos);
+    assert_eq!(stored.sha256, digest);
+    assert!(stored.blob_path.is_none());
+    assert!(
+        stored
+            .thumb_b64
+            .as_deref()
+            .is_some_and(|v| v.starts_with("data:image/webp;base64,"))
+    );
+
+    // Copying before blob attachment fails cleanly instead of panicking.
+    assert!(service.copy_item_to_clipboard("remote-img-01").is_err());
+
+    // Attach lazily fetched bytes and confirm copy writes valid PNG with EchoGuard.
+    let attached = service
+        .attach_remote_image_bytes("remote-img-01", &png_bytes, Some("image/png"))
+        .expect("attach remote image bytes");
+    assert!(attached.blob_path.is_some());
+    assert_eq!(attached.image_width, Some(96));
+    assert_eq!(attached.image_height, Some(48));
+
+    let copied = service
+        .copy_item_to_clipboard("remote-img-01")
+        .expect("copy attached remote image");
+    assert_eq!(copied.id, "remote-img-01");
+    assert_eq!(backend.written_images().len(), 1);
+    assert_eq!(backend.written_images()[0], png_bytes);
+
+    // Replay upsert must not wipe locally attached blob_path or dimensions.
+    let replayed = service
+        .upsert_remote_item(&remote_clip)
+        .expect("replay upsert");
+    assert_eq!(replayed.blob_path, attached.blob_path);
+    assert_eq!(replayed.image_width, Some(96));
+    assert_eq!(replayed.image_height, Some(48));
+}

@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -192,5 +192,117 @@ describe("Palex Phase 1 UI", () => {
     await waitFor(() => {
       expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
     });
+  });
+
+  it("opens Sync & Relay from footer pill, manages Keychain token, tests connection, and updates footer states", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Clicking the live footer status pill jumps directly to Settings -> Sync & Relay.
+    const statusPill = await screen.findByRole("button", {
+      name: "Open Sync & Relay settings",
+    });
+    expect(statusPill).toHaveTextContent("Local ready");
+    await user.click(statusPill);
+
+    expect(await screen.findByRole("heading", { name: "Sync & Relay" })).toBeInTheDocument();
+    expect(screen.getByText("Not configured")).toBeInTheDocument();
+
+    // Enter relay URL and save Bearer token to Keychain (never persisted to localStorage).
+    const relayInput = screen.getByLabelText("Relay Server URL");
+    await user.type(relayInput, "https://relay.example.com");
+
+    const tokenInput = screen.getByLabelText("Relay Bearer Token");
+    await user.type(tokenInput, "palex-secret-token-xyz");
+    await user.click(screen.getByRole("button", { name: "Save Token" }));
+
+    expect(await screen.findByText("Saved in Keychain")).toBeInTheDocument();
+    expect(tokenInput).toHaveValue("");
+    const rawStored = window.localStorage.getItem("palex:settings:v1") ?? "";
+    expect(rawStored).not.toContain("palex-secret-token-xyz");
+    expect(rawStored).not.toContain("hasSyncToken");
+
+    // Test connection succeeds using saved Keychain token.
+    await user.click(screen.getByRole("button", { name: "Test Connection" }));
+    expect(
+      await screen.findByText("Connected | v0.1.0 | 4 ms | 1 device(s)"),
+    ).toBeInTheDocument();
+
+    // Testing with an explicit bad token renders an inline unauthorized error.
+    await user.type(tokenInput, "wrong-token");
+    await user.click(screen.getByRole("button", { name: "Test Connection" }));
+    expect(
+      await screen.findByText(/unauthorized/i),
+    ).toBeInTheDocument();
+    await user.clear(tokenInput);
+
+    // Enable cross-device sync and confirm live Synced state propagates to Palette footer.
+    await user.click(screen.getByRole("switch", { name: "Enable Cross-Device Sync" }));
+    await waitFor(() => {
+      expect(screen.getAllByText("Synced").length).toBeGreaterThan(0);
+    });
+
+    await user.click(screen.getByRole("button", { name: "Back to Palette" }));
+    const syncedPill = await screen.findByRole("button", {
+      name: "Open Sync & Relay settings",
+    });
+    expect(syncedPill).toHaveTextContent("Synced");
+    expect(syncedPill).toHaveTextContent("4 ms");
+
+    // Live footer pill reacts to reconnecting and auth_error states cleanly.
+    act(() => {
+      mockBackend.setSyncStatusForTest({
+        state: "reconnecting",
+        latestSeq: 12,
+        latencyMs: null,
+        pendingCount: 1,
+        message: "network timeout",
+      });
+    });
+    expect(syncedPill).toHaveTextContent("Reconnecting...");
+
+    act(() => {
+      mockBackend.setSyncStatusForTest({
+        state: "auth_error",
+        latestSeq: 12,
+        latencyMs: null,
+        pendingCount: 0,
+        message: "unauthorized",
+      });
+    });
+    expect(syncedPill).toHaveTextContent("Auth error");
+
+    // Jump back to Sync & Relay and clear token cleanly.
+    await user.click(syncedPill);
+    await user.click(await screen.findByRole("button", { name: "Clear Token" }));
+    expect(await screen.findByText("Not configured")).toBeInTheDocument();
+  });
+
+  it("renders complete zh-CN copy in Sync & Relay settings and palette footer", async () => {
+    window.history.replaceState(null, "", "/?view=settings&section=sync");
+    mockBackend.reset({
+      settings: { locale: "zh-CN", theme: "light", syncEnabled: false },
+      syncToken: "valid-zh-token",
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { name: zhCnMessages.settings.sync }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(zhCnMessages.settings.syncFields.tokenSaved),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: zhCnMessages.settings.syncFields.testButton }),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: zhCnMessages.settings.backToPalette }),
+    );
+    expect(
+      await screen.findByText(zhCnMessages.palette.status.localReady),
+    ).toBeInTheDocument();
   });
 });

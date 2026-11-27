@@ -22,6 +22,8 @@ import type {
   PaletteResultItem,
   PaletteTab,
   ResolvedTheme,
+  SettingsSectionId,
+  SyncStatusDto,
 } from "../types/ipc";
 import { ClipboardPreviewPane, platformTagClass } from "./ClipboardPreviewPane";
 import { HighlightedText } from "./HighlightedText";
@@ -57,13 +59,15 @@ const COMMAND_LOCALE_KEY: Record<string, string> = {
 
 interface CommandPaletteProps {
   resolvedTheme: ResolvedTheme;
+  syncStatus: SyncStatusDto;
   onToggleTheme: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (section?: SettingsSectionId) => void;
   onNotify: (message: string) => void;
 }
 
 export function CommandPalette({
   resolvedTheme,
+  syncStatus,
   onToggleTheme,
   onOpenSettings,
   onNotify,
@@ -279,7 +283,8 @@ export function CommandPalette({
         (i) => i.id === clipId || i.clip?.id === clipId,
       );
       if (target) {
-        await handleExecute(target, "copy_plain");
+        const mode: ExecuteMode = target.clip?.kind === "image" ? "default" : "copy_plain";
+        await handleExecute(target, mode);
       }
     },
     [handleExecute, items],
@@ -551,6 +556,37 @@ export function CommandPalette({
     return null;
   };
 
+  const syncFooterLabel = (() => {
+    switch (syncStatus.state) {
+      case "connected":
+        return t("sync.connected");
+      case "connecting":
+        return t("sync.connecting");
+      case "reconnecting":
+        return t("sync.reconnecting");
+      case "auth_error":
+        return t("sync.authError");
+      case "disabled":
+      default:
+        return t("palette.status.localReady");
+    }
+  })();
+
+  const syncDotClass = (() => {
+    switch (syncStatus.state) {
+      case "connected":
+        return "palex-status-dot palex-status-dot--connected";
+      case "connecting":
+      case "reconnecting":
+        return "palex-status-dot palex-status-dot--warn";
+      case "auth_error":
+        return "palex-status-dot palex-status-dot--danger";
+      case "disabled":
+      default:
+        return "palex-status-dot palex-status-dot--muted";
+    }
+  })();
+
   return (
     <main
       className="palex-viewport palex-viewport--palette"
@@ -807,8 +843,22 @@ export function CommandPalette({
 
         <footer className="palex-footer" data-tauri-drag-region>
           <div className="palex-footer-left">
-            <span className="palex-status-dot" aria-hidden="true" />
-            <span className="palex-footer-status">{t("palette.status.localReady")}</span>
+            <button
+              type="button"
+              className={`palex-footer-sync-btn palex-footer-sync-btn--${syncStatus.state}`}
+              title={t("sync.openSettings")}
+              aria-label={t("sync.openSettings")}
+              onClick={() => onOpenSettings("sync")}
+            >
+              <span className={syncDotClass} aria-hidden="true" />
+              <span className="palex-footer-status">{syncFooterLabel}</span>
+              {syncStatus.state === "connected" &&
+                typeof syncStatus.latencyMs === "number" && (
+                  <span className="palex-footer-latency ui-tabular">
+                    {t("sync.latency", { ms: syncStatus.latencyMs })}
+                  </span>
+                )}
+            </button>
             <span className="palex-footer-counts ui-tabular">
               {t("palette.status.counts", {
                 apps: indexedAppCount,
@@ -854,7 +904,7 @@ export function CommandPalette({
                 className="palex-icon-btn"
                 aria-label={t("palette.actions.openSettings")}
                 title={t("palette.actions.openSettings")}
-                onClick={onOpenSettings}
+                onClick={() => onOpenSettings()}
               >
                 <SettingsIcon size={14} />
               </button>

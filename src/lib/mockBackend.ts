@@ -10,7 +10,13 @@ import type {
   PaletteResultItem,
   PaletteSearchResponse,
   RefreshAppIndexResponse,
+  SaveSyncTokenParams,
+  SaveSyncTokenResponse,
   SearchPaletteParams,
+  SyncConnectionTestDto,
+  SyncStateKind,
+  SyncStatusDto,
+  TestSyncConnectionParams,
   TogglePinClipParams,
   TogglePinClipResponse,
   UpdateSettingsParams,
@@ -305,6 +311,11 @@ function createDefaultSettings(): AppSettings {
     clipboardRetentionDays: 30,
     denylistApps: [...DEFAULT_DENYLIST_APPS],
     launchAtLogin: true,
+    syncEnabled: false,
+    relayUrl: "",
+    deviceId: "mac-studio01",
+    autoCopyRemoteText: false,
+    hasSyncToken: false,
   };
 }
 
@@ -313,69 +324,175 @@ function loadPersistedSettings(): AppSettings {
   if (typeof window === "undefined") {
     return defaults;
   }
+  const params = new URLSearchParams(window.location.search);
+  const queryTheme = params.get("theme");
+  const queryLocale = params.get("locale");
+  const querySyncState = params.get("syncState");
+  const themeOverride =
+    queryTheme === "light" || queryTheme === "dark" || queryTheme === "system"
+      ? queryTheme
+      : null;
+  const localeOverride =
+    queryLocale === "en" || queryLocale === "zh-CN" ? queryLocale : null;
+
+  let base = defaults;
   try {
     const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<AppSettings>;
-    const validTheme =
-      parsed.theme === "light" || parsed.theme === "dark" || parsed.theme === "system"
-        ? parsed.theme
-        : defaults.theme;
-    const validLocale =
-      parsed.locale === "en" || parsed.locale === "zh-CN"
-        ? parsed.locale
-        : defaults.locale;
-    return {
-      theme: validTheme,
-      locale: validLocale,
-      hotkey: typeof parsed.hotkey === "string" && parsed.hotkey.trim() ? parsed.hotkey : defaults.hotkey,
-      maxClipboardItems:
-        typeof parsed.maxClipboardItems === "number" && parsed.maxClipboardItems >= 50
-          ? Math.min(5000, Math.round(parsed.maxClipboardItems))
-          : defaults.maxClipboardItems,
-      clipboardRetentionDays:
-        typeof parsed.clipboardRetentionDays === "number" && parsed.clipboardRetentionDays >= 1
-          ? Math.min(365, Math.round(parsed.clipboardRetentionDays))
-          : defaults.clipboardRetentionDays,
-      denylistApps: Array.isArray(parsed.denylistApps)
-        ? parsed.denylistApps.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
-        : defaults.denylistApps,
-      launchAtLogin:
-        typeof parsed.launchAtLogin === "boolean" ? parsed.launchAtLogin : defaults.launchAtLogin,
-    };
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<AppSettings>;
+      const validTheme =
+        parsed.theme === "light" || parsed.theme === "dark" || parsed.theme === "system"
+          ? parsed.theme
+          : defaults.theme;
+      const validLocale =
+        parsed.locale === "en" || parsed.locale === "zh-CN"
+          ? parsed.locale
+          : defaults.locale;
+      base = {
+        theme: validTheme,
+        locale: validLocale,
+        hotkey:
+          typeof parsed.hotkey === "string" && parsed.hotkey.trim()
+            ? parsed.hotkey
+            : defaults.hotkey,
+        maxClipboardItems:
+          typeof parsed.maxClipboardItems === "number" && parsed.maxClipboardItems >= 50
+            ? Math.min(5000, Math.round(parsed.maxClipboardItems))
+            : defaults.maxClipboardItems,
+        clipboardRetentionDays:
+          typeof parsed.clipboardRetentionDays === "number" &&
+          parsed.clipboardRetentionDays >= 1
+            ? Math.min(365, Math.round(parsed.clipboardRetentionDays))
+            : defaults.clipboardRetentionDays,
+        denylistApps: Array.isArray(parsed.denylistApps)
+          ? parsed.denylistApps.filter(
+              (v): v is string => typeof v === "string" && v.trim().length > 0,
+            )
+          : defaults.denylistApps,
+        launchAtLogin:
+          typeof parsed.launchAtLogin === "boolean"
+            ? parsed.launchAtLogin
+            : defaults.launchAtLogin,
+        syncEnabled:
+          typeof parsed.syncEnabled === "boolean" ? parsed.syncEnabled : defaults.syncEnabled,
+        relayUrl:
+          typeof parsed.relayUrl === "string" ? parsed.relayUrl.trim() : defaults.relayUrl,
+        deviceId:
+          typeof parsed.deviceId === "string" && parsed.deviceId.trim()
+            ? parsed.deviceId.trim()
+            : defaults.deviceId,
+        autoCopyRemoteText:
+          typeof parsed.autoCopyRemoteText === "boolean"
+            ? parsed.autoCopyRemoteText
+            : defaults.autoCopyRemoteText,
+        hasSyncToken: false,
+      };
+    }
   } catch {
-    return defaults;
+    base = defaults;
   }
+
+  return {
+    ...base,
+    theme: themeOverride ?? base.theme,
+    locale: localeOverride ?? base.locale,
+    syncEnabled:
+      querySyncState === "connected" ||
+      querySyncState === "reconnecting" ||
+      querySyncState === "auth_error"
+        ? true
+        : base.syncEnabled,
+    relayUrl:
+      !base.relayUrl &&
+      (querySyncState === "connected" ||
+        querySyncState === "reconnecting" ||
+        querySyncState === "auth_error")
+        ? "https://relay.example.com"
+        : base.relayUrl,
+  };
 }
 
 function persistSettings(settings: AppSettings): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    const { hasSyncToken: _omit, ...nonSecret } = settings;
+    void _omit;
+    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(nonSecret));
   } catch {
     // Ignore storage quota or sandbox errors.
   }
 }
 
+function resolveInitialPreviewSyncStatus(): SyncStatusDto {
+  if (typeof window !== "undefined") {
+    const raw = new URLSearchParams(window.location.search).get("syncState") as SyncStateKind | null;
+    if (raw === "connected") {
+      return { state: "connected", latestSeq: 42, latencyMs: 8, pendingCount: 0, message: null };
+    }
+    if (raw === "reconnecting") {
+      return {
+        state: "reconnecting",
+        latestSeq: 42,
+        latencyMs: null,
+        pendingCount: 2,
+        message: "Relay unreachable; retrying with backoff",
+      };
+    }
+    if (raw === "auth_error") {
+      return {
+        state: "auth_error",
+        latestSeq: 0,
+        latencyMs: null,
+        pendingCount: 0,
+        message: "Relay rejected Bearer token (401 unauthorized)",
+      };
+    }
+    if (raw === "connecting") {
+      return { state: "connecting", latestSeq: 0, latencyMs: null, pendingCount: 0, message: null };
+    }
+  }
+  return { state: "disabled", latestSeq: 0, latencyMs: null, pendingCount: 0, message: null };
+}
+
 type ClipboardListener = () => void;
 type SettingsListener = (settings: AppSettings) => void;
+type SyncStatusListener = (status: SyncStatusDto) => void;
 
 class MockPalexBackend {
   private clips: ClipboardEntryDto[] = createInitialClips(Date.now());
   private settings: AppSettings = loadPersistedSettings();
+  private syncToken: string | null =
+    typeof window !== "undefined" &&
+    ["connected", "reconnecting"].includes(
+      new URLSearchParams(window.location.search).get("syncState") ?? "",
+    )
+      ? "preview-keychain-token"
+      : null;
+  private syncStatus: SyncStatusDto = resolveInitialPreviewSyncStatus();
   private readonly clipboardListeners = new Set<ClipboardListener>();
   private readonly settingsListeners = new Set<SettingsListener>();
+  private readonly syncStatusListeners = new Set<SyncStatusListener>();
 
-  reset(overrides?: { settings?: Partial<AppSettings>; clips?: ClipboardEntryDto[] }): void {
+  reset(overrides?: {
+    settings?: Partial<AppSettings>;
+    clips?: ClipboardEntryDto[];
+    syncToken?: string | null;
+    syncStatus?: SyncStatusDto;
+  }): void {
     this.clips = overrides?.clips ? overrides.clips.map((c) => ({ ...c })) : createInitialClips(Date.now());
     const defaults = createDefaultSettings();
+    this.syncToken = overrides?.syncToken ?? null;
     this.settings = {
       ...defaults,
       ...overrides?.settings,
       denylistApps: overrides?.settings?.denylistApps
         ? [...overrides.settings.denylistApps]
         : [...defaults.denylistApps],
+      hasSyncToken: this.syncToken !== null,
     };
+    this.syncStatus = overrides?.syncStatus
+      ? { ...overrides.syncStatus }
+      : resolveInitialPreviewSyncStatus();
     persistSettings(this.settings);
   }
 
@@ -393,6 +510,18 @@ class MockPalexBackend {
     };
   }
 
+  onSyncStatus(listener: SyncStatusListener): () => void {
+    this.syncStatusListeners.add(listener);
+    return () => {
+      this.syncStatusListeners.delete(listener);
+    };
+  }
+
+  setSyncStatusForTest(next: SyncStatusDto): void {
+    this.syncStatus = { ...next };
+    this.emitSyncStatus();
+  }
+
   private emitClipboardUpdated(): void {
     for (const listener of this.clipboardListeners) {
       listener();
@@ -406,11 +535,74 @@ class MockPalexBackend {
     }
   }
 
+  private emitSyncStatus(): void {
+    const snapshot = { ...this.syncStatus };
+    for (const listener of this.syncStatusListeners) {
+      listener(snapshot);
+    }
+  }
+
   private cloneSettings(): AppSettings {
     return {
       ...this.settings,
+      hasSyncToken: this.syncToken !== null,
       denylistApps: [...this.settings.denylistApps],
     };
+  }
+
+  private reconcileMockSync(): void {
+    if (!this.settings.syncEnabled) {
+      this.syncStatus = {
+        state: "disabled",
+        latestSeq: this.syncStatus.latestSeq,
+        latencyMs: null,
+        pendingCount: 0,
+        message: null,
+      };
+      this.emitSyncStatus();
+      return;
+    }
+    if (!this.settings.relayUrl.trim()) {
+      this.syncStatus = {
+        state: "disabled",
+        latestSeq: this.syncStatus.latestSeq,
+        latencyMs: null,
+        pendingCount: 0,
+        message: "Relay URL is required to enable sync.",
+      };
+      this.emitSyncStatus();
+      return;
+    }
+    if (!this.syncToken) {
+      this.syncStatus = {
+        state: "disabled",
+        latestSeq: this.syncStatus.latestSeq,
+        latencyMs: null,
+        pendingCount: 0,
+        message: "Save a relay Bearer token in Keychain to sync.",
+      };
+      this.emitSyncStatus();
+      return;
+    }
+    if (this.syncToken === "wrong-token") {
+      this.syncStatus = {
+        state: "auth_error",
+        latestSeq: this.syncStatus.latestSeq,
+        latencyMs: null,
+        pendingCount: 0,
+        message: "Relay rejected authentication (401 unauthorized)",
+      };
+      this.emitSyncStatus();
+      return;
+    }
+    this.syncStatus = {
+      state: "connected",
+      latestSeq: Math.max(this.syncStatus.latestSeq, 12),
+      latencyMs: 4,
+      pendingCount: 0,
+      message: null,
+    };
+    this.emitSyncStatus();
   }
 
   searchPalette(params: SearchPaletteParams): PaletteSearchResponse {
@@ -710,6 +902,7 @@ class MockPalexBackend {
           .filter((item) => item.length > 0),
       ),
     );
+    const cleanedDeviceId = params.settings.deviceId.trim() || this.settings.deviceId;
     this.settings = {
       ...params.settings,
       maxClipboardItems: Math.max(50, Math.min(5000, Math.round(params.settings.maxClipboardItems))),
@@ -718,10 +911,99 @@ class MockPalexBackend {
         Math.min(365, Math.round(params.settings.clipboardRetentionDays)),
       ),
       denylistApps: cleanedDenylist,
+      relayUrl: params.settings.relayUrl.trim(),
+      deviceId: cleanedDeviceId,
+      hasSyncToken: this.syncToken !== null,
     };
     persistSettings(this.settings);
     this.emitSettingsUpdated();
+    this.reconcileMockSync();
     return this.cloneSettings();
+  }
+
+  getSyncStatus(): SyncStatusDto {
+    return { ...this.syncStatus };
+  }
+
+  saveSyncToken(params: SaveSyncTokenParams): SaveSyncTokenResponse {
+    const trimmed = params.token.trim();
+    if (!trimmed) {
+      throw new Error("sync token must not be empty");
+    }
+    if (/\s/.test(trimmed)) {
+      throw new Error("sync token must not contain whitespace characters");
+    }
+    this.syncToken = trimmed;
+    this.settings = { ...this.settings, hasSyncToken: true };
+    this.emitSettingsUpdated();
+    this.reconcileMockSync();
+    return { hasSyncToken: true };
+  }
+
+  clearSyncToken(): SaveSyncTokenResponse {
+    this.syncToken = null;
+    this.settings = { ...this.settings, hasSyncToken: false };
+    this.emitSettingsUpdated();
+    this.reconcileMockSync();
+    return { hasSyncToken: false };
+  }
+
+  testSyncConnection(params: TestSyncConnectionParams): SyncConnectionTestDto {
+    const url = params.relayUrl.trim();
+    if (!url || !/^(https?|wss?):\/\/[^/\s]+/i.test(url)) {
+      return {
+        ok: false,
+        version: null,
+        latestSeq: null,
+        connectedDevices: null,
+        latencyMs: null,
+        errorCode: "invalid_config",
+        message: "Enter a valid relay URL starting with http://, https://, ws://, or wss://.",
+      };
+    }
+    const candidate = params.token?.trim() || this.syncToken;
+    if (!candidate) {
+      return {
+        ok: false,
+        version: null,
+        latestSeq: null,
+        connectedDevices: null,
+        latencyMs: null,
+        errorCode: "missing_token",
+        message: "No sync token saved in Keychain. Enter a token or save one first.",
+      };
+    }
+    if (/\s/.test(candidate)) {
+      return {
+        ok: false,
+        version: null,
+        latestSeq: null,
+        connectedDevices: null,
+        latencyMs: null,
+        errorCode: "invalid_config",
+        message: "Sync token must not contain whitespace characters.",
+      };
+    }
+    if (candidate === "wrong-token") {
+      return {
+        ok: false,
+        version: null,
+        latestSeq: null,
+        connectedDevices: null,
+        latencyMs: null,
+        errorCode: "unauthorized",
+        message: "unauthorized: invalid bearer token",
+      };
+    }
+    return {
+      ok: true,
+      version: "0.1.0",
+      latestSeq: Math.max(this.syncStatus.latestSeq, 12),
+      connectedDevices: 1,
+      latencyMs: 4,
+      errorCode: null,
+      message: "Connected | v0.1.0 | 4 ms | 1 device(s)",
+    };
   }
 }
 

@@ -14,6 +14,20 @@ export type ResolvedTheme = "light" | "dark";
 
 export type LocaleCode = "en" | "zh-CN";
 
+export type SyncStateKind =
+  | "disabled"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "auth_error";
+
+export type SettingsSectionId =
+  | "general"
+  | "clipboard"
+  | "privacy"
+  | "sync"
+  | "appearance";
+
 export interface ClipboardEntryDto {
   id: string;
   kind: ClipKind;
@@ -84,6 +98,42 @@ export interface AppSettings {
   clipboardRetentionDays: number;
   denylistApps: string[];
   launchAtLogin: boolean;
+  syncEnabled: boolean;
+  relayUrl: string;
+  deviceId: string;
+  autoCopyRemoteText: boolean;
+  hasSyncToken: boolean;
+}
+
+export interface SyncStatusDto {
+  state: SyncStateKind;
+  latestSeq: number;
+  latencyMs?: number | null;
+  pendingCount: number;
+  message?: string | null;
+}
+
+export interface SaveSyncTokenParams {
+  token: string;
+}
+
+export interface SaveSyncTokenResponse {
+  hasSyncToken: boolean;
+}
+
+export interface TestSyncConnectionParams {
+  relayUrl: string;
+  token?: string | null;
+}
+
+export interface SyncConnectionTestDto {
+  ok: boolean;
+  version?: string | null;
+  latestSeq?: number | null;
+  connectedDevices?: number | null;
+  latencyMs?: number | null;
+  errorCode?: string | null;
+  message: string;
 }
 
 export interface SearchPaletteParams {

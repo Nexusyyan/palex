@@ -5,6 +5,7 @@ use std::path::Path;
 
 use palex_clipboard::{DEFAULT_MAX_UNPINNED_ITEMS, DEFAULT_RETENTION_DAYS, PrivacyPolicy};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// Default global activation shortcut for summoning the command palette.
 pub const DEFAULT_HOTKEY: &str = "Alt+Space";
@@ -102,7 +103,30 @@ fn detect_macos_preferred_locale() -> Option<LocaleCode> {
     })
 }
 
+/// Generates a stable, anonymous ASCII device identifier (e.g. `mac-a1b2c3d4` / `win-a1b2c3d4`).
+pub fn generate_default_device_id() -> String {
+    let prefix = {
+        #[cfg(target_os = "macos")]
+        {
+            "mac"
+        }
+        #[cfg(target_os = "windows")]
+        {
+            "win"
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            "desktop"
+        }
+    };
+    let simple = Uuid::new_v4().simple().to_string();
+    format!("{prefix}-{}", &simple[..8])
+}
+
 /// Persisted user preferences exchanged over Tauri IPC.
+///
+/// NOTE: `has_sync_token` is computed dynamically from the OS Keychain / `TokenStore`
+/// and is NEVER persisted to `settings.json` nor trusted from client deserialization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -120,6 +144,32 @@ pub struct AppSettings {
     pub denylist_apps: Vec<String>,
     #[serde(default)]
     pub launch_at_login: bool,
+    #[serde(default)]
+    pub sync_enabled: bool,
+    #[serde(default)]
+    pub relay_url: String,
+    #[serde(default = "generate_default_device_id")]
+    pub device_id: String,
+    #[serde(default)]
+    pub auto_copy_remote_text: bool,
+    #[serde(default, skip_deserializing)]
+    pub has_sync_token: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedAppSettings<'a> {
+    theme: ThemeMode,
+    locale: LocaleCode,
+    hotkey: &'a str,
+    max_clipboard_items: usize,
+    clipboard_retention_days: u32,
+    denylist_apps: &'a [String],
+    launch_at_login: bool,
+    sync_enabled: bool,
+    relay_url: &'a str,
+    device_id: &'a str,
+    auto_copy_remote_text: bool,
 }
 
 fn default_hotkey() -> String {
@@ -148,12 +198,17 @@ impl Default for AppSettings {
             clipboard_retention_days: default_retention_days(),
             denylist_apps: default_denylist_apps(),
             launch_at_login: false,
+            sync_enabled: false,
+            relay_url: String::new(),
+            device_id: generate_default_device_id(),
+            auto_copy_remote_text: false,
+            has_sync_token: false,
         }
     }
 }
 
 impl AppSettings {
-    /// Clamps numeric bounds, trims shortcut text, and deduplicates the privacy denylist.
+    /// Clamps numeric bounds, trims shortcut/relay/device fields, and deduplicates the privacy denylist.
     pub fn sanitized(mut self) -> Self {
         let trimmed_hotkey = self.hotkey.trim();
         self.hotkey = if trimmed_hotkey.is_empty() {
@@ -179,6 +234,28 @@ impl AppSettings {
             }
         }
         self.denylist_apps = deduped;
+
+        self.relay_url = self.relay_url.trim().to_string();
+
+        let cleaned_device: String = self
+            .device_id
+            .trim()
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+            .take(64)
+            .collect();
+        self.device_id = if cleaned_device.is_empty() {
+            generate_default_device_id()
+        } else {
+            cleaned_device
+        };
+
+        self
+    }
+
+    /// Returns a copy stamped with the live `has_sync_token` flag from the OS Keychain.
+    pub fn with_has_sync_token(mut self, has_token: bool) -> Self {
+        self.has_sync_token = has_token;
         self
     }
 }
@@ -199,7 +276,9 @@ pub fn load_settings(path: &Path) -> AppSettings {
         .sanitized()
 }
 
-/// Persists settings atomically via a temporary sibling file and rename.
+/// Persists non-secret settings atomically via a temporary sibling file and rename.
+///
+/// `hasSyncToken` and any Bearer secrets are strictly excluded from the serialized JSON.
 pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -208,7 +287,21 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> 
             .map_err(|err| format!("failed to create settings directory: {err}"))?;
     }
 
-    let payload = serde_json::to_vec_pretty(settings)
+    let persisted = PersistedAppSettings {
+        theme: settings.theme,
+        locale: settings.locale,
+        hotkey: &settings.hotkey,
+        max_clipboard_items: settings.max_clipboard_items,
+        clipboard_retention_days: settings.clipboard_retention_days,
+        denylist_apps: &settings.denylist_apps,
+        launch_at_login: settings.launch_at_login,
+        sync_enabled: settings.sync_enabled,
+        relay_url: &settings.relay_url,
+        device_id: &settings.device_id,
+        auto_copy_remote_text: settings.auto_copy_remote_text,
+    };
+
+    let payload = serde_json::to_vec_pretty(&persisted)
         .map_err(|err| format!("failed to serialize settings: {err}"))?;
     let tmp_path = path.with_extension("json.tmp");
     fs::write(&tmp_path, payload)
@@ -238,11 +331,71 @@ mod tests {
     }
 
     #[test]
-    fn first_run_load_settings_uses_detected_system_locale() {
+    fn first_run_load_settings_uses_detected_system_locale_and_generates_device_id() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let missing = tmp.path().join("settings.json");
         let loaded = load_settings(&missing);
         assert_eq!(loaded.locale, detect_system_locale());
         assert_eq!(loaded.hotkey, DEFAULT_HOTKEY);
+        assert!(!loaded.sync_enabled);
+        assert!(loaded.relay_url.is_empty());
+        assert!(!loaded.auto_copy_remote_text);
+        assert!(!loaded.has_sync_token);
+        assert!(loaded.device_id.contains('-'));
+        assert!(loaded.device_id.is_ascii());
+    }
+
+    #[test]
+    fn phase1_settings_json_deserializes_cleanly_with_sync_defaults() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.json");
+        let phase1_json = r#"{
+            "theme": "dark",
+            "locale": "zh-CN",
+            "hotkey": "Alt+Space",
+            "maxClipboardItems": 250,
+            "clipboardRetentionDays": 14,
+            "denylistApps": ["1Password"],
+            "launchAtLogin": true
+        }"#;
+        fs::write(&path, phase1_json).expect("write phase1 json");
+
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert_eq!(loaded.locale, LocaleCode::ZhCn);
+        assert_eq!(loaded.max_clipboard_items, 250);
+        assert_eq!(loaded.clipboard_retention_days, 14);
+        assert!(!loaded.sync_enabled);
+        assert_eq!(loaded.relay_url, "");
+        assert!(!loaded.auto_copy_remote_text);
+        assert!(!loaded.has_sync_token);
+        assert!(!loaded.device_id.is_empty());
+    }
+
+    #[test]
+    fn save_settings_never_persists_has_sync_token() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.json");
+        let settings = AppSettings {
+            sync_enabled: true,
+            relay_url: "https://relay.example.com".to_string(),
+            device_id: "mac-1234abcd".to_string(),
+            auto_copy_remote_text: true,
+            has_sync_token: true,
+            ..AppSettings::default()
+        };
+
+        save_settings(&path, &settings).expect("save");
+        let raw = fs::read_to_string(&path).expect("read raw settings.json");
+        assert!(!raw.contains("hasSyncToken"));
+        assert!(!raw.contains("has_sync_token"));
+        assert!(raw.contains("\"deviceId\": \"mac-1234abcd\""));
+        assert!(raw.contains("\"relayUrl\": \"https://relay.example.com\""));
+
+        let reloaded = load_settings(&path);
+        assert!(!reloaded.has_sync_token);
+        assert_eq!(reloaded.device_id, "mac-1234abcd");
+        assert!(reloaded.sync_enabled);
+        assert!(reloaded.auto_copy_remote_text);
     }
 }

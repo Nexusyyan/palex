@@ -380,6 +380,137 @@ impl ClipboardStore {
         Ok((inserted, false))
     }
 
+    /// Inserts or updates a replicated remote clipboard item without downloading image blobs.
+    ///
+    /// Preserves remote `id`, `origin_device_id`, `origin_platform`, `sha256`, and `thumb_b64`,
+    /// keeping `blob_path = None` for remote images until lazily fetched on copy/paste.
+    pub fn upsert_remote_item(&self, item: &ClipItem) -> ClipboardResult<StoredClipItem> {
+        let converted = StoredClipItem::from_protocol_item(item, None, None, None);
+
+        if let Some(existing) = self.get_by_id(&converted.id)? {
+            let next_last_used = existing.last_used_at_ms.max(converted.created_at_ms);
+            let next_thumb = existing.thumb_b64.clone().or(converted.thumb_b64);
+            let next_inline = existing.inline_text.clone().or(converted.inline_text);
+            let next_preview = if existing.preview_text.trim().is_empty() {
+                converted.preview_text
+            } else {
+                existing.preview_text
+            };
+            self.conn.execute(
+                "UPDATE clipboard_items
+                 SET last_used_at_ms = ?1,
+                     thumb_b64 = ?2,
+                     inline_text = ?3,
+                     preview_text = ?4
+                 WHERE id = ?5",
+                params![
+                    next_last_used,
+                    next_thumb,
+                    next_inline,
+                    next_preview,
+                    existing.id,
+                ],
+            )?;
+            return self
+                .get_by_id(&existing.id)?
+                .ok_or_else(|| ClipboardError::NotFound(existing.id));
+        }
+
+        if let Some(existing) = self.get_by_sha256(&converted.sha256)? {
+            let next_last_used = existing.last_used_at_ms.max(converted.created_at_ms);
+            let next_thumb = existing.thumb_b64.clone().or(converted.thumb_b64);
+            let next_inline = existing.inline_text.clone().or(converted.inline_text);
+            self.conn.execute(
+                "UPDATE clipboard_items
+                 SET last_used_at_ms = ?1,
+                     thumb_b64 = ?2,
+                     inline_text = ?3
+                 WHERE id = ?4",
+                params![next_last_used, next_thumb, next_inline, existing.id],
+            )?;
+            return self
+                .get_by_id(&existing.id)?
+                .ok_or_else(|| ClipboardError::NotFound(existing.id));
+        }
+
+        self.conn.execute(
+            "INSERT INTO clipboard_items (
+                id, kind, mime, sha256, byte_size, preview_text, inline_text,
+                thumb_b64, blob_path, image_width, image_height,
+                origin_device_id, origin_platform, source_app,
+                created_at_ms, last_used_at_ms, pinned
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14,
+                ?15, ?16, ?17
+             )",
+            params![
+                converted.id,
+                kind_to_str(converted.kind),
+                converted.mime,
+                converted.sha256,
+                i64::try_from(converted.byte_size).unwrap_or(i64::MAX),
+                converted.preview_text,
+                converted.inline_text,
+                converted.thumb_b64,
+                converted.blob_path,
+                converted.image_width.map(i64::from),
+                converted.image_height.map(i64::from),
+                converted.origin_device_id,
+                platform_to_str(converted.origin_platform),
+                converted.source_app,
+                converted.created_at_ms,
+                converted.last_used_at_ms,
+                0_i64,
+            ],
+        )?;
+
+        self.get_by_id(&converted.id)?
+            .ok_or_else(|| ClipboardError::NotFound(converted.id))
+    }
+
+    /// Attaches a lazily fetched local blob path and optional dimensions to an existing entry.
+    pub fn attach_blob(
+        &self,
+        id: &str,
+        blob_path: &str,
+        image_width: Option<u32>,
+        image_height: Option<u32>,
+    ) -> ClipboardResult<Option<StoredClipItem>> {
+        let Some(existing) = self.get_by_id(id)? else {
+            return Ok(None);
+        };
+        let next_width = image_width.or(existing.image_width);
+        let next_height = image_height.or(existing.image_height);
+        let next_preview = if existing.kind == ClipKind::Image
+            && existing.image_width.is_none()
+            && existing.image_height.is_none()
+            && let (Some(w), Some(h)) = (next_width, next_height)
+        {
+            format!("Image {w}x{h} ({})", existing.mime)
+        } else {
+            existing.preview_text.clone()
+        };
+
+        self.conn.execute(
+            "UPDATE clipboard_items
+             SET blob_path = ?1,
+                 image_width = ?2,
+                 image_height = ?3,
+                 preview_text = ?4
+             WHERE id = ?5",
+            params![
+                blob_path,
+                next_width.map(i64::from),
+                next_height.map(i64::from),
+                next_preview,
+                id,
+            ],
+        )?;
+        self.get_by_id(id)
+    }
+
     /// Lists clipboard items matching filter, substring search, ordering, and pagination.
     pub fn list(&self, filter: &ClipListQuery) -> ClipboardResult<Vec<StoredClipItem>> {
         let mut sql = String::from(

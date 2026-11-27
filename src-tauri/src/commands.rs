@@ -11,6 +11,7 @@ use crate::state::{
     ExecutePaletteItemResponse, PaletteCategory, PaletteSearchResponse, PaletteTab,
     RefreshAppIndexResponse, TogglePinClipResponse,
 };
+use crate::sync_manager::{SaveSyncTokenResponse, SyncConnectionTestDto, SyncStatusDto};
 
 /// Window label for the primary always-available Command Palette window.
 pub const PALETTE_WINDOW_LABEL: &str = "palette";
@@ -23,6 +24,12 @@ pub const EVENT_CLIPBOARD_UPDATED: &str = "palex://clipboard-updated";
 
 /// Event emitted whenever persisted user settings change.
 pub const EVENT_SETTINGS_UPDATED: &str = "palex://settings-updated";
+
+/// Event emitted whenever live cross-device sync status changes.
+pub const EVENT_SYNC_STATUS: &str = "palex://sync-status";
+
+/// Event emitted to jump an already-open Settings window to a specific section.
+pub const EVENT_SETTINGS_SECTION: &str = "palex://settings-section";
 
 /// Shows and focuses the primary palette window, or hides it when currently visible.
 pub fn toggle_palette_window(app: &AppHandle) {
@@ -52,14 +59,30 @@ pub fn hide_palette(app: &AppHandle) {
     }
 }
 
+fn sanitize_settings_section(section: Option<&str>) -> Option<&'static str> {
+    match section.map(str::trim) {
+        Some("general") => Some("general"),
+        Some("clipboard") => Some("clipboard"),
+        Some("privacy") => Some("privacy"),
+        Some("sync") => Some("sync"),
+        Some("appearance") => Some("appearance"),
+        _ => None,
+    }
+}
+
 /// Lazily creates the secondary Settings window, or focuses it when already open.
 ///
 /// Closing this window destroys its WebView completely to reclaim RAM.
-pub fn open_or_focus_settings(app: &AppHandle) -> Result<(), String> {
+pub fn open_or_focus_settings(app: &AppHandle, section: Option<&str>) -> Result<(), String> {
+    let valid_section = sanitize_settings_section(section);
+
     if let Some(window) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        if let Some(target_section) = valid_section {
+            let _ = app.emit(EVENT_SETTINGS_SECTION, target_section);
+        }
         return Ok(());
     }
 
@@ -69,7 +92,11 @@ pub fn open_or_focus_settings(app: &AppHandle) -> Result<(), String> {
         .map(|s| (s.theme.as_str(), s.locale.as_str()))
         .unwrap_or(("light", "en"));
 
-    let url = format!("index.html?view=settings&theme={theme_param}&locale={locale_param}");
+    let mut url = format!("index.html?view=settings&theme={theme_param}&locale={locale_param}");
+    if let Some(target_section) = valid_section {
+        url.push_str("&section=");
+        url.push_str(target_section);
+    }
     let init_script = format!(
         "(function(){{\
             var mode = '{theme_param}';\
@@ -145,12 +172,7 @@ pub async fn execute_palette_item(
     category: PaletteCategory,
     mode: ExecuteMode,
 ) -> Result<ExecutePaletteItemResponse, String> {
-    let shared = Arc::clone(state.inner());
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        shared.execute_palette_item(&id, category, mode)
-    })
-    .await
-    .map_err(|err| format!("execute task join failed: {err}"))??;
+    let outcome = state.execute_palette_item_async(&id, category, mode).await?;
 
     if outcome.emit_clipboard_updated {
         let _ = app.emit(EVENT_CLIPBOARD_UPDATED, ());
@@ -162,10 +184,10 @@ pub async fn execute_palette_item(
         hide_palette(&app);
     }
     if outcome.open_settings {
-        open_or_focus_settings(&app)?;
+        open_or_focus_settings(&app, None)?;
     }
     if outcome.request_quit {
-        state.stop_watcher();
+        state.shutdown();
         app.exit(0);
     }
 
@@ -227,25 +249,65 @@ pub fn get_settings(state: State<'_, Arc<DesktopState>>) -> Result<AppSettings, 
 }
 
 #[tauri::command]
-pub fn update_settings(
+pub async fn update_settings(
     app: AppHandle,
     state: State<'_, Arc<DesktopState>>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let (saved, hotkey_changed) = state.update_settings(settings)?;
+    let (saved, hotkey_changed, sync_status) = state.update_settings_async(settings).await?;
     if hotkey_changed
         && let Err(err) = register_global_hotkey(&app, &saved.hotkey)
     {
         eprintln!("[palex] warning: {err}");
     }
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &saved);
+    let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
     Ok(saved)
 }
 
 #[tauri::command]
-pub fn open_settings_window(app: AppHandle) -> Result<(), String> {
+pub fn get_sync_status(state: State<'_, Arc<DesktopState>>) -> SyncStatusDto {
+    state.get_sync_status()
+}
+
+#[tauri::command]
+pub async fn save_sync_token(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    token: String,
+) -> Result<SaveSyncTokenResponse, String> {
+    let (response, updated_settings, sync_status) = state.save_sync_token_async(&token).await?;
+    let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
+    let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
+    Ok(response)
+}
+
+#[tauri::command]
+pub async fn clear_sync_token(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<SaveSyncTokenResponse, String> {
+    let (response, updated_settings, sync_status) = state.clear_sync_token_async().await?;
+    let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
+    let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
+    Ok(response)
+}
+
+#[tauri::command]
+pub async fn test_sync_connection(
+    state: State<'_, Arc<DesktopState>>,
+    relay_url: String,
+    token: Option<String>,
+) -> Result<SyncConnectionTestDto, String> {
+    Ok(state
+        .test_sync_connection(&relay_url, token.as_deref())
+        .await)
+}
+
+#[tauri::command]
+pub fn open_settings_window(app: AppHandle, section: Option<String>) -> Result<(), String> {
     hide_palette(&app);
-    open_or_focus_settings(&app)
+    open_or_focus_settings(&app, section.as_deref())
 }
 
 #[tauri::command]
