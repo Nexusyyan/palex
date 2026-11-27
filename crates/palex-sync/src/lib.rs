@@ -5,6 +5,7 @@ pub mod client;
 pub mod config;
 pub mod cursor;
 pub mod error;
+pub mod lan;
 
 pub use blob_client::{ConnectionTestReport, RelayBlobClient, UploadResult};
 pub use client::{SyncClient, SyncEvent, SyncHandle, SyncStatus, compute_backoff_ms};
@@ -15,6 +16,11 @@ pub use config::{
 };
 pub use cursor::{DEFAULT_MAX_PENDING_OPS, PendingOp, PersistedSyncState, SyncStateStore};
 pub use error::SyncError;
+pub use lan::{
+    DEFAULT_LAN_DISCOVERY_PORT, DEFAULT_LAN_MULTICAST_ADDR, DEFAULT_LAN_PORT, LanConfig,
+    LanDiscoverySource, LanError, LanEvent, LanFrame, LanHandle, LanNode, LanPeerInfo, LanStatus,
+    LocalBlobProvider, NoopBlobProvider,
+};
 
 use palex_protocol::{ClientFrame, DevicePlatform};
 
