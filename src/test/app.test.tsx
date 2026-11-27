@@ -91,6 +91,9 @@ describe("Palex Phase 1 UI", () => {
     await user.type(input, "48 * 12");
 
     expect(await screen.findByText("576")).toBeInTheDocument();
+    expect(
+      screen.getByText("48 * 12 = 576 - Press Enter to copy value"),
+    ).toBeInTheDocument();
     await user.keyboard("{Enter}");
 
     await waitFor(() => {
@@ -153,6 +156,10 @@ describe("Palex Phase 1 UI", () => {
 
     await user.click(screen.getByRole("button", { name: "Restore Defaults" }));
     expect(await screen.findByText("Bitwarden")).toBeInTheDocument();
+    expect(screen.getByText("com.1password")).toBeInTheDocument();
+    expect(screen.getByText("LastPass")).toBeInTheDocument();
+    expect(screen.getByText("Dashlane")).toBeInTheDocument();
+    expect(screen.getByText("Secrets")).toBeInTheDocument();
 
     // Navigate to Appearance and switch locale to zh-CN
     await user.click(screen.getByRole("button", { name: "Appearance" }));

@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { NATIVE_LOCALE_LABELS, translate, useI18n } from "../lib/i18n";
-import { clearUnpinnedClips, refreshAppIndex } from "../lib/ipc";
+import { clearUnpinnedClips, isTauriRuntime, refreshAppIndex } from "../lib/ipc";
 import { DEFAULT_DENYLIST_APPS } from "../lib/mockBackend";
 import type {
   AppSettings,
@@ -232,8 +232,12 @@ export function SettingsView({
             className="palex-btn palex-btn--sm"
             onClick={onBackToPalette}
           >
-            <ArrowLeftIcon size={14} />
-            <span>{t("settings.backToPalette")}</span>
+            {isTauriRuntime() ? <CloseIcon size={14} /> : <ArrowLeftIcon size={14} />}
+            <span>
+              {isTauriRuntime()
+                ? t("settings.closeWindow")
+                : t("settings.backToPalette")}
+            </span>
           </button>
         </div>
       </header>

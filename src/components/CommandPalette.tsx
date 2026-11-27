@@ -78,6 +78,7 @@ export function CommandPalette({
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [brokenIcons, setBrokenIcons] = useState<Record<string, true>>({});
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -269,7 +270,9 @@ export function CommandPalette({
 
   const handleCopyClip = useCallback(
     async (clipId: string) => {
-      const target = items.find((i) => i.id === clipId);
+      const target = items.find(
+        (i) => i.id === clipId || i.clip?.id === clipId,
+      );
       if (target) {
         await handleExecute(target, "copy_plain");
       }
@@ -394,17 +397,25 @@ export function CommandPalette({
       if (base) return t(`${base}.subtitle`);
     }
     if (item.category === "calculator") {
-      return `${item.subtitle}  =  ${t("palette.calculator.copyHint")}`;
+      return `${item.subtitle} - ${t("palette.calculator.copyHint")}`;
     }
     return item.subtitle;
   };
 
+  const markIconBroken = useCallback((url: string) => {
+    setBrokenIcons((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  }, []);
+
   const renderRowIcon = (item: PaletteResultItem) => {
     const iconUrl = resolveIconSrc(item.iconPath);
-    if (iconUrl) {
+    if (iconUrl && !brokenIcons[iconUrl]) {
       return (
         <span className="palex-row-icon palex-tile--sky">
-          <img src={iconUrl} alt="" />
+          <img
+            src={iconUrl}
+            alt=""
+            onError={() => markIconBroken(iconUrl)}
+          />
         </span>
       );
     }
