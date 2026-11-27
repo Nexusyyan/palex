@@ -388,4 +388,210 @@ describe("Tauri runtime integration", () => {
       expect(invokeMock).toHaveBeenCalledWith("clear_lan_secret", {});
     });
   });
+
+  it("handles palex://search-patch, palex://task-stream, cancel_stream_task, and Extensions IPC commands in Tauri runtime", async () => {
+    const user = userEvent.setup();
+    setTauriRuntime(true);
+
+    let lastSearchQueryId = 0;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_settings") {
+        return makeDefaultTauriSettings();
+      }
+      if (cmd === "get_sync_status") {
+        return makeDefaultTauriSyncStatus();
+      }
+      if (cmd === "search_palette") {
+        lastSearchQueryId = Number(args?.queryId ?? 1);
+        return {
+          items: [
+            {
+              id: "shell:run:echo hi",
+              providerId: "shell",
+              title: "echo hi",
+              subtitle: "Run command in Palex",
+              category: "command",
+              score: 900,
+              matchIndices: [],
+              actions: [{ id: "run", label: "Run", isDefault: true }],
+              payload: { command: "echo hi" },
+            },
+          ],
+          totalCount: 1,
+          indexedAppCount: 5,
+          clipboardCount: 0,
+          queryId: lastSearchQueryId,
+          activeScope: null,
+          pendingProviders: ["file_search"],
+        };
+      }
+      if (cmd === "execute_palette_item") {
+        return {
+          action: "stream_started",
+          message: "Running echo hi",
+          keepOpen: true,
+          taskId: "tauri-task-7",
+          detail: {
+            kind: "terminal_stream",
+            taskId: "tauri-task-7",
+            command: "echo hi",
+            cwd: "/workspace",
+            stdout: "",
+            stderr: "",
+            running: true,
+            exitCode: null,
+            durationMs: null,
+          },
+        };
+      }
+      if (cmd === "cancel_stream_task") {
+        return { cancelled: true };
+      }
+      if (cmd === "list_extensions" || cmd === "refresh_extensions") {
+        return [
+          {
+            id: "ext.demo",
+            name: "Demo External Plugin",
+            description: "JSON-RPC demo plugin",
+            version: "1.0.0",
+            tier: "external",
+            enabled: true,
+            triggers: ["demo"],
+            health: "ready",
+            healthMessage: "Idle",
+            permissions: ["filesystem.read"],
+            settingsSchema: [],
+          },
+        ];
+      }
+      if (cmd === "test_file_search_backend") {
+        return {
+          ok: true,
+          backendName: "Everything IPC",
+          version: "v1.5 pipe",
+          message: "Connected in 3 ms",
+          latencyMs: 3,
+        };
+      }
+      if (cmd === "refresh_currency_rates") {
+        return {
+          ok: true,
+          source: "open.er-api.com",
+          currencyCount: 32,
+          updatedAtMs: Date.now(),
+          message: "Updated 32 rates",
+        };
+      }
+      if (cmd === "save_provider_secret") {
+        return { saved: true };
+      }
+      if (cmd === "clear_provider_secret") {
+        return { saved: false };
+      }
+      return undefined;
+    });
+
+    const { unmount } = render(<App />);
+    expect(await screen.findByText("echo hi")).toBeInTheDocument();
+
+    // Verify stale palex://search-patch is ignored and fresh queryId merges cleanly
+    const patchHandler = listenHandlers.get("palex://search-patch");
+    expect(patchHandler).toBeDefined();
+    act(() => {
+      patchHandler!({
+        payload: {
+          queryId: lastSearchQueryId + 10,
+          providerId: "file_search",
+          items: [
+            {
+              id: "stale:1",
+              providerId: "file_search",
+              title: "stale.rs",
+              subtitle: "/stale.rs",
+              category: "file",
+              score: 9999,
+              matchIndices: [],
+            },
+          ],
+          done: true,
+        },
+      });
+    });
+    expect(screen.queryByText("stale.rs")).not.toBeInTheDocument();
+
+    act(() => {
+      patchHandler!({
+        payload: {
+          queryId: lastSearchQueryId,
+          providerId: "file_search",
+          items: [
+            {
+              id: "fresh:1",
+              providerId: "file_search",
+              title: "fresh-hit.rs",
+              subtitle: "/fresh-hit.rs",
+              category: "file",
+              score: 500,
+              matchIndices: [],
+            },
+          ],
+          done: true,
+        },
+      });
+    });
+    expect(await screen.findByText("fresh-hit.rs")).toBeInTheDocument();
+
+    // Execute command -> streams via palex://task-stream -> Stop calls cancel_stream_task
+    const searchInput = screen.getByRole("combobox");
+    await user.keyboard("{Enter}");
+    expect(searchInput).toBeInTheDocument();
+    const termPane = await screen.findByLabelText("Terminal Output");
+
+    const taskHandler = listenHandlers.get("palex://task-stream");
+    expect(taskHandler).toBeDefined();
+    act(() => {
+      taskHandler!({
+        payload: {
+          taskId: "tauri-task-7",
+          command: "echo hi",
+          cwd: "/workspace",
+          chunk: "hi from tauri\n",
+          stream: "stdout",
+          done: false,
+          exitCode: null,
+          durationMs: null,
+        },
+      });
+    });
+    expect(within(termPane).getByText(/hi from tauri/)).toBeInTheDocument();
+
+    await user.click(within(termPane).getByRole("button", { name: "Stop" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cancel_stream_task", {
+        taskId: "tauri-task-7",
+      });
+    });
+    unmount();
+
+    // Open Settings -> Extensions in Tauri runtime and verify new IPC commands
+    window.history.replaceState(null, "", "/?view=settings&section=extensions");
+    render(<App />);
+    expect(await screen.findByText("Demo External Plugin")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Test Backend" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("test_file_search_backend", {});
+    });
+
+    await user.click(screen.getByRole("button", { name: "Refresh Rates" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("refresh_currency_rates", {});
+    });
+
+    await user.click(screen.getByRole("button", { name: "Reload Plugins" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("refresh_extensions", {});
+    });
+  });
 });

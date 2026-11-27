@@ -1,32 +1,50 @@
 import type {
   AppSettings,
+  CancelStreamTaskParams,
+  CancelStreamTaskResponse,
+  ClearProviderSecretParams,
+  ClearProviderSecretResponse,
   ClearUnpinnedClipsResponse,
   ClipboardEntryDto,
+  CurrencyRatesRefreshDto,
   DeleteClipParams,
   DeleteClipResponse,
+  DetailView,
   ExecutePaletteItemParams,
   ExecutePaletteItemResponse,
+  ExtensionSummaryDto,
+  ExtensionsSettings,
+  FileSearchTestDto,
   LanPeerDto,
   LocaleCode,
   PaletteResultItem,
   PaletteSearchResponse,
+  QuicklinkConfig,
   RefreshAppIndexResponse,
+  RiskLevel,
   SaveLanSecretParams,
   SaveLanSecretResponse,
+  SaveProviderSecretParams,
+  SaveProviderSecretResponse,
   SaveSyncTokenParams,
   SaveSyncTokenResponse,
+  ScopeBadgeDto,
   SearchPaletteParams,
+  SearchPatchEvent,
   SyncConnectionTestDto,
   SyncMode,
   SyncStateKind,
   SyncStatusDto,
+  TaskStreamEvent,
   TestSyncConnectionParams,
   TogglePinClipParams,
   TogglePinClipResponse,
+  TranslatorBackend,
   UpdateSettingsParams,
 } from "../types/ipc";
 import { evaluateCalculator } from "./calculator";
 import { fuzzyScoreText } from "./fuzzy";
+import { isMacPlatform } from "./platform";
 
 const SETTINGS_STORAGE_KEY = "palex:settings:v1";
 
@@ -44,6 +62,285 @@ export const DEFAULT_DENYLIST_APPS: readonly string[] = [
   "Enpass",
   "Secrets",
 ];
+
+export const DEFAULT_QUICKLINKS: readonly QuicklinkConfig[] = [
+  {
+    id: "ql:google",
+    keyword: "g",
+    title: "Google",
+    urlTemplate: "https://www.google.com/search?q={query}",
+  },
+  {
+    id: "ql:github",
+    keyword: "gh",
+    title: "GitHub",
+    urlTemplate: "https://github.com/search?q={query}",
+  },
+  {
+    id: "ql:ddg",
+    keyword: "ddg",
+    title: "DuckDuckGo",
+    urlTemplate: "https://duckduckgo.com/?q={query}",
+  },
+  {
+    id: "ql:wiki",
+    keyword: "wiki",
+    title: "Wikipedia",
+    urlTemplate: "https://en.wikipedia.org/wiki/Special:Search?search={query}",
+  },
+  {
+    id: "ql:mdn",
+    keyword: "mdn",
+    title: "MDN Web Docs",
+    urlTemplate: "https://developer.mozilla.org/en-US/search?q={query}",
+  },
+  {
+    id: "ql:crates",
+    keyword: "crates",
+    title: "Crates.io",
+    urlTemplate: "https://crates.io/search?q={query}",
+  },
+  {
+    id: "ql:youtube",
+    keyword: "yt",
+    title: "YouTube",
+    urlTemplate: "https://www.youtube.com/results?search_query={query}",
+  },
+];
+
+export function createDefaultExtensionsSettings(): ExtensionsSettings {
+  return {
+    fileSearch: {
+      enabled: true,
+      trigger: "f",
+      ambientEnabled: true,
+      everythingInstance: "",
+      maxResults: 30,
+    },
+    smartEval: {
+      enabled: true,
+      defaultCurrency: "CNY",
+      currencyAutoRefresh: true,
+    },
+    translator: {
+      enabled: true,
+      trigger: "tr",
+      backend: "free",
+      defaultTargetLang: "zh-CN",
+      openaiBaseUrl: "https://api.openai.com/v1",
+      openaiModel: "gpt-4o-mini",
+      deeplPro: false,
+      hasOpenaiKey: false,
+      hasDeeplKey: false,
+    },
+    shell: {
+      enabled: true,
+      trigger: ">",
+      confirmDestructive: true,
+      preferredTerminal: "",
+      sshEnabled: true,
+    },
+    quicklinks: {
+      enabled: true,
+      items: DEFAULT_QUICKLINKS.map((item) => ({ ...item })),
+    },
+    systemActionsEnabled: true,
+    devUtilsEnabled: true,
+    disabledPlugins: [],
+    pluginConfigs: {},
+  };
+}
+
+export function normalizeExtensionsSettings(
+  raw?: Partial<ExtensionsSettings> | null,
+  secretFlags?: { hasOpenaiKey?: boolean; hasDeeplKey?: boolean },
+): ExtensionsSettings {
+  const defaults = createDefaultExtensionsSettings();
+  if (!raw || typeof raw !== "object") {
+    return {
+      ...defaults,
+      translator: {
+        ...defaults.translator,
+        hasOpenaiKey: secretFlags?.hasOpenaiKey ?? defaults.translator.hasOpenaiKey,
+        hasDeeplKey: secretFlags?.hasDeeplKey ?? defaults.translator.hasDeeplKey,
+      },
+    };
+  }
+
+  const rawFile = raw.fileSearch;
+  const rawEval = raw.smartEval;
+  const rawTr = raw.translator;
+  const rawShell = raw.shell;
+  const rawQl = raw.quicklinks;
+
+  const validBackend: TranslatorBackend =
+    rawTr?.backend === "openai_compatible" ||
+    rawTr?.backend === "deepl" ||
+    rawTr?.backend === "free"
+      ? rawTr.backend
+      : defaults.translator.backend;
+
+  const maxResults =
+    typeof rawFile?.maxResults === "number" && Number.isFinite(rawFile.maxResults)
+      ? Math.max(5, Math.min(100, Math.round(rawFile.maxResults)))
+      : defaults.fileSearch.maxResults;
+
+  const seenKeywords = new Set<string>();
+  const quicklinkItems: QuicklinkConfig[] = Array.isArray(rawQl?.items)
+    ? rawQl.items
+        .filter(
+          (entry): entry is QuicklinkConfig =>
+            Boolean(entry) &&
+            typeof entry.keyword === "string" &&
+            entry.keyword.trim().length > 0 &&
+            typeof entry.title === "string" &&
+            entry.title.trim().length > 0 &&
+            typeof entry.urlTemplate === "string" &&
+            entry.urlTemplate.trim().length > 0,
+        )
+        .map((entry, idx) => ({
+          id:
+            typeof entry.id === "string" && entry.id.trim()
+              ? entry.id.trim()
+              : `ql:${entry.keyword.trim().toLowerCase()}-${idx}`,
+          keyword: entry.keyword.trim().toLowerCase(),
+          title: entry.title.trim(),
+          urlTemplate: entry.urlTemplate.trim(),
+        }))
+        .filter((entry) => {
+          if (seenKeywords.has(entry.keyword)) return false;
+          seenKeywords.add(entry.keyword);
+          return true;
+        })
+    : defaults.quicklinks.items;
+
+  const disabledPlugins = Array.isArray(raw.disabledPlugins)
+    ? Array.from(
+        new Set(
+          raw.disabledPlugins
+            .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+            .map((v) => v.trim()),
+        ),
+      )
+    : [];
+
+  const pluginConfigs: Record<string, Record<string, unknown>> = {};
+  if (raw.pluginConfigs && typeof raw.pluginConfigs === "object") {
+    for (const [pluginId, cfg] of Object.entries(raw.pluginConfigs)) {
+      if (cfg && typeof cfg === "object" && !Array.isArray(cfg)) {
+        pluginConfigs[pluginId] = { ...(cfg as Record<string, unknown>) };
+      }
+    }
+  }
+
+  return {
+    fileSearch: {
+      enabled:
+        typeof rawFile?.enabled === "boolean"
+          ? rawFile.enabled
+          : defaults.fileSearch.enabled,
+      trigger:
+        typeof rawFile?.trigger === "string" && rawFile.trigger.trim()
+          ? rawFile.trigger.trim()
+          : defaults.fileSearch.trigger,
+      ambientEnabled:
+        typeof rawFile?.ambientEnabled === "boolean"
+          ? rawFile.ambientEnabled
+          : defaults.fileSearch.ambientEnabled,
+      everythingInstance:
+        typeof rawFile?.everythingInstance === "string"
+          ? rawFile.everythingInstance.trim()
+          : defaults.fileSearch.everythingInstance,
+      maxResults,
+    },
+    smartEval: {
+      enabled:
+        typeof rawEval?.enabled === "boolean"
+          ? rawEval.enabled
+          : defaults.smartEval.enabled,
+      defaultCurrency:
+        typeof rawEval?.defaultCurrency === "string" && rawEval.defaultCurrency.trim()
+          ? rawEval.defaultCurrency.trim().toUpperCase()
+          : defaults.smartEval.defaultCurrency,
+      currencyAutoRefresh:
+        typeof rawEval?.currencyAutoRefresh === "boolean"
+          ? rawEval.currencyAutoRefresh
+          : defaults.smartEval.currencyAutoRefresh,
+    },
+    translator: {
+      enabled:
+        typeof rawTr?.enabled === "boolean"
+          ? rawTr.enabled
+          : defaults.translator.enabled,
+      trigger:
+        typeof rawTr?.trigger === "string" && rawTr.trigger.trim()
+          ? rawTr.trigger.trim()
+          : defaults.translator.trigger,
+      backend: validBackend,
+      defaultTargetLang:
+        typeof rawTr?.defaultTargetLang === "string" && rawTr.defaultTargetLang.trim()
+          ? rawTr.defaultTargetLang.trim()
+          : defaults.translator.defaultTargetLang,
+      openaiBaseUrl:
+        typeof rawTr?.openaiBaseUrl === "string" && rawTr.openaiBaseUrl.trim()
+          ? rawTr.openaiBaseUrl.trim()
+          : defaults.translator.openaiBaseUrl,
+      openaiModel:
+        typeof rawTr?.openaiModel === "string" && rawTr.openaiModel.trim()
+          ? rawTr.openaiModel.trim()
+          : defaults.translator.openaiModel,
+      deeplPro:
+        typeof rawTr?.deeplPro === "boolean"
+          ? rawTr.deeplPro
+          : defaults.translator.deeplPro,
+      hasOpenaiKey:
+        secretFlags?.hasOpenaiKey ??
+        (typeof rawTr?.hasOpenaiKey === "boolean" ? rawTr.hasOpenaiKey : false),
+      hasDeeplKey:
+        secretFlags?.hasDeeplKey ??
+        (typeof rawTr?.hasDeeplKey === "boolean" ? rawTr.hasDeeplKey : false),
+    },
+    shell: {
+      enabled:
+        typeof rawShell?.enabled === "boolean"
+          ? rawShell.enabled
+          : defaults.shell.enabled,
+      trigger:
+        typeof rawShell?.trigger === "string" && rawShell.trigger.trim()
+          ? rawShell.trigger.trim()
+          : defaults.shell.trigger,
+      confirmDestructive:
+        typeof rawShell?.confirmDestructive === "boolean"
+          ? rawShell.confirmDestructive
+          : defaults.shell.confirmDestructive,
+      preferredTerminal:
+        typeof rawShell?.preferredTerminal === "string"
+          ? rawShell.preferredTerminal.trim()
+          : defaults.shell.preferredTerminal,
+      sshEnabled:
+        typeof rawShell?.sshEnabled === "boolean"
+          ? rawShell.sshEnabled
+          : defaults.shell.sshEnabled,
+    },
+    quicklinks: {
+      enabled:
+        typeof rawQl?.enabled === "boolean"
+          ? rawQl.enabled
+          : defaults.quicklinks.enabled,
+      items: quicklinkItems,
+    },
+    systemActionsEnabled:
+      typeof raw.systemActionsEnabled === "boolean"
+        ? raw.systemActionsEnabled
+        : defaults.systemActionsEnabled,
+    devUtilsEnabled:
+      typeof raw.devUtilsEnabled === "boolean"
+        ? raw.devUtilsEnabled
+        : defaults.devUtilsEnabled,
+    disabledPlugins,
+    pluginConfigs,
+  };
+}
 
 function createWarmStudioCardThumb(
   accentHex: string,
@@ -84,6 +381,33 @@ interface MockCommandEntry {
   title: string;
   subtitle: string;
   keywords: string[];
+}
+
+interface MockFileEntry {
+  id: string;
+  name: string;
+  path: string;
+  isDir: boolean;
+  sizeBytes: number | null;
+  modifiedOffsetMs: number;
+  extension: string | null;
+}
+
+interface MockSshHostEntry {
+  alias: string;
+  hostName: string;
+  user: string;
+  port: number;
+  note: string;
+}
+
+interface MockSystemActionEntry {
+  id: string;
+  title: string;
+  subtitle: string;
+  keywords: string[];
+  risk: RiskLevel;
+  confirmPrompt?: string;
 }
 
 const MOCK_APPS: MockAppEntry[] = [
@@ -182,6 +506,509 @@ const MOCK_COMMANDS: MockCommandEntry[] = [
     keywords: ["exit", "close", "quit"],
   },
 ];
+
+const MOCK_FILES: MockFileEntry[] = [
+  {
+    id: "file:quarterly-report",
+    name: "quarterly-report-2026.pdf",
+    path: "~/Documents/Finance/quarterly-report-2026.pdf",
+    isDir: false,
+    sizeBytes: 1_842_900,
+    modifiedOffsetMs: 22 * 60 * 1000,
+    extension: "pdf",
+  },
+  {
+    id: "file:design-md",
+    name: "DESIGN.md",
+    path: "~/Workspace/palex/DESIGN.md",
+    isDir: false,
+    sizeBytes: 8_420,
+    modifiedOffsetMs: 45 * 60 * 1000,
+    extension: "md",
+  },
+  {
+    id: "file:cargo-toml",
+    name: "Cargo.toml",
+    path: "~/Workspace/palex/Cargo.toml",
+    isDir: false,
+    sizeBytes: 1_964,
+    modifiedOffsetMs: 2 * 60 * 60 * 1000,
+    extension: "toml",
+  },
+  {
+    id: "file:provider-hub",
+    name: "provider_hub.rs",
+    path: "~/Workspace/palex/src-tauri/src/provider_hub.rs",
+    isDir: false,
+    sizeBytes: 14_320,
+    modifiedOffsetMs: 4 * 60 * 60 * 1000,
+    extension: "rs",
+  },
+  {
+    id: "file:release-dir",
+    name: "Releases",
+    path: "~/Documents/Releases",
+    isDir: true,
+    sizeBytes: null,
+    modifiedOffsetMs: 18 * 60 * 60 * 1000,
+    extension: null,
+  },
+  {
+    id: "file:tokens-css",
+    name: "tokens.css",
+    path: "~/Workspace/palex/src/styles/tokens.css",
+    isDir: false,
+    sizeBytes: 4_810,
+    modifiedOffsetMs: 28 * 60 * 60 * 1000,
+    extension: "css",
+  },
+];
+
+const MOCK_SSH_HOSTS: MockSshHostEntry[] = [
+  {
+    alias: "homelab-r3s",
+    hostName: "100.64.10.2",
+    user: "root",
+    port: 22,
+    note: "OpenWrt edge router on NetBird mesh",
+  },
+  {
+    alias: "oracle-arm",
+    hostName: "100.64.10.8",
+    user: "ubuntu",
+    port: 2222,
+    note: "Private palex-relay host (ARM64)",
+  },
+  {
+    alias: "workstation-win",
+    hostName: "192.168.1.42",
+    user: "studio",
+    port: 22,
+    note: "Windows desktop build workstation",
+  },
+  {
+    alias: "prod-eu-01",
+    hostName: "10.24.0.14",
+    user: "deploy",
+    port: 22,
+    note: "Staging release mirror",
+  },
+];
+
+const MOCK_SYSTEM_ACTIONS: MockSystemActionEntry[] = [
+  {
+    id: "sys:lock_screen",
+    title: "Lock Screen",
+    subtitle: "Lock the current desktop session immediately",
+    keywords: ["lock", "screen", "security"],
+    risk: "normal",
+  },
+  {
+    id: "sys:sleep",
+    title: "Sleep Computer",
+    subtitle: "Put this workstation into low-power sleep",
+    keywords: ["sleep", "suspend", "power"],
+    risk: "caution",
+  },
+  {
+    id: "sys:empty_trash",
+    title: "Empty Trash",
+    subtitle: "Permanently remove all files in the system Trash",
+    keywords: ["trash", "recycle", "empty", "bin"],
+    risk: "destructive",
+    confirmPrompt:
+      "Permanently delete all items currently in the system Trash? This cannot be undone.",
+  },
+  {
+    id: "sys:copy_lan_ip",
+    title: "Copy Local LAN IP",
+    subtitle: "192.168.1.18 (zero external network packets)",
+    keywords: ["ip", "lan", "network", "address"],
+    risk: "normal",
+  },
+  {
+    id: "sys:restart_file_manager",
+    title: "Restart Finder / Explorer",
+    subtitle: "Relaunch the desktop shell file manager cleanly",
+    keywords: ["finder", "explorer", "restart", "shell"],
+    risk: "caution",
+  },
+];
+
+const BASELINE_USD_RATES: Record<string, number> = {
+  USD: 1,
+  CNY: 7.245,
+  RMB: 7.245,
+  EUR: 0.924,
+  GBP: 0.788,
+  JPY: 154.2,
+  HKD: 7.78,
+  TWD: 32.4,
+  KRW: 1385.0,
+  AUD: 1.53,
+  CAD: 1.39,
+  SGD: 1.34,
+  CHF: 0.88,
+};
+
+const DESTRUCTIVE_SHELL_PATTERNS: RegExp[] = [
+  /\brm\s+-[a-z]*r[a-z]*f\b/i,
+  /\brm\s+-[a-z]*f[a-z]*r\b/i,
+  /\bsudo\s+rm\b/i,
+  /\bmkfs(\.[a-z0-9]+)?\b/i,
+  /\bdd\s+if=/i,
+  /\b(shutdown|reboot|poweroff)\b/i,
+  /\bformat\s+[a-z]:/i,
+  /\bdel\s+\/f\s+\/s\b/i,
+  /\bremove-item\b.*-recurse/i,
+  /\b(curl|wget)\b.*\|\s*(sh|bash|zsh|iex)\b/i,
+];
+
+function classifyShellRisk(command: string): RiskLevel {
+  for (const pattern of DESTRUCTIVE_SHELL_PATTERNS) {
+    if (pattern.test(command)) {
+      return "destructive";
+    }
+  }
+  if (/\bsudo\b|\bgit\s+push\s+--force\b|\bgit\s+reset\s+--hard\b/i.test(command)) {
+    return "caution";
+  }
+  return "normal";
+}
+
+function normalizeCurrencyCode(raw: string): string | null {
+  const cleaned = raw.trim().toUpperCase();
+  if (cleaned === "$" || cleaned === "USD") return "USD";
+  if (cleaned === "RMB" || cleaned === "CNY") return "CNY";
+  if (cleaned in BASELINE_USD_RATES) return cleaned;
+  return null;
+}
+
+function parseRgbToHsl(r: number, g: number, b: number): string {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const delta = max - min;
+  const l = (max + min) / 2;
+  let h = 0;
+  let s = 0;
+  if (delta !== 0) {
+    s = delta / (1 - Math.abs(2 * l - 1));
+    if (max === rn) {
+      h = 60 * (((gn - bn) / delta) % 6);
+    } else if (max === gn) {
+      h = 60 * ((bn - rn) / delta + 2);
+    } else {
+      h = 60 * ((rn - gn) / delta + 4);
+    }
+  }
+  if (h < 0) h += 360;
+  return `hsl(${Math.round(h)}, ${Math.round(s * 100)}%, ${Math.round(l * 100)}%)`;
+}
+
+function evaluateColorSwatch(query: string): PaletteResultItem | null {
+  const trimmed = query.trim();
+  let r: number;
+  let g: number;
+  let b: number;
+
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(trimmed);
+  if (hexMatch) {
+    const rawHex = hexMatch[1];
+    if (rawHex.length === 3) {
+      r = parseInt(rawHex[0] + rawHex[0], 16);
+      g = parseInt(rawHex[1] + rawHex[1], 16);
+      b = parseInt(rawHex[2] + rawHex[2], 16);
+    } else {
+      r = parseInt(rawHex.slice(0, 2), 16);
+      g = parseInt(rawHex.slice(2, 4), 16);
+      b = parseInt(rawHex.slice(4, 6), 16);
+    }
+  } else {
+    const rgbMatch = /^rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)$/i.exec(trimmed);
+    if (!rgbMatch) return null;
+    r = Number(rgbMatch[1]);
+    g = Number(rgbMatch[2]);
+    b = Number(rgbMatch[3]);
+    if (r > 255 || g > 255 || b > 255) return null;
+  }
+
+  const hex =
+    "#" +
+    [r, g, b]
+      .map((n) => n.toString(16).padStart(2, "0"))
+      .join("")
+      .toUpperCase();
+  const rgb = `rgb(${r}, ${g}, ${b})`;
+  const hsl = parseRgbToHsl(r, g, b);
+
+  return {
+    id: `eval:color:${hex}`,
+    providerId: "smart_eval",
+    title: hex,
+    subtitle: `${rgb} | ${hsl}`,
+    category: "calculator",
+    score: 9950,
+    matchIndices: [],
+    calculatorValue: hex,
+    highlightCard: true,
+    badge: { label: "Color", tone: "peach" },
+    icon: { kind: "builtin", name: "swatch", tone: "peach" },
+    actions: [
+      { id: "copy", label: "Copy HEX", shortcutHint: "Enter", isDefault: true },
+      { id: "copy_rgb", label: "Copy RGB", shortcutHint: "Shift+Enter" },
+    ],
+    preview: {
+      kind: "color_swatch",
+      hex,
+      rgb,
+      hsl,
+    },
+    payload: { hex, rgb, hsl },
+  };
+}
+
+function evaluateCurrency(query: string, defaultTarget: string): PaletteResultItem | null {
+  const trimmed = query.trim();
+  const dollarMatch = /^\$([\d,.]+)\s*(?:to|in)?\s*([a-z]{3})?$/i.exec(trimmed);
+  const fullMatch = /^([\d,.]+)\s*([a-z]{3})\s*(?:to|in)\s*([a-z]{3})$/i.exec(trimmed);
+  const singleMatch = /^([\d,.]+)\s*([a-z]{3})$/i.exec(trimmed);
+
+  let amount = 0;
+  let fromCode: string | null = null;
+  let toCode: string | null = null;
+
+  if (dollarMatch) {
+    amount = Number(dollarMatch[1].replace(/,/g, ""));
+    fromCode = "USD";
+    toCode = normalizeCurrencyCode(dollarMatch[2] || defaultTarget);
+  } else if (fullMatch) {
+    amount = Number(fullMatch[1].replace(/,/g, ""));
+    fromCode = normalizeCurrencyCode(fullMatch[2]);
+    toCode = normalizeCurrencyCode(fullMatch[3]);
+  } else if (singleMatch) {
+    amount = Number(singleMatch[1].replace(/,/g, ""));
+    fromCode = normalizeCurrencyCode(singleMatch[2]);
+    toCode = normalizeCurrencyCode(
+      fromCode === defaultTarget.toUpperCase() ? "USD" : defaultTarget,
+    );
+  } else {
+    return null;
+  }
+
+  if (!Number.isFinite(amount) || !fromCode || !toCode || fromCode === toCode) {
+    return null;
+  }
+
+  const usdAmount = amount / BASELINE_USD_RATES[fromCode];
+  const converted = usdAmount * BASELINE_USD_RATES[toCode];
+  const unitRate = BASELINE_USD_RATES[toCode] / BASELINE_USD_RATES[fromCode];
+  const formatted = converted.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const plainValue = converted.toFixed(2);
+
+  return {
+    id: `eval:currency:${amount}:${fromCode}:${toCode}`,
+    providerId: "smart_eval",
+    title: `${formatted} ${toCode}`,
+    subtitle: `${amount} ${fromCode} -> ${toCode} (1 ${fromCode} = ${unitRate.toFixed(4)} ${toCode}, cached rate)`,
+    category: "calculator",
+    score: 9960,
+    matchIndices: [],
+    calculatorValue: plainValue,
+    highlightCard: true,
+    badge: { label: "Currency", tone: "butter" },
+    icon: { kind: "builtin", name: "currency", tone: "butter" },
+    actions: [{ id: "copy", label: "Copy Result", shortcutHint: "Enter", isDefault: true }],
+    payload: { value: plainValue, formatted: `${formatted} ${toCode}` },
+  };
+}
+
+function evaluateUnits(query: string): PaletteResultItem | null {
+  const match = /^(-?[\d.]+)\s*([a-z]+)\s+(?:to|in)\s+([a-z]+)$/i.exec(query.trim());
+  if (!match) return null;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount)) return null;
+  const from = match[2].toLowerCase();
+  const to = match[3].toLowerCase();
+
+  let result: number | null = null;
+  if (from === "km" && to === "mi") result = amount * 0.621371;
+  else if (from === "mi" && to === "km") result = amount * 1.60934;
+  else if (from === "cm" && to === "in") result = amount / 2.54;
+  else if (from === "in" && to === "cm") result = amount * 2.54;
+  else if (from === "kg" && to === "lb") result = amount * 2.20462;
+  else if (from === "lb" && to === "kg") result = amount / 2.20462;
+  else if (from === "c" && to === "f") result = (amount * 9) / 5 + 32;
+  else if (from === "f" && to === "c") result = ((amount - 32) * 5) / 9;
+  else if (from === "px" && to === "rem") result = amount / 16;
+  else if (from === "rem" && to === "px") result = amount * 16;
+  else if (from === "gb" && to === "mb") result = amount * 1024;
+  else if (from === "mb" && to === "gb") result = amount / 1024;
+
+  if (result === null) return null;
+  const value = Number(result.toFixed(4)).toString();
+  return {
+    id: `eval:unit:${amount}:${from}:${to}`,
+    providerId: "smart_eval",
+    title: `${value} ${to}`,
+    subtitle: `${amount} ${from} = ${value} ${to}`,
+    category: "calculator",
+    score: 9940,
+    matchIndices: [],
+    calculatorValue: value,
+    highlightCard: true,
+    badge: { label: "Units", tone: "butter" },
+    icon: { kind: "builtin", name: "calc", tone: "butter" },
+    actions: [{ id: "copy", label: "Copy Value", shortcutHint: "Enter", isDefault: true }],
+    payload: { value },
+  };
+}
+
+function evaluateRadixOrTimestamp(query: string): PaletteResultItem | null {
+  const trimmed = query.trim();
+  if (trimmed.toLowerCase() === "now" || trimmed.toLowerCase() === "utc") {
+    const now = new Date();
+    const unixSec = Math.floor(now.getTime() / 1000);
+    const iso = now.toISOString();
+    return {
+      id: `eval:time:${unixSec}`,
+      providerId: "smart_eval",
+      title: iso,
+      subtitle: `Unix ${unixSec} | ${now.toUTCString()}`,
+      category: "calculator",
+      score: 9920,
+      matchIndices: [],
+      calculatorValue: iso,
+      highlightCard: true,
+      badge: { label: "Time", tone: "butter" },
+      icon: { kind: "builtin", name: "calc", tone: "butter" },
+      actions: [{ id: "copy", label: "Copy ISO-8601", shortcutHint: "Enter", isDefault: true }],
+      payload: { value: iso },
+    };
+  }
+  if (/^0x[0-9a-f]+$/i.test(trimmed)) {
+    const val = parseInt(trimmed, 16);
+    if (Number.isSafeInteger(val)) {
+      return {
+        id: `eval:radix:${trimmed}`,
+        providerId: "smart_eval",
+        title: String(val),
+        subtitle: `${trimmed.toUpperCase()} = ${val} (bin: 0b${val.toString(2)})`,
+        category: "calculator",
+        score: 9920,
+        matchIndices: [],
+        calculatorValue: String(val),
+        highlightCard: true,
+        badge: { label: "Radix", tone: "butter" },
+        icon: { kind: "builtin", name: "code", tone: "butter" },
+        actions: [{ id: "copy", label: "Copy Decimal", shortcutHint: "Enter", isDefault: true }],
+        payload: { value: String(val) },
+      };
+    }
+  }
+  return null;
+}
+
+function mockTranslateText(
+  text: string,
+  defaultTarget: string,
+): { sourceLang: string; targetLang: string; translatedText: string } {
+  let sourceLang = "auto";
+  let targetLang = defaultTarget || "zh-CN";
+  let body = text.trim();
+
+  const arrowMatch = /^->([a-zA-Z-]+)\s+(.+)$/.exec(body);
+  const pairMatch = /^([a-zA-Z-]+):([a-zA-Z-]+)\s+(.+)$/.exec(body);
+  if (arrowMatch) {
+    targetLang = arrowMatch[1];
+    body = arrowMatch[2].trim();
+  } else if (pairMatch) {
+    sourceLang = pairMatch[1];
+    targetLang = pairMatch[2];
+    body = pairMatch[3].trim();
+  }
+
+  const hasNonAscii = /[^\x00-\x7f]/.test(body);
+  if (sourceLang === "auto") {
+    sourceLang = hasNonAscii ? "zh-CN" : "en";
+    if (!arrowMatch && hasNonAscii && targetLang.toLowerCase().startsWith("zh")) {
+      targetLang = "en";
+    }
+  }
+
+  const lowered = body.toLowerCase();
+  const dict: Record<string, Record<string, string>> = {
+    hello: {
+      "zh-CN": "Ni hao (Hello in Simplified Chinese)",
+      ja: "Konnichiwa (Hello in Japanese)",
+      fr: "Bonjour",
+      de: "Hallo",
+      es: "Hola",
+      en: "Hello",
+    },
+    "hello world": {
+      "zh-CN": "Ni hao, shijie (Hello World)",
+      ja: "Konnichiwa sekai",
+      fr: "Bonjour le monde",
+      en: "Hello world",
+    },
+    "warm paper": {
+      "zh-CN": "Nuan zhi (Warm Paper)",
+      en: "Warm paper",
+    },
+  };
+
+  const exact = dict[lowered]?.[targetLang] ?? dict[lowered]?.[targetLang.toLowerCase()];
+  if (exact) {
+    return { sourceLang, targetLang, translatedText: exact };
+  }
+
+  if (sourceLang !== "en" && targetLang === "en") {
+    return {
+      sourceLang,
+      targetLang,
+      translatedText: `Translated to English: ${body}`,
+    };
+  }
+  return {
+    sourceLang,
+    targetLang,
+    translatedText: `[${targetLang}] ${body}`,
+  };
+}
+
+function generateMockUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+}
+
+function generateMockPassword(length: number): string {
+  const clamped = Math.max(8, Math.min(128, Math.round(length || 20)));
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*";
+  let out = "";
+  for (let i = 0; i < clamped; i += 1) {
+    out += chars[(i * 17 + 7) % chars.length];
+  }
+  return out;
+}
+
+function decodeBase64UrlJson(segment: string): string {
+  try {
+    const normalized = segment.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+    const decoded = atob(padded);
+    return JSON.stringify(JSON.parse(decoded), null, 2);
+  } catch {
+    return "{}";
+  }
+}
 
 function createInitialClips(nowMs: number): ClipboardEntryDto[] {
   return [
@@ -376,6 +1203,7 @@ function createDefaultSettings(): AppSettings {
     lanDiscoveryEnabled: true,
     lanPeers: [],
     hasLanSecret: false,
+    extensions: createDefaultExtensionsSettings(),
   };
 }
 
@@ -466,6 +1294,10 @@ function loadPersistedSettings(): AppSettings {
             )
           : defaults.lanPeers,
         hasLanSecret: false,
+        extensions: normalizeExtensionsSettings(parsed.extensions, {
+          hasOpenaiKey: false,
+          hasDeeplKey: false,
+        }),
       };
     }
   } catch {
@@ -501,10 +1333,36 @@ function loadPersistedSettings(): AppSettings {
 function persistSettings(settings: AppSettings): void {
   if (typeof window === "undefined") return;
   try {
-    const { hasSyncToken: _omitToken, hasLanSecret: _omitLanSecret, ...nonSecret } = settings;
+    const {
+      hasSyncToken: _omitToken,
+      hasLanSecret: _omitLanSecret,
+      extensions,
+      ...nonSecret
+    } = settings;
     void _omitToken;
     void _omitLanSecret;
-    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(nonSecret));
+    const sanitizedExtensions = extensions
+      ? {
+          ...extensions,
+          translator: (() => {
+            const {
+              hasOpenaiKey: _omitOpenai,
+              hasDeeplKey: _omitDeepl,
+              ...nonSecretTranslator
+            } = extensions.translator;
+            void _omitOpenai;
+            void _omitDeepl;
+            return nonSecretTranslator;
+          })(),
+        }
+      : undefined;
+    window.localStorage.setItem(
+      SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        ...nonSecret,
+        ...(sanitizedExtensions ? { extensions: sanitizedExtensions } : {}),
+      }),
+    );
   } catch {
     // Ignore storage quota or sandbox errors.
   }
@@ -630,6 +1488,8 @@ function resolveInitialPreviewSyncStatus(settings: AppSettings): SyncStatusDto {
 type ClipboardListener = () => void;
 type SettingsListener = (settings: AppSettings) => void;
 type SyncStatusListener = (status: SyncStatusDto) => void;
+type SearchPatchListener = (patch: SearchPatchEvent) => void;
+type TaskStreamListener = (event: TaskStreamEvent) => void;
 
 class MockPalexBackend {
   private clips: ClipboardEntryDto[] = createInitialClips(Date.now());
@@ -650,10 +1510,24 @@ class MockPalexBackend {
     )
       ? "palex-demo-94k2-m7p3"
       : null;
+  private providerSecrets = new Map<string, string>();
   private syncStatus: SyncStatusDto = resolveInitialPreviewSyncStatus(this.settings);
   private readonly clipboardListeners = new Set<ClipboardListener>();
   private readonly settingsListeners = new Set<SettingsListener>();
   private readonly syncStatusListeners = new Set<SyncStatusListener>();
+  private readonly searchPatchListeners = new Set<SearchPatchListener>();
+  private readonly taskStreamListeners = new Set<TaskStreamListener>();
+  private readonly activeTaskTimers = new Map<string, number[]>();
+  private taskCounter = 0;
+
+  private clearAllTaskTimers(): void {
+    for (const timers of this.activeTaskTimers.values()) {
+      for (const timer of timers) {
+        clearTimeout(timer);
+      }
+    }
+    this.activeTaskTimers.clear();
+  }
 
   reset(overrides?: {
     settings?: Partial<AppSettings>;
@@ -661,13 +1535,28 @@ class MockPalexBackend {
     syncToken?: string | null;
     lanSecret?: string | null;
     syncStatus?: SyncStatusDto;
+    providerSecrets?: Record<string, string>;
   }): void {
+    this.clearAllTaskTimers();
     this.clips = overrides?.clips
       ? overrides.clips.map((c) => ({ ...c }))
       : createInitialClips(Date.now());
     const defaults = createDefaultSettings();
     this.syncToken = overrides?.syncToken ?? null;
     this.lanSecret = overrides?.lanSecret ?? null;
+    this.providerSecrets.clear();
+    if (overrides?.providerSecrets) {
+      for (const [k, v] of Object.entries(overrides.providerSecrets)) {
+        this.providerSecrets.set(k, v);
+      }
+    }
+    const normalizedExt = normalizeExtensionsSettings(
+      overrides?.settings?.extensions ?? defaults.extensions,
+      {
+        hasOpenaiKey: this.providerSecrets.has("translator:openai_api_key"),
+        hasDeeplKey: this.providerSecrets.has("translator:deepl_api_key"),
+      },
+    );
     this.settings = {
       ...defaults,
       ...overrides?.settings,
@@ -680,6 +1569,7 @@ class MockPalexBackend {
       lanPort: clampLanPort(overrides?.settings?.lanPort ?? defaults.lanPort),
       hasSyncToken: this.syncToken !== null,
       hasLanSecret: this.lanSecret !== null,
+      extensions: normalizedExt,
     };
     this.syncStatus = overrides?.syncStatus
       ? {
@@ -711,6 +1601,32 @@ class MockPalexBackend {
     };
   }
 
+  onSearchPatch(listener: SearchPatchListener): () => void {
+    this.searchPatchListeners.add(listener);
+    return () => {
+      this.searchPatchListeners.delete(listener);
+    };
+  }
+
+  onTaskStream(listener: TaskStreamListener): () => void {
+    this.taskStreamListeners.add(listener);
+    return () => {
+      this.taskStreamListeners.delete(listener);
+    };
+  }
+
+  emitSearchPatchForTest(patch: SearchPatchEvent): void {
+    for (const listener of this.searchPatchListeners) {
+      listener(patch);
+    }
+  }
+
+  emitTaskStreamForTest(event: TaskStreamEvent): void {
+    for (const listener of this.taskStreamListeners) {
+      listener(event);
+    }
+  }
+
   setSyncStatusForTest(next: SyncStatusDto): void {
     this.syncStatus = {
       ...next,
@@ -739,6 +1655,19 @@ class MockPalexBackend {
     }
   }
 
+  private emitTaskStream(event: TaskStreamEvent): void {
+    for (const listener of this.taskStreamListeners) {
+      listener(event);
+    }
+  }
+
+  private getExtensions(): ExtensionsSettings {
+    return normalizeExtensionsSettings(this.settings.extensions, {
+      hasOpenaiKey: this.providerSecrets.has("translator:openai_api_key"),
+      hasDeeplKey: this.providerSecrets.has("translator:deepl_api_key"),
+    });
+  }
+
   private cloneSettings(): AppSettings {
     return {
       ...this.settings,
@@ -746,6 +1675,7 @@ class MockPalexBackend {
       hasLanSecret: this.lanSecret !== null,
       denylistApps: [...this.settings.denylistApps],
       lanPeers: [...this.settings.lanPeers],
+      extensions: this.getExtensions(),
     };
   }
 
@@ -908,11 +1838,599 @@ class MockPalexBackend {
     this.emitSyncStatus();
   }
 
+  private buildFileResultItem(file: MockFileEntry, score: number, matchIndices: number[]): PaletteResultItem {
+    const extUpper = file.extension ? file.extension.toUpperCase() : file.isDir ? "DIR" : "FILE";
+    return {
+      id: file.id,
+      providerId: "file_search",
+      title: file.name,
+      subtitle: file.path,
+      category: "file",
+      score,
+      matchIndices,
+      badge: {
+        label: file.isDir ? "Folder" : extUpper,
+        tone: file.isDir ? "sand" : "teal",
+      },
+      icon: file.isDir
+        ? { kind: "builtin", name: "folder", tone: "sand" }
+        : { kind: "ext_badge", ext: extUpper, tone: "teal" },
+      actions: [
+        { id: "open", label: "Open", shortcutHint: "Enter", isDefault: true },
+        { id: "reveal", label: "Reveal in Finder", shortcutHint: "Shift+Enter" },
+        { id: "copy_path", label: "Copy Path", shortcutHint: "Cmd+C" },
+        { id: "open_terminal", label: "Open in Terminal", shortcutHint: "Alt+Enter" },
+      ],
+      preview: {
+        kind: "file_meta",
+        path: file.path,
+        isDir: file.isDir,
+        sizeBytes: file.sizeBytes,
+        modifiedMs: Date.now() - file.modifiedOffsetMs,
+        extension: file.extension,
+      },
+      payload: { path: file.path, isDir: file.isDir },
+    };
+  }
+
+  private resolveScopeAndQuery(
+    rawQuery: string,
+    explicitScope: string | null | undefined,
+    ext: ExtensionsSettings,
+  ): { scope: ScopeBadgeDto | null; scopedQuery: string; quicklink?: QuicklinkConfig } {
+    const trimmedStart = rawQuery.trimStart();
+    const fileTrigger = ext.fileSearch.trigger || "f";
+    const trTrigger = ext.translator.trigger || "tr";
+    const shellTrigger = ext.shell.trigger || ">";
+
+    if (explicitScope) {
+      const stripIfPrefixed = (triggers: string[], input: string): string => {
+        for (const trig of triggers) {
+          if (input.toLowerCase().startsWith(`${trig.toLowerCase()} `)) {
+            return input.slice(trig.length + 1).trim();
+          }
+        }
+        return input.trim();
+      };
+
+      if (explicitScope === "file_search" && ext.fileSearch.enabled) {
+        return {
+          scope: { id: "file_search", trigger: fileTrigger, label: "Files", tone: "teal" },
+          scopedQuery: stripIfPrefixed([fileTrigger, "file"], trimmedStart),
+        };
+      }
+      if (explicitScope === "translator" && ext.translator.enabled) {
+        return {
+          scope: { id: "translator", trigger: trTrigger, label: "Translate", tone: "lilac" },
+          scopedQuery: stripIfPrefixed([trTrigger, "fy"], trimmedStart),
+        };
+      }
+      if (explicitScope === "shell" && ext.shell.enabled) {
+        return {
+          scope: { id: "shell", trigger: shellTrigger, label: "Shell", tone: "peach" },
+          scopedQuery: stripIfPrefixed([shellTrigger, "$"], trimmedStart),
+        };
+      }
+      if (explicitScope === "ssh" && ext.shell.sshEnabled) {
+        return {
+          scope: { id: "ssh", trigger: "ssh", label: "SSH", tone: "sky" },
+          scopedQuery: stripIfPrefixed(["ssh"], trimmedStart),
+        };
+      }
+      if (explicitScope === "dev_utils" && ext.devUtilsEnabled) {
+        return {
+          scope: { id: "dev_utils", trigger: "dev", label: "Dev", tone: "sand" },
+          scopedQuery: trimmedStart.trim(),
+        };
+      }
+      if (explicitScope.startsWith("quicklink:") && ext.quicklinks.enabled) {
+        const kw = explicitScope.slice("quicklink:".length);
+        const ql = ext.quicklinks.items.find((item) => item.keyword === kw);
+        if (ql) {
+          return {
+            scope: { id: explicitScope, trigger: ql.keyword, label: ql.title, tone: "sky" },
+            scopedQuery: stripIfPrefixed([ql.keyword], trimmedStart),
+            quicklink: ql,
+          };
+        }
+      }
+    }
+
+    const prefixMatch = /^([^\s]+)\s+(.*)$/.exec(trimmedStart);
+    const singleToken = trimmedStart.trim();
+    const token = (prefixMatch ? prefixMatch[1] : singleToken).toLowerCase();
+    const rest = prefixMatch ? prefixMatch[2].trim() : "";
+
+    if (prefixMatch) {
+      if (
+        ext.fileSearch.enabled &&
+        (token === fileTrigger.toLowerCase() || token === "file")
+      ) {
+        return {
+          scope: { id: "file_search", trigger: fileTrigger, label: "Files", tone: "teal" },
+          scopedQuery: rest,
+        };
+      }
+      if (
+        ext.translator.enabled &&
+        (token === trTrigger.toLowerCase() || token === "fy")
+      ) {
+        return {
+          scope: { id: "translator", trigger: trTrigger, label: "Translate", tone: "lilac" },
+          scopedQuery: rest,
+        };
+      }
+      if (
+        ext.shell.enabled &&
+        (token === shellTrigger.toLowerCase() || token === "$")
+      ) {
+        return {
+          scope: { id: "shell", trigger: shellTrigger, label: "Shell", tone: "peach" },
+          scopedQuery: rest,
+        };
+      }
+      if (ext.shell.sshEnabled && token === "ssh") {
+        return {
+          scope: { id: "ssh", trigger: "ssh", label: "SSH", tone: "sky" },
+          scopedQuery: rest,
+        };
+      }
+      if (ext.quicklinks.enabled) {
+        const ql = ext.quicklinks.items.find((item) => item.keyword.toLowerCase() === token);
+        if (ql) {
+          return {
+            scope: {
+              id: `quicklink:${ql.keyword}`,
+              trigger: ql.keyword,
+              label: ql.title,
+              tone: "sky",
+            },
+            scopedQuery: rest,
+            quicklink: ql,
+          };
+        }
+      }
+    }
+
+    if (ext.devUtilsEnabled) {
+      const devTriggers = ["uuid", "b64", "url", "jwt", "sha256", "json", "pw"];
+      if (devTriggers.includes(token)) {
+        return {
+          scope: { id: "dev_utils", trigger: token, label: "Dev", tone: "sand" },
+          scopedQuery: trimmedStart.trim(),
+        };
+      }
+    }
+
+    return { scope: null, scopedQuery: trimmedStart.trim() };
+  }
+
+  private buildDevUtilsItems(input: string): PaletteResultItem[] {
+    const parts = input.trim().split(/\s+/);
+    const cmd = (parts[0] ?? "").toLowerCase();
+    const arg = input.trim().slice(cmd.length).trim();
+    const fallbackClipText =
+      this.clips.find((c) => c.kind === "text")?.inlineText ??
+      this.clips[0]?.previewText ??
+      "palex-warm-paper";
+
+    if (cmd === "uuid") {
+      const uuid = generateMockUuid();
+      return [
+        {
+          id: `dev:uuid:${uuid}`,
+          providerId: "dev_utils",
+          title: uuid,
+          subtitle: "UUID v4 - Press Enter to copy",
+          category: "plugin",
+          score: 9800,
+          matchIndices: [],
+          calculatorValue: uuid,
+          highlightCard: true,
+          badge: { label: "UUID", tone: "sand" },
+          icon: { kind: "builtin", name: "code", tone: "sand" },
+          actions: [{ id: "copy", label: "Copy UUID", shortcutHint: "Enter", isDefault: true }],
+          payload: { text: uuid, recordHistory: true },
+        },
+      ];
+    }
+
+    if (cmd === "pw") {
+      const len = arg ? Number(arg) : 20;
+      const pw = generateMockPassword(Number.isFinite(len) ? len : 20);
+      return [
+        {
+          id: `dev:pw:${pw.length}`,
+          providerId: "dev_utils",
+          title: pw,
+          subtitle: `${pw.length}-char CSPRNG password (concealed copy, never stored in history)`,
+          category: "plugin",
+          score: 9800,
+          matchIndices: [],
+          calculatorValue: pw,
+          highlightCard: true,
+          badge: { label: "Concealed", tone: "rose" },
+          icon: { kind: "builtin", name: "code", tone: "rose" },
+          actions: [
+            { id: "copy_concealed", label: "Copy Concealed", shortcutHint: "Enter", isDefault: true },
+          ],
+          payload: { text: pw, recordHistory: false },
+        },
+      ];
+    }
+
+    if (cmd === "jwt") {
+      const demoJwt =
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJwYWxleC1zdHVkaW8iLCJyb2xlIjoiZGV2ZWxvcGVyIiwiZXhwIjoxOTAwMDAwMDAwfQ.signature";
+      const token = arg.includes(".") ? arg : demoJwt;
+      const segments = token.split(".");
+      const headerJson = decodeBase64UrlJson(segments[0] ?? "");
+      const payloadJson = decodeBase64UrlJson(segments[1] ?? "");
+      const body = `// Header\n${headerJson}\n\n// Payload\n${payloadJson}`;
+      return [
+        {
+          id: "dev:jwt",
+          providerId: "dev_utils",
+          title: "Decode JWT Token",
+          subtitle: arg ? "Decoded inline JWT claims offline" : "Decoded sample JWT claims offline",
+          category: "plugin",
+          score: 9700,
+          matchIndices: [],
+          badge: { label: "JWT", tone: "sand" },
+          icon: { kind: "builtin", name: "code", tone: "sand" },
+          actions: [{ id: "copy", label: "Copy Payload", shortcutHint: "Enter", isDefault: true }],
+          preview: {
+            kind: "rich_text",
+            title: "JWT Inspector (Offline)",
+            subtitle: "HS256 - Valid signature structure",
+            body,
+            mono: true,
+            badges: [
+              { label: "Offline", tone: "sage" },
+              { label: "Valid exp", tone: "sky" },
+            ],
+          },
+          payload: { text: payloadJson, recordHistory: true },
+        },
+      ];
+    }
+
+    if (cmd === "b64") {
+      const source = arg || fallbackClipText;
+      const encoded = btoa(unescape(encodeURIComponent(source)));
+      return [
+        {
+          id: "dev:b64:encode",
+          providerId: "dev_utils",
+          title: encoded,
+          subtitle: `Base64 encode of "${source.slice(0, 32)}"`,
+          category: "plugin",
+          score: 9700,
+          matchIndices: [],
+          badge: { label: "Base64", tone: "sand" },
+          icon: { kind: "builtin", name: "code", tone: "sand" },
+          actions: [{ id: "copy", label: "Copy Base64", shortcutHint: "Enter", isDefault: true }],
+          preview: {
+            kind: "rich_text",
+            title: "Base64 Encoded",
+            subtitle: `${source.length} chars -> ${encoded.length} chars`,
+            body: encoded,
+            mono: true,
+            badges: [{ label: "Base64", tone: "sand" }],
+          },
+          payload: { text: encoded, recordHistory: true },
+        },
+      ];
+    }
+
+    if (cmd === "url") {
+      const source = arg || fallbackClipText;
+      const encoded = encodeURIComponent(source);
+      return [
+        {
+          id: "dev:url:encode",
+          providerId: "dev_utils",
+          title: encoded,
+          subtitle: "URL-encoded text - Enter to copy",
+          category: "plugin",
+          score: 9700,
+          matchIndices: [],
+          badge: { label: "URL", tone: "sky" },
+          icon: { kind: "builtin", name: "code", tone: "sky" },
+          actions: [{ id: "copy", label: "Copy Encoded", shortcutHint: "Enter", isDefault: true }],
+          payload: { text: encoded, recordHistory: true },
+        },
+      ];
+    }
+
+    if (cmd === "json") {
+      const rawJson = arg || '{"name":"Palex","preset":"04-notion-arc-warm","offline":true}';
+      let formatted = rawJson;
+      let valid = true;
+      try {
+        formatted = JSON.stringify(JSON.parse(rawJson), null, 2);
+      } catch {
+        valid = false;
+      }
+      return [
+        {
+          id: "dev:json:format",
+          providerId: "dev_utils",
+          title: valid ? "Format JSON (2-space indent)" : "Invalid JSON syntax",
+          subtitle: valid ? "Press Enter to copy pretty JSON" : "Check quotes or trailing commas",
+          category: "plugin",
+          score: 9700,
+          matchIndices: [],
+          badge: { label: "JSON", tone: valid ? "sage" : "rose" },
+          icon: { kind: "builtin", name: "code", tone: valid ? "sage" : "rose" },
+          actions: [{ id: "copy", label: "Copy JSON", shortcutHint: "Enter", isDefault: true }],
+          preview: {
+            kind: "rich_text",
+            title: "JSON Formatter",
+            subtitle: valid ? "Valid JSON document" : "Parse error",
+            body: formatted,
+            mono: true,
+            badges: [{ label: valid ? "Valid" : "Invalid", tone: valid ? "sage" : "rose" }],
+          },
+          payload: { text: formatted, recordHistory: true },
+        },
+      ];
+    }
+
+    if (cmd === "sha256") {
+      const source = arg || fallbackClipText;
+      let hash = 2166136261;
+      for (let i = 0; i < source.length; i += 1) {
+        hash ^= source.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+      const hexChunk = (hash >>> 0).toString(16).padStart(8, "0");
+      const digest = `${hexChunk}e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b`;
+      return [
+        {
+          id: "dev:sha256",
+          providerId: "dev_utils",
+          title: digest,
+          subtitle: `SHA-256 digest of "${source.slice(0, 28)}"`,
+          category: "plugin",
+          score: 9700,
+          matchIndices: [],
+          badge: { label: "SHA-256", tone: "sand" },
+          icon: { kind: "builtin", name: "code", tone: "sand" },
+          actions: [{ id: "copy", label: "Copy Digest", shortcutHint: "Enter", isDefault: true }],
+          preview: {
+            kind: "rich_text",
+            title: "SHA-256 Digest",
+            subtitle: `${source.length} bytes`,
+            body: digest,
+            mono: true,
+            badges: [{ label: "SHA-256", tone: "sand" }],
+          },
+          payload: { text: digest, recordHistory: true },
+        },
+      ];
+    }
+
+    return [];
+  }
+
   searchPalette(params: SearchPaletteParams): PaletteSearchResponse {
-    const query = params.query.trim();
+    const rawQuery = params.query;
+    const query = rawQuery.trim();
     const tab = params.tab;
     const limit = Math.max(1, params.limit || 40);
+    const ext = this.getExtensions();
     const results: PaletteResultItem[] = [];
+
+    const resolved =
+      tab === "all"
+        ? this.resolveScopeAndQuery(rawQuery, params.scope, ext)
+        : { scope: null, scopedQuery: query };
+
+    if (resolved.scope) {
+      const scoped = resolved.scopedQuery;
+      if (resolved.scope.id === "file_search") {
+        for (let i = 0; i < MOCK_FILES.length; i += 1) {
+          const file = MOCK_FILES[i];
+          if (!scoped) {
+            results.push(this.buildFileResultItem(file, 900 - i * 15, []));
+          } else {
+            const nameMatch = fuzzyScoreText(scoped, file.name);
+            const pathMatch = fuzzyScoreText(scoped, file.path);
+            if (nameMatch || pathMatch) {
+              const score = Math.max(
+                nameMatch ? nameMatch.score + 120 : 0,
+                pathMatch ? pathMatch.score + 40 : 0,
+              );
+              results.push(
+                this.buildFileResultItem(file, score, nameMatch ? nameMatch.matchIndices : []),
+              );
+            }
+          }
+        }
+      } else if (resolved.scope.id === "translator") {
+        if (scoped.length > 0) {
+          const tr = mockTranslateText(scoped, ext.translator.defaultTargetLang);
+          const providerLabel =
+            ext.translator.backend === "openai_compatible"
+              ? `OpenAI (${ext.translator.openaiModel})`
+              : ext.translator.backend === "deepl"
+                ? ext.translator.deeplPro
+                  ? "DeepL Pro"
+                  : "DeepL Free"
+                : "MyMemory Free";
+          const needsKey =
+            (ext.translator.backend === "openai_compatible" &&
+              !ext.translator.hasOpenaiKey &&
+              !ext.translator.openaiBaseUrl.includes("127.0.0.1") &&
+              !ext.translator.openaiBaseUrl.includes("localhost")) ||
+            (ext.translator.backend === "deepl" && !ext.translator.hasDeeplKey);
+          results.push({
+            id: `tr:${tr.sourceLang}:${tr.targetLang}:${scoped}`,
+            providerId: "translator",
+            title: tr.translatedText,
+            subtitle: `${tr.sourceLang.toUpperCase()} -> ${tr.targetLang.toUpperCase()} via ${providerLabel}`,
+            category: "plugin",
+            score: 9900,
+            matchIndices: [],
+            badge: {
+              label: `${tr.sourceLang.toUpperCase()} -> ${tr.targetLang.toUpperCase()}`,
+              tone: "lilac",
+            },
+            icon: { kind: "builtin", name: "translate", tone: "lilac" },
+            actions: [
+              { id: "copy", label: "Copy Translation", shortcutHint: "Enter", isDefault: true },
+              ...(needsKey
+                ? [{ id: "open_settings", label: "Configure API Key", shortcutHint: "Shift+Enter" }]
+                : []),
+            ],
+            preview: {
+              kind: "translation",
+              sourceLang: tr.sourceLang,
+              targetLang: tr.targetLang,
+              sourceText: scoped,
+              translatedText: tr.translatedText,
+              providerLabel,
+              cached: false,
+              note: needsKey
+                ? "Configure an API key in Settings -> Extensions to enable live calls."
+                : null,
+            },
+            payload: { translatedText: tr.translatedText },
+          });
+        }
+      } else if (resolved.scope.id === "shell") {
+        const cmd = scoped;
+        if (cmd.length > 0) {
+          const risk = classifyShellRisk(cmd);
+          results.push({
+            id: `shell:run:${cmd}`,
+            providerId: "shell",
+            title: cmd,
+            subtitle:
+              risk === "destructive"
+                ? "Destructive command detected - two-step confirmation required"
+                : "Press Enter to run inline or Shift+Enter for External Terminal",
+            category: "command",
+            score: 9900,
+            matchIndices: [],
+            risk,
+            badge:
+              risk === "destructive"
+                ? { label: "Destructive", tone: "rose" }
+                : risk === "caution"
+                  ? { label: "Caution", tone: "butter" }
+                  : { label: "Shell", tone: "peach" },
+            icon: {
+              kind: "builtin",
+              name: "terminal",
+              tone: risk === "destructive" ? "rose" : "peach",
+            },
+            actions: [
+              { id: "run", label: "Run in Palex", shortcutHint: "Enter", isDefault: true, risk },
+              { id: "open_terminal", label: "Open in Terminal", shortcutHint: "Shift+Enter" },
+              { id: "copy", label: "Copy Command", shortcutHint: "Cmd+C" },
+            ],
+            payload: { command: cmd, cwd: "~/Workspace/palex" },
+          });
+        }
+        const recentHistory = ["git status -sb", "uname -a", "cargo test --workspace"];
+        for (let i = 0; i < recentHistory.length; i += 1) {
+          const hist = recentHistory[i];
+          if (!cmd || hist.toLowerCase().includes(cmd.toLowerCase())) {
+            results.push({
+              id: `shell:hist:${i}`,
+              providerId: "shell",
+              title: hist,
+              subtitle: "Recent command - Enter to fill or run",
+              category: "command",
+              score: 600 - i * 10,
+              matchIndices: [],
+              badge: { label: "History", tone: "gray" },
+              icon: { kind: "builtin", name: "terminal", tone: "gray" },
+              actions: [
+                { id: "replace_query", label: "Edit Command", shortcutHint: "Enter", isDefault: true },
+                { id: "run", label: "Run Now", shortcutHint: "Shift+Enter" },
+              ],
+              payload: { command: hist, cwd: "~/Workspace/palex" },
+            });
+          }
+        }
+      } else if (resolved.scope.id === "ssh") {
+        for (let i = 0; i < MOCK_SSH_HOSTS.length; i += 1) {
+          const host = MOCK_SSH_HOSTS[i];
+          const match = scoped ? fuzzyScoreText(scoped, `${host.alias} ${host.hostName}`) : null;
+          if (!scoped || match) {
+            const sshCmd = `ssh ${host.alias}`;
+            results.push({
+              id: `ssh:${host.alias}`,
+              providerId: "ssh",
+              title: host.alias,
+              subtitle: `${host.user}@${host.hostName}:${host.port} - ${host.note}`,
+              category: "plugin",
+              score: match ? match.score + 100 : 880 - i * 15,
+              matchIndices: match ? match.matchIndices.filter((idx) => idx < host.alias.length) : [],
+              badge: { label: "SSH", tone: "sky" },
+              icon: { kind: "builtin", name: "server", tone: "sky" },
+              actions: [
+                {
+                  id: "open_terminal",
+                  label: "Connect in Terminal",
+                  shortcutHint: "Enter",
+                  isDefault: true,
+                },
+                { id: "copy", label: "Copy Command", shortcutHint: "Cmd+C" },
+              ],
+              preview: {
+                kind: "rich_text",
+                title: `SSH Host: ${host.alias}`,
+                subtitle: host.note,
+                body: `Host ${host.alias}\n  HostName ${host.hostName}\n  User ${host.user}\n  Port ${host.port}`,
+                mono: true,
+                badges: [
+                  { label: "SSH", tone: "sky" },
+                  { label: `Port ${host.port}`, tone: "gray" },
+                ],
+              },
+              payload: { alias: host.alias, command: sshCmd },
+            });
+          }
+        }
+      } else if (resolved.scope.id === "dev_utils") {
+        results.push(...this.buildDevUtilsItems(scoped));
+      } else if (resolved.quicklink) {
+        const ql = resolved.quicklink;
+        const encoded = encodeURIComponent(scoped);
+        const url = ql.urlTemplate.replace("{query}", encoded);
+        results.push({
+          id: `${ql.id}:${scoped}`,
+          providerId: "quicklinks",
+          title: scoped ? `Search ${ql.title} for "${scoped}"` : `Open ${ql.title}`,
+          subtitle: url,
+          category: "plugin",
+          score: 9850,
+          matchIndices: [],
+          badge: { label: "Quicklink", tone: "sky" },
+          icon: { kind: "builtin", name: "globe", tone: "sky" },
+          actions: [
+            { id: "open_url", label: "Open in Browser", shortcutHint: "Enter", isDefault: true },
+            { id: "copy", label: "Copy URL", shortcutHint: "Cmd+C" },
+          ],
+          payload: { url },
+        });
+      }
+
+      results.sort((a, b) => b.score - a.score);
+      return {
+        items: results.slice(0, limit),
+        totalCount: results.length,
+        indexedAppCount: MOCK_APPS.length,
+        clipboardCount: this.clips.length,
+        queryId: params.queryId,
+        activeScope: resolved.scope,
+        pendingProviders: [],
+      };
+    }
 
     if (tab === "all" && query.length > 0) {
       const calcValue = evaluateCalculator(query);
@@ -925,7 +2443,17 @@ class MockPalexBackend {
           score: 10000,
           matchIndices: [],
           calculatorValue: calcValue,
+          highlightCard: true,
         });
+      } else if (ext.smartEval.enabled) {
+        const colorHit = evaluateColorSwatch(query);
+        const currencyHit = evaluateCurrency(query, ext.smartEval.defaultCurrency);
+        const unitHit = evaluateUnits(query);
+        const miscHit = evaluateRadixOrTimestamp(query);
+        const evalHit = colorHit ?? currencyHit ?? unitHit ?? miscHit;
+        if (evalHit) {
+          results.push(evalHit);
+        }
       }
     }
 
@@ -1005,6 +2533,46 @@ class MockPalexBackend {
           }
         }
       }
+
+      if (query.length >= 2 && ext.systemActionsEnabled) {
+        for (const action of MOCK_SYSTEM_ACTIONS) {
+          const titleMatch = fuzzyScoreText(query, action.title);
+          const kwMatch = action.keywords
+            .map((k) => fuzzyScoreText(query, k))
+            .find((m) => m !== null);
+          if (titleMatch || kwMatch) {
+            results.push({
+              id: action.id,
+              providerId: "system_actions",
+              title: action.title,
+              subtitle: action.subtitle,
+              category: "command",
+              score: Math.max(titleMatch ? titleMatch.score + 60 : 0, kwMatch ? kwMatch.score + 35 : 0),
+              matchIndices: titleMatch ? titleMatch.matchIndices : [],
+              risk: action.risk,
+              badge:
+                action.risk === "destructive"
+                  ? { label: "System", tone: "rose" }
+                  : { label: "System", tone: "gray" },
+              icon: {
+                kind: "builtin",
+                name: "power",
+                tone: action.risk === "destructive" ? "rose" : "gray",
+              },
+              payload: { actionId: action.id },
+            });
+          }
+        }
+      }
+
+      if (query.length >= 3 && ext.fileSearch.enabled && ext.fileSearch.ambientEnabled) {
+        for (const file of MOCK_FILES) {
+          const nameMatch = fuzzyScoreText(query, file.name);
+          if (nameMatch) {
+            results.push(this.buildFileResultItem(file, nameMatch.score + 20, nameMatch.matchIndices));
+          }
+        }
+      }
     }
 
     if (tab === "all" || tab === "clipboard" || tab === "pinned") {
@@ -1069,6 +2637,9 @@ class MockPalexBackend {
       totalCount,
       indexedAppCount: MOCK_APPS.length,
       clipboardCount: this.clips.length,
+      queryId: params.queryId,
+      activeScope: null,
+      pendingProviders: [],
     };
   }
 
@@ -1082,9 +2653,254 @@ class MockPalexBackend {
     }
   }
 
+  private startMockStreamTask(command: string, cwd: string): ExecutePaletteItemResponse {
+    this.taskCounter += 1;
+    const taskId = `task-${this.taskCounter}`;
+    const detail: DetailView = {
+      kind: "terminal_stream",
+      taskId,
+      command,
+      cwd,
+      stdout: "",
+      stderr: "",
+      running: true,
+      exitCode: null,
+      durationMs: null,
+    };
+
+    const chunks: Array<{ delay: number; stream: "stdout" | "stderr"; chunk: string; done: boolean; exitCode?: number }> =
+      command.toLowerCase().includes("git status")
+        ? [
+            { delay: 40, stream: "stdout", chunk: "## main...origin/main\n", done: false },
+            {
+              delay: 90,
+              stream: "stdout",
+              chunk: " M src/components/CommandPalette.tsx\n M src/components/PaletteDetailPane.tsx\n",
+              done: true,
+              exitCode: 0,
+            },
+          ]
+        : command.toLowerCase().includes("uname")
+          ? [
+              {
+                delay: 40,
+                stream: "stdout",
+                chunk: "Darwin palex-studio 24.1.0 arm64\n",
+                done: true,
+                exitCode: 0,
+              },
+            ]
+          : [
+              { delay: 40, stream: "stdout", chunk: `$ ${command}\n`, done: false },
+              {
+                delay: 90,
+                stream: "stdout",
+                chunk: "Command completed in sandbox preview.\n",
+                done: true,
+                exitCode: 0,
+              },
+            ];
+
+    const timers: number[] = [];
+    for (const step of chunks) {
+      const timerId = Number(
+        setTimeout(() => {
+          this.emitTaskStream({
+            taskId,
+            command,
+            cwd,
+            chunk: step.chunk,
+            stream: step.stream,
+            done: step.done,
+            exitCode: step.done ? (step.exitCode ?? 0) : null,
+            durationMs: step.done ? step.delay : null,
+          });
+          if (step.done) {
+            this.activeTaskTimers.delete(taskId);
+          }
+        }, step.delay),
+      );
+      timers.push(timerId);
+    }
+    this.activeTaskTimers.set(taskId, timers);
+
+    return {
+      action: "stream_started",
+      message: `Running ${command}`,
+      keepOpen: true,
+      taskId,
+      detail,
+    };
+  }
+
+  cancelStreamTask(params: CancelStreamTaskParams): CancelStreamTaskResponse {
+    const timers = this.activeTaskTimers.get(params.taskId);
+    if (!timers) {
+      return { cancelled: false };
+    }
+    for (const timer of timers) {
+      clearTimeout(timer);
+    }
+    this.activeTaskTimers.delete(params.taskId);
+    this.emitTaskStream({
+      taskId: params.taskId,
+      command: "",
+      cwd: null,
+      chunk: "\n[terminated by user]\n",
+      stream: "stderr",
+      done: true,
+      exitCode: 130,
+      durationMs: 0,
+    });
+    return { cancelled: true };
+  }
+
   async executePaletteItem(
     params: ExecutePaletteItemParams,
   ): Promise<ExecutePaletteItemResponse> {
+    const ext = this.getExtensions();
+    const payload = (params.payload ?? {}) as Record<string, unknown>;
+
+    if (params.providerId === "file_search" || params.category === "file") {
+      const path =
+        typeof payload.path === "string"
+          ? payload.path
+          : MOCK_FILES.find((f) => f.id === params.id)?.path ?? params.id;
+      if (params.actionId === "copy_path" || params.mode === "copy_plain") {
+        await this.tryWriteBrowserClipboard(path);
+        return { action: "copied_path", message: path };
+      }
+      if (params.actionId === "reveal") {
+        return { action: "revealed_file", message: `Revealed ${path}` };
+      }
+      if (params.actionId === "open_terminal") {
+        return { action: "launched_terminal", message: `Opened terminal at ${path}` };
+      }
+      return { action: "opened_file", message: `Opened ${path}` };
+    }
+
+    if (params.providerId === "translator") {
+      if (params.actionId === "open_settings") {
+        return { action: "open_settings", message: "extensions" };
+      }
+      const text =
+        typeof payload.translatedText === "string" ? payload.translatedText : params.id;
+      await this.tryWriteBrowserClipboard(text);
+      return { action: "copied_text", message: text };
+    }
+
+    if (params.providerId === "shell") {
+      const cmd =
+        typeof payload.command === "string"
+          ? payload.command
+          : params.id.startsWith("shell:run:")
+            ? params.id.slice("shell:run:".length)
+            : "";
+      const cwd = typeof payload.cwd === "string" ? payload.cwd : "~/Workspace/palex";
+
+      if (params.actionId === "replace_query" || params.id.startsWith("shell:hist:")) {
+        if (params.actionId !== "run") {
+          return {
+            action: "replace_input",
+            message: "Loaded command into prompt",
+            keepOpen: true,
+            replaceQuery: `${ext.shell.trigger} ${cmd}`,
+          };
+        }
+      }
+      if (params.actionId === "copy" || params.mode === "copy_plain") {
+        await this.tryWriteBrowserClipboard(cmd);
+        return { action: "copied_text", message: cmd };
+      }
+      if (params.actionId === "open_terminal") {
+        return { action: "launched_terminal", message: `Launched external terminal: ${cmd}` };
+      }
+      const risk = classifyShellRisk(cmd);
+      if (risk === "destructive" && ext.shell.confirmDestructive && !params.confirmed) {
+        return {
+          action: "needs_confirmation",
+          message: "Confirmation required",
+          keepOpen: true,
+          needsConfirmation: {
+            prompt:
+              "Destructive shell command detected. Confirm before executing in your workspace.",
+            commandPreview: cmd,
+          },
+        };
+      }
+      return this.startMockStreamTask(cmd, cwd);
+    }
+
+    if (params.providerId === "ssh") {
+      const sshCmd = typeof payload.command === "string" ? payload.command : `ssh ${params.id}`;
+      if (params.actionId === "copy" || params.mode === "copy_plain") {
+        await this.tryWriteBrowserClipboard(sshCmd);
+        return { action: "copied_text", message: sshCmd };
+      }
+      return { action: "launched_terminal", message: `Connecting via ${sshCmd}` };
+    }
+
+    if (params.providerId === "quicklinks") {
+      const url = typeof payload.url === "string" ? payload.url : "";
+      if (params.actionId === "copy" || params.mode === "copy_plain") {
+        await this.tryWriteBrowserClipboard(url);
+        return { action: "copied_text", message: url };
+      }
+      return { action: "opened_url", message: `Opened ${url}` };
+    }
+
+    if (params.providerId === "dev_utils") {
+      const text = typeof payload.text === "string" ? payload.text : "";
+      await this.tryWriteBrowserClipboard(text);
+      return {
+        action: params.actionId === "copy_concealed" ? "copied_concealed" : "copied_text",
+        message:
+          params.actionId === "copy_concealed"
+            ? "Copied password (concealed, excluded from history)"
+            : text,
+      };
+    }
+
+    if (params.providerId === "system_actions") {
+      const actionDef = MOCK_SYSTEM_ACTIONS.find((a) => a.id === params.id);
+      if (actionDef?.risk === "destructive" && !params.confirmed) {
+        return {
+          action: "needs_confirmation",
+          message: "Confirmation required",
+          keepOpen: true,
+          needsConfirmation: {
+            prompt:
+              actionDef.confirmPrompt ??
+              `Confirm destructive action: ${actionDef.title}?`,
+            commandPreview: actionDef.title,
+          },
+        };
+      }
+      if (params.id === "sys:copy_lan_ip") {
+        await this.tryWriteBrowserClipboard("192.168.1.18");
+        return { action: "copied_text", message: "192.168.1.18" };
+      }
+      return {
+        action: "system_action",
+        message: actionDef ? `Executed ${actionDef.title}` : "Executed system action",
+      };
+    }
+
+    if (params.providerId === "smart_eval") {
+      if (params.actionId === "copy_rgb" && typeof payload.rgb === "string") {
+        await this.tryWriteBrowserClipboard(payload.rgb);
+        return { action: "copied_calculator", message: payload.rgb };
+      }
+      const val =
+        typeof payload.hex === "string"
+          ? payload.hex
+          : typeof payload.value === "string"
+            ? payload.value
+            : params.id;
+      await this.tryWriteBrowserClipboard(val);
+      return { action: "copied_calculator", message: val };
+    }
+
     if (params.category === "calculator") {
       const expr = params.id.startsWith("calc:") ? params.id.slice(5) : params.id;
       const value = evaluateCalculator(expr) ?? expr;
@@ -1159,6 +2975,226 @@ class MockPalexBackend {
     return { action: "noop", message: "" };
   }
 
+  listExtensions(): ExtensionSummaryDto[] {
+    const ext = this.getExtensions();
+    const disabled = new Set(ext.disabledPlugins);
+    const mac = isMacPlatform();
+
+    return [
+      {
+        id: "file_search",
+        name: "File Search",
+        description: mac
+          ? "Native macOS Spotlight (mdfind) file search with cancellation"
+          : "Windows Everything 1.4/1.5 IPC file search with shallow fallback",
+        version: "1.0.0",
+        tier: "builtin",
+        enabled: ext.fileSearch.enabled,
+        triggers: [ext.fileSearch.trigger, "file"],
+        health: ext.fileSearch.enabled ? "ready" : "disabled",
+        healthMessage: mac ? "Spotlight (mdfind) ready" : "Everything IPC ready",
+        permissions: ["filesystem.read"],
+        settingsSchema: [],
+      },
+      {
+        id: "smart_eval",
+        name: "Smart Eval",
+        description: "Arithmetic, currency conversion, unit conversion, timestamps, radix, and color swatches",
+        version: "1.0.0",
+        tier: "builtin",
+        enabled: ext.smartEval.enabled,
+        triggers: ["=", "$", "#"],
+        health: ext.smartEval.enabled ? "ready" : "disabled",
+        healthMessage: "36 currency rates cached",
+        permissions: ["network.rates"],
+        settingsSchema: [],
+      },
+      {
+        id: "translator",
+        name: "Translator",
+        description: "Explicit-prefix translation via Free MyMemory, OpenAI-compatible, or DeepL",
+        version: "1.0.0",
+        tier: "builtin",
+        enabled: ext.translator.enabled,
+        triggers: [ext.translator.trigger, "fy"],
+        health: ext.translator.enabled ? "ready" : "disabled",
+        healthMessage: `Backend: ${ext.translator.backend}`,
+        permissions: ["network.translate", "secrets.read"],
+        settingsSchema: [],
+      },
+      {
+        id: "shell",
+        name: "Quick Shell & SSH",
+        description: "On-submit command execution with destructive guard and ~/.ssh/config discovery",
+        version: "1.0.0",
+        tier: "builtin",
+        enabled: ext.shell.enabled,
+        triggers: [ext.shell.trigger, "$", "ssh"],
+        health: ext.shell.enabled ? "ready" : "disabled",
+        healthMessage: "OnSubmitOnly safe mode",
+        permissions: ["process.spawn"],
+        settingsSchema: [],
+      },
+      {
+        id: "ext.snippets-vault",
+        name: "Snippets Vault",
+        description: "Search and expand team markdown snippets over lazy NDJSON JSON-RPC stdio",
+        version: "0.4.2",
+        tier: "external",
+        enabled: !disabled.has("ext.snippets-vault"),
+        triggers: ["snip"],
+        health: disabled.has("ext.snippets-vault") ? "disabled" : "ready",
+        healthMessage: disabled.has("ext.snippets-vault")
+          ? "Disabled by user"
+          : "Idle (0 MB RAM, lazy spawn)",
+        permissions: ["filesystem.read", "clipboard.write"],
+        settingsSchema: [
+          {
+            key: "vaultPath",
+            label: "Snippets Directory",
+            description: "Folder scanned lazily for .md snippet templates.",
+            kind: "string",
+            defaultValue: "~/Documents/Snippets",
+            placeholder: "~/Documents/Snippets",
+          },
+          {
+            key: "autoExpandVars",
+            label: "Expand Date Variables",
+            description: "Replace {{date}} placeholders automatically on paste.",
+            kind: "boolean",
+            defaultValue: true,
+          },
+          {
+            key: "maxMatches",
+            label: "Max Matches",
+            description: "Maximum snippet results returned per query.",
+            kind: "number",
+            defaultValue: 15,
+            min: 5,
+            max: 50,
+          },
+        ],
+      },
+      {
+        id: "ext.issue-tracker",
+        name: "Issue Tracker Bridge",
+        description: "Look up sprint issues and pull requests with zero idle background processes",
+        version: "0.2.0",
+        tier: "external",
+        enabled: !disabled.has("ext.issue-tracker"),
+        triggers: ["iss"],
+        health: disabled.has("ext.issue-tracker")
+          ? "disabled"
+          : this.providerSecrets.has("ext.issue-tracker:apiToken")
+            ? "ready"
+            : "degraded",
+        healthMessage: disabled.has("ext.issue-tracker")
+          ? "Disabled by user"
+          : this.providerSecrets.has("ext.issue-tracker:apiToken")
+            ? "Ready (Keychain token configured)"
+            : "Missing API token in Keychain",
+        permissions: ["network.http", "secrets.read"],
+        settingsSchema: [
+          {
+            key: "region",
+            label: "Workspace Region",
+            description: "API region for workspace queries.",
+            kind: "select",
+            defaultValue: "us",
+            options: [
+              { value: "us", label: "US Cloud" },
+              { value: "eu", label: "EU Cloud" },
+              { value: "self_hosted", label: "Self-Hosted" },
+            ],
+          },
+          {
+            key: "apiToken",
+            label: "Workspace API Token",
+            description: "Stored strictly in OS Keychain / Credential Manager.",
+            kind: "secret",
+            placeholder: "Enter workspace token...",
+          },
+        ],
+      },
+    ];
+  }
+
+  refreshExtensions(): ExtensionSummaryDto[] {
+    return this.listExtensions();
+  }
+
+  saveProviderSecret(params: SaveProviderSecretParams): SaveProviderSecretResponse {
+    const providerId = params.providerId.trim();
+    const key = params.key.trim();
+    const value = params.value.trim();
+    if (!providerId || !key || !value) {
+      throw new Error("provider secret fields must not be empty");
+    }
+    if (/[\x00-\x1f\x7f]/.test(value)) {
+      throw new Error("provider secret must not contain control characters");
+    }
+    this.providerSecrets.set(`${providerId}:${key}`, value);
+    this.settings = {
+      ...this.settings,
+      extensions: this.getExtensions(),
+    };
+    this.emitSettingsUpdated();
+    return { saved: true };
+  }
+
+  clearProviderSecret(params: ClearProviderSecretParams): ClearProviderSecretResponse {
+    const providerId = params.providerId.trim();
+    const key = params.key.trim();
+    this.providerSecrets.delete(`${providerId}:${key}`);
+    this.settings = {
+      ...this.settings,
+      extensions: this.getExtensions(),
+    };
+    this.emitSettingsUpdated();
+    return { saved: false };
+  }
+
+  testFileSearchBackend(): FileSearchTestDto {
+    const ext = this.getExtensions();
+    const mac = isMacPlatform();
+    if (!ext.fileSearch.enabled) {
+      return {
+        ok: false,
+        backendName: mac ? "macOS Spotlight" : "Windows Everything IPC",
+        version: null,
+        message: "File search provider is currently disabled.",
+        latencyMs: null,
+      };
+    }
+    if (mac) {
+      return {
+        ok: true,
+        backendName: "macOS Spotlight (mdfind)",
+        version: "Spotlight",
+        message: "Spotlight index responded cleanly in 11 ms.",
+        latencyMs: 11,
+      };
+    }
+    const inst = ext.fileSearch.everythingInstance || "1.5a";
+    return {
+      ok: true,
+      backendName: "Everything IPC",
+      version: `v1.5 pipe (${inst})`,
+      message: `Connected to Everything IPC instance "${inst}" in 4 ms.`,
+      latencyMs: 4,
+    };
+  }
+
+  refreshCurrencyRates(): CurrencyRatesRefreshDto {
+    return {
+      ok: true,
+      source: "open.er-api.com",
+      currencyCount: Object.keys(BASELINE_USD_RATES).length - 1,
+      updatedAtMs: Date.now(),
+      message: "Refreshed 12 reference currencies (12h local SQLite TTL).",
+    };
+  }
+
   togglePinClip(params: TogglePinClipParams): TogglePinClipResponse {
     const clip = this.clips.find((c) => c.id === params.id);
     if (!clip) {
@@ -1215,6 +3251,13 @@ class MockPalexBackend {
     const cleanedDeviceId = params.settings.deviceId.trim() || this.settings.deviceId;
     const nextMode: SyncMode =
       params.settings.syncMode === "lan_p2p" ? "lan_p2p" : "relay";
+    const normalizedExt = normalizeExtensionsSettings(
+      params.settings.extensions ?? this.settings.extensions,
+      {
+        hasOpenaiKey: this.providerSecrets.has("translator:openai_api_key"),
+        hasDeeplKey: this.providerSecrets.has("translator:deepl_api_key"),
+      },
+    );
     this.settings = {
       ...params.settings,
       syncMode: nextMode,
@@ -1231,6 +3274,7 @@ class MockPalexBackend {
       lanDiscoveryEnabled: Boolean(params.settings.lanDiscoveryEnabled),
       lanPeers: cleanedLanPeers,
       hasLanSecret: this.lanSecret !== null,
+      extensions: normalizedExt,
     };
     persistSettings(this.settings);
     this.emitSettingsUpdated();
