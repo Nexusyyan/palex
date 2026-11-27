@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { SegmentedControl } from "../components/SegmentedControl";
 import zhCnMessages from "../locales/zh-CN.json";
 import { mockBackend } from "../lib/mockBackend";
 
@@ -295,5 +296,126 @@ describe("Palex Extensible Providers & Detail Pane UI", () => {
     expect(
       screen.getByText(zhCnMessages.settings.extensionsFields.externalPluginsTitle),
     ).toBeInTheDocument();
+  });
+
+  it("keeps the Pinned tab badge stable while searching or scoped and trims redundant footer hints for secondary actions", async () => {
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+
+    await screen.findByRole("listbox");
+    const pinnedTab = screen.getByRole("tab", { name: /Pinned/i });
+    await waitFor(() => {
+      expect(pinnedTab).toHaveTextContent("Pinned2");
+    });
+
+    const footer = container.querySelector(".palex-footer") as HTMLElement;
+    expect(footer).not.toBeNull();
+    expect(footer.querySelector(".palex-footer-counts")).not.toBeNull();
+
+    // Scoped shell search keeps Pinned count at 2 and suppresses counts + Esc Dismiss while showing Shift+Enter secondary action
+    const input = screen.getByRole("combobox");
+    await user.type(input, "> git status");
+    await screen.findByTestId("palex-scope-pill");
+
+    await waitFor(() => {
+      expect(pinnedTab).toHaveTextContent("Pinned2");
+      expect(footer.querySelector(".palex-footer-counts")).toBeNull();
+      expect(within(footer).getByText("Shift+Enter")).toBeInTheDocument();
+      expect(within(footer).queryByText("Dismiss")).not.toBeInTheDocument();
+      expect(within(footer).getByRole("button", { name: "Settings" })).toBeInTheDocument();
+    });
+
+    // Clearing scope restores counts and Esc Dismiss while preserving Pinned count
+    await user.click(screen.getByRole("button", { name: "Clear search" }));
+    await waitFor(() => {
+      expect(pinnedTab).toHaveTextContent("Pinned2");
+      expect(footer.querySelector(".palex-footer-counts")).not.toBeNull();
+      expect(within(footer).getByText("Dismiss")).toBeInTheDocument();
+    });
+
+    // Switching to Apps tab keeps Pinned count stable instead of dropping to 0
+    await user.click(screen.getByRole("tab", { name: /Apps/i }));
+    await waitFor(() => {
+      expect(pinnedTab).toHaveTextContent("Pinned2");
+    });
+  });
+
+  it("measures active option bounds dynamically in SegmentedControl for variable-width labels", () => {
+    const onChange = vi.fn();
+    const { container, rerender } = render(
+      <SegmentedControl
+        ariaLabel="Translation Backend"
+        value="openai_compatible"
+        onChange={onChange}
+        options={[
+          { value: "free", label: "Free" },
+          { value: "openai_compatible", label: "OpenAI-Compatible" },
+          { value: "deepl", label: "DeepL" },
+        ]}
+      />,
+    );
+
+    const group = container.querySelector(".palex-segmented") as HTMLDivElement;
+    const buttons = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(".palex-segmented-option"),
+    );
+    expect(buttons).toHaveLength(3);
+
+    Object.defineProperty(group, "clientLeft", { configurable: true, value: 1 });
+    vi.spyOn(group, "getBoundingClientRect").mockReturnValue({
+      x: 20,
+      y: 0,
+      left: 20,
+      top: 0,
+      right: 348,
+      bottom: 36,
+      width: 328,
+      height: 36,
+      toJSON: () => ({}),
+    });
+
+    const mockRects = [
+      { left: 24, width: 91 },
+      { left: 115, width: 143 },
+      { left: 258, width: 90 },
+    ];
+    buttons.forEach((btn, idx) => {
+      vi.spyOn(btn, "getBoundingClientRect").mockReturnValue({
+        x: mockRects[idx].left,
+        y: 3,
+        left: mockRects[idx].left,
+        top: 3,
+        right: mockRects[idx].left + mockRects[idx].width,
+        bottom: 31,
+        width: mockRects[idx].width,
+        height: 28,
+        toJSON: () => ({}),
+      });
+    });
+
+    // Trigger measurement on resize and verify thumb matches middle 143px button
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+
+    const thumb = container.querySelector(".palex-segmented-thumb") as HTMLSpanElement;
+    expect(thumb.style.width).toBe("143px");
+    expect(thumb.style.transform).toBe("translateX(94px)");
+
+    // Switching value to "deepl" re-measures to third button bounds
+    rerender(
+      <SegmentedControl
+        ariaLabel="Translation Backend"
+        value="deepl"
+        onChange={onChange}
+        options={[
+          { value: "free", label: "Free" },
+          { value: "openai_compatible", label: "OpenAI-Compatible" },
+          { value: "deepl", label: "DeepL" },
+        ]}
+      />,
+    );
+    expect(thumb.style.width).toBe("90px");
+    expect(thumb.style.transform).toBe("translateX(237px)");
   });
 });
