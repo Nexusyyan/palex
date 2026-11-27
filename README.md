@@ -2,7 +2,7 @@
 
 # Palex
 
-Low-memory cross-platform command palette launcher and cross-device clipboard sync utility for macOS, Windows, and iOS Shortcuts.
+Low-memory cross-platform command palette launcher, extensible everyday provider hub, and cross-device clipboard sync utility for macOS, Windows, and iOS Shortcuts.
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [Design System](./DESIGN.md)
 
@@ -46,10 +46,24 @@ Get-Content .\SHA256SUMS.txt
 
 ## Key Features
 
-- **Instant Local Launcher, Calculator & 64px Icon Cache**
-  - Single Rust workspace with zero JVM and zero persistent Node/Python plugin hosts.
-  - Sub-millisecond fuzzy search powered by `nucleo-matcher` with frecency ranking, built-in system commands, and an inline math expression evaluator.
-  - Pure-Rust `.icns`/PNG downscaling caches bounded `<= 64px` icons on disk (up to 512 entries / 16 MiB) without holding raw uncompressed bitmaps in RAM.
+- **Instant Local Launcher, Progressive Provider Hub & 64px Icon Cache**
+  - Unified 10-crate Rust workspace with zero JVM, zero persistent Node/Python plugin hosts, and zero in-RAM full-disk file indexes.
+  - Two-phase progressive search: local providers return in sub-millisecond time while async providers stream updates via `palex://search-patch` with monotonic `queryId` cancellation and scoped trigger pills (`f `, `tr `, `> `, `ssh `, etc.).
+  - Fuzzy ranking powered by `nucleo-matcher` with frecency scoring, unified right-hand detail previews (`PaletteDetailPane`), and bounded `<= 64px` disk icon caching (up to 512 entries / 16 MiB) for apps and file extensions.
+- **Tier 1 Built-in Everyday Providers (`palex-files` & `palex-tools`)**
+  - **Cross-Platform File Search (`f ` / `file ` + optional ambient)**:
+    - **Windows**: Native voidtools Everything 1.5 (`Named Pipe`) and Everything 1.4 (`WM_COPYDATA`) IPC via pure-Rust `everything-ipc`, with automatic bounded shallow-folder fallback when Everything is not running.
+    - **macOS**: Asynchronous Spotlight (`mdfind`) queries with instant child-process cancellation on new keystrokes.
+    - Multi-action support (`Enter` Open, `Shift+Enter` Reveal in Finder/Explorer, `Cmd/Ctrl+C` Copy Path, `Alt+Enter` Open in Terminal) and rich file metadata previews.
+  - **Smart Eval**: Unified instant evaluator for Arithmetic, offline-first Currency Conversion (bundled 30+ currency baseline + stale-while-revalidate 12h SQLite `KvCache`), Unit Conversion (data, length, weight, temperature, CSS), Timestamp/Timezone lookups, Radix (`0x` / `0b` / `0o`), and Color Swatch previews (`#hex`, `rgb()`, `hsl()`).
+  - **Web Quicklinks**: Customizable `{query}` URL templates (`g`, `gh`, `ddg`, `wiki`, `mdn`, `crates`, `yt`, plus user-defined entries in **Settings -> Extensions**) with URL encoding and frecency ranking.
+  - **Quick Shell & SSH Config (`> ` / `$ `, `ssh `)**: Strictly `OnSubmitOnly` (typing never executes shell commands), automatic destructive command classifier with inline two-step confirmation guard (`rm -rf`, `mkfs`, `dd`, pipe-to-shell, etc.), bounded inline streaming stdout/stderr output (`Shift+Enter` to run in an external terminal), and mtime-cached `~/.ssh/config` host launcher.
+  - **Dual-Mode Translator (`tr ` / `fy `)**: Privacy-first explicit prefix trigger (`ambient = false` by default so local queries never leave your machine unintentionally). Supports keyless MyMemory Free out of the box, plus Settings-configurable OpenAI-compatible endpoints (including local Ollama) and DeepL Free/Pro with OS Keychain API keys and 7-day SQLite memoization.
+  - **System Actions**: Lock Screen, Sleep, Empty Trash / Recycle Bin (two-step destructive confirmation), Toggle OS Dark Mode, Copy Local LAN IP (zero external packets), and Restart Finder / Explorer.
+  - **Dev & Text Utilities**: 100% offline `uuid` (v4/v7), `b64`, `url`, `jwt` (header/payload + `exp` inspection), `sha256`, `json` formatter/minifier, and concealed CSPRNG `pw` (copied directly to the clipboard with `record_history = false` so generated passwords never enter clipboard history or sync). Supports inline arguments or automatic fallback to the latest clipboard text.
+- **Tier 2 External Process Plugins (`palex-plugins`)**
+  - Discovers `<data_dir>/plugins/<id>/manifest.json` at depth 1 (up to 64 plugins, strict relative-entry path containment, `apiVersion: 1`) with **zero startup subprocesses**.
+  - Communicates over NDJSON JSON-RPC 2.0 stdio (`initialize`, `query`, `cancel`, `execute`, `shutdown`) with lazy on-demand spawning, configurable idle TTL auto-reaping (`0 MB` / `0 wakeups` at rest), 3-failure circuit breaker, and declarative `settingsSchema` inputs rendered automatically in **Settings -> Extensions**.
 - **Low-Power, Privacy-Aware Clipboard Engine**
   - Calm background capture (`750 ms` O(1) OS change-token polling, `< 1.5` idle wakeups/s) with explicit `objc2::rc::autoreleasepool` scoping around macOS FFI calls.
   - Strictly honors OS concealed and transient markers (`org.nspasteboard.ConcealedType`, `org.nspasteboard.TransientType`, `CanIncludeInClipboardHistory`, `ExcludeClipboardContentFromMonitorProcessing`) plus a customizable password-manager denylist before storing or syncing.
@@ -57,9 +71,53 @@ Get-Content .\SHA256SUMS.txt
 - **Dual-Mode Cross-Device Sync: Private Relay & Encrypted LAN P2P**
   - **Private Relay Mode**: Connects over WebSocket + HTTP to a self-hosted `palex-relay` behind your private mesh VPN and TLS, with monotonic `last_seq` offline catch-up, lazy image blob fetching, and clean REST compatibility for iOS Shortcuts.
   - **Encrypted LAN P2P Mode**: Zero-server peer sync over local networks using a 2-roundtrip HKDF-SHA256 + HMAC-SHA256 mutual authentication handshake, ChaCha20-Poly1305 AEAD encrypted TCP framing (default port `48787`), low-power UDP multicast group-fingerprint discovery (`239.255.77.88:48788`, never broadcasting raw secrets), manual `host:port` peers, and lazy chunked image transfers with incremental SHA-256 verification.
-  - **OS Keychain Secret Isolation**: Relay Bearer tokens and LAN pairing keys are stored independently in macOS Keychain or Windows Credential Manager (`keyring`), never written to `settings.json`, and preserved seamlessly when switching modes live.
-- **Warm Paper Studio Dual-Theme UI**
+  - **OS Keychain Secret Isolation**: Relay Bearer tokens, LAN pairing keys, and provider/translator API keys are stored independently in macOS Keychain or Windows Credential Manager (`keyring`), never written to `settings.json`, and preserved seamlessly when switching modes live.
+- **Native OS Integration & Warm Paper Studio Dual-Theme UI**
+  - Real OS **Launch at Login** support: atomically manages `~/Library/LaunchAgents/io.github.nexusyyan.palex.plist` on macOS and `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows (automatically isolated as a no-op when `PALEX_DATA_DIR` is set).
   - Locked to `04-notion-arc-warm` (`DESIGN.md`) with warm parchment Light and warm charcoal Dark themes, 9 calibrated pastel tag pairs, bilingual `EN / 简体中文` interface, and a lazily spawned Settings window hard-destroyed on close to reclaim WebView memory.
+
+---
+
+## Quick Scopes & Triggers
+
+| Trigger / Syntax | Provider | Example | Notes |
+| --- | --- | --- | --- |
+| `f <query>` / `file <query>` | File Search | `f quarterly` | Everything 1.5/1.4 IPC (Windows) or Spotlight (macOS); optional ambient search |
+| *(inline intent)* | Smart Eval | `100 usd to cny`, `256 MiB to MB`, `now`, `#cf4529` | Instant highlight card; currency uses offline baseline + 12h SWR cache |
+| `g` / `gh` / `mdn` / `crates` ... | Web Quicklinks | `gh tauri v2` | Configurable `{query}` templates in **Settings -> Extensions** |
+| `> <cmd>` / `$ <cmd>` | Quick Shell | `> git status` | `OnSubmitOnly`; two-step confirm for destructive commands; inline streaming |
+| `ssh <alias>` | SSH Config | `ssh prod` | Parses `~/.ssh/config` (mtime-cached); launches external terminal |
+| `tr <text>` / `fy <text>` | Translator | `tr ->ja hello world` | Explicit prefix only (`ambient = false`); Free / OpenAI-compatible / DeepL |
+| `uuid`, `b64`, `url`, `jwt`, `sha256`, `json`, `pw` | Dev & Text Utils | `jwt`, `pw 24` | 100% offline; falls back to clipboard; `pw` copies concealed (`record_history = false`) |
+
+---
+
+## External Plugins (Tier 2)
+
+Drop a folder containing `manifest.json` and an executable entry script/binary under `<data_dir>/plugins/<id>/`, then click **Reload** in **Settings -> Extensions**:
+
+```json
+{
+  "id": "demo-ext",
+  "name": "Demo Plugin",
+  "description": "Lazy-spawned stdio JSON-RPC helper",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "entry": "./plugin.py",
+  "args": ["--stdio"],
+  "platforms": ["macos", "windows"],
+  "triggers": [{ "prefix": ["demo"] }],
+  "policy": { "debounced": { "ms": 150 } },
+  "timeoutMs": 1500,
+  "idleTimeoutMs": 30000,
+  "permissions": [],
+  "settingsSchema": [
+    { "key": "mode", "label": "Mode", "kind": "string", "defaultValue": "fast" }
+  ]
+}
+```
+
+Plugins stay completely unloaded at startup, spawn lazily on the first matching query, exchange newline-delimited JSON-RPC 2.0 messages (`initialize`, `query`, `cancel`, `execute`, `shutdown`) over `stdin`/`stdout`, and are automatically reaped after `idleTimeoutMs` of inactivity.
 
 ---
 
@@ -75,13 +133,17 @@ palex/
 │   └── social-preview.png      # 1280x640 raster preview for GitHub & README
 ├── crates/
 │   ├── palex-protocol/         # Shared wire types (ClipItem), validation, EchoGuard
-│   ├── palex-core/             # Launcher engine, nucleo fuzzy ranking, calculator, 64px icon cache
+│   ├── palex-plugin-api/       # SearchProvider/HostContext traits, DetailView/HostEffect DTOs, KvCache, RPC schemas
+│   ├── palex-plugins/          # Tier 2 manifest discovery, lazy-spawn stdio JSON-RPC runtime, idle reaper
+│   ├── palex-core/             # Launcher engine, nucleo fuzzy ranking, OS open/reveal/terminal, 64px icon cache
+│   ├── palex-files/            # Native file search (Win Everything 1.4/1.5 IPC + fallback, macOS Spotlight)
+│   ├── palex-tools/            # SmartEval, Quicklinks, QuickShell+SSH, Translator, SystemActions, DevUtils
 │   ├── palex-clipboard/        # OS clipboard watcher, privacy filter, SQLite WAL, blob/thumb LRU
 │   ├── palex-sync/             # Relay WebSocket client + encrypted LAN P2P discovery & transport
 │   └── palex-relay/            # Standalone axum + SQLite private relay server binary
-├── src-tauri/                  # Tauri v2 desktop host, tray, hotkey, Keychain, Portable Mode
-├── src/                        # React + TypeScript UI, tokens.css, EN/zh-CN locales
-├── Cargo.toml                  # Unified root Cargo workspace
+├── src-tauri/                  # Tauri v2 host, ProviderHub, autostart, Keychain, tray, hotkey, Portable Mode
+├── src/                        # React + TypeScript UI, PaletteDetailPane, Extensions settings, tokens.css, EN/zh-CN
+├── Cargo.toml                  # Unified root Cargo workspace (10 crates)
 ├── DESIGN.md                   # Canonical dual-theme UI specification
 └── package.json                # Frontend scripts & Tauri CLI
 ```
@@ -136,7 +198,7 @@ Pushing a SemVer tag (for example `git tag v0.1.0 && git push origin v0.1.0`) or
 
 ## Self-Hosting `palex-relay`
 
-`palex-relay` is designed to run behind a reverse proxy (Caddy/Nginx) with TLS on a private mesh network (such as NetBird or WireGuard). Copy `.env.example` and provide a strong random Bearer token — the server refuses to start with a missing, whitespace, or placeholder token.
+`palex-relay` is designed to run behind a reverse proxy (Caddy/Nginx) with TLS on a private mesh network (such as NetBird or WireGuard). Copy `.env.example` and provide a strong random Bearer token -- the server refuses to start with a missing, whitespace, or placeholder token.
 
 | Environment Variable | Default | Description |
 | --- | --- | --- |
