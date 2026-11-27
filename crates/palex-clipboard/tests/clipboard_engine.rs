@@ -1,0 +1,744 @@
+//! Comprehensive integration tests for `palex-clipboard`.
+
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use image::{ImageFormat, Rgba, RgbaImage};
+use palex_clipboard::{
+    BlobStore, CaptureOutcome, ClipListOrder, ClipListQuery, ClipboardBackend, ClipboardConfig,
+    ClipboardError, ClipboardService, ClipboardStore, ClipboardWatcher, DEFAULT_DENYLIST_APPS,
+    DEFAULT_ECHO_WINDOW_MS, DEFAULT_POLL_INTERVAL, DEFAULT_THUMB_LRU_MAX_BYTES,
+    MAX_THUMB_ENCODED_BYTES, MemoryClipboardBackend, NewClipItem, PrivacyDecision, PrivacyPolicy,
+    StoredClipItem, THUMB_MAX_EDGE_PX, ThumbnailLruCache, build_preview_text, is_concealed_marker,
+    sha256_hex, truncate_utf8_bytes,
+};
+use palex_protocol::{
+    ClipKind, DevicePlatform, MACOS_CONCEALED_MARKERS, MAX_BLOB_BYTES, MAX_INLINE_TEXT_BYTES,
+    MAX_INLINE_THUMB_BYTES, WINDOWS_CONCEALED_FORMATS,
+};
+use tempfile::TempDir;
+
+fn encode_gradient_image(width: u32, height: u32, format: ImageFormat) -> Vec<u8> {
+    let mut img = RgbaImage::new(width, height);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        let r = ((x * 255) / width.max(1)) as u8;
+        let g = ((y * 255) / height.max(1)) as u8;
+        let b = (((x + y) * 127) / (width + height).max(1)) as u8;
+        *pixel = Rgba([r, g, b, 255]);
+    }
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut out), format)
+        .expect("encode synthetic image");
+    out
+}
+
+fn encode_noisy_png(width: u32, height: u32) -> Vec<u8> {
+    let mut img = RgbaImage::new(width, height);
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for pixel in img.pixels_mut() {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let r = (state >> 56) as u8;
+        let g = (state >> 48) as u8;
+        let b = (state >> 40) as u8;
+        *pixel = Rgba([r, g, b, 255]);
+    }
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+        .expect("encode noisy png");
+    out
+}
+
+fn sample_text_new_item(text: &str, now_ms: i64, pinned: bool) -> NewClipItem {
+    NewClipItem {
+        id: None,
+        kind: ClipKind::Text,
+        mime: "text/plain".to_string(),
+        sha256: sha256_hex(text.as_bytes()),
+        byte_size: text.len() as u64,
+        preview_text: build_preview_text(text, 200),
+        inline_text: Some(text.to_string()),
+        thumb_b64: None,
+        blob_path: None,
+        image_width: None,
+        image_height: None,
+        origin_device_id: "mac-test".to_string(),
+        origin_platform: DevicePlatform::Macos,
+        source_app: Some("Notes".to_string()),
+        now_ms,
+        pinned,
+    }
+}
+
+#[test]
+fn privacy_policy_blocks_os_concealed_markers_and_default_password_managers() {
+    for marker in MACOS_CONCEALED_MARKERS {
+        assert!(is_concealed_marker(marker), "expected macOS marker {marker}");
+    }
+    for marker in WINDOWS_CONCEALED_FORMATS {
+        assert!(
+            is_concealed_marker(marker),
+            "expected Windows format {marker}"
+        );
+    }
+    assert!(is_concealed_marker("ORG.NSPASTEBOARD.CONCEALEDTYPE"));
+    assert!(!is_concealed_marker("public.utf8-plain-text"));
+    assert!(!is_concealed_marker(""));
+
+    let mut policy = PrivacyPolicy::new();
+    assert!(policy.has_concealed_marker(["public.utf8-plain-text", "org.nspasteboard.TransientType"]));
+    assert!(!policy.has_concealed_marker(["public.utf8-plain-text", "public.png"]));
+
+    // Every default denylist entry must match exact and case-insensitive substring forms.
+    for entry in DEFAULT_DENYLIST_APPS {
+        assert!(policy.is_app_denied(entry), "default denied: {entry}");
+        assert!(
+            policy.is_app_denied(&entry.to_ascii_lowercase()),
+            "lowercase denied: {entry}"
+        );
+    }
+    assert!(policy.is_app_denied("1Password 8"));
+    assert!(policy.is_app_denied("com.1password.1password"));
+    assert!(policy.is_app_denied("Bitwarden Desktop"));
+    assert!(policy.is_app_denied("org.keepassxc.keepassxc"));
+    assert!(policy.is_app_denied("com.apple.keychainaccess"));
+    assert!(!policy.is_app_denied("Safari"));
+    assert!(!policy.is_app_denied("com.apple.Safari"));
+    assert!(!policy.is_app_denied(""));
+
+    // User-configurable additional denylist keeps defaults active.
+    policy.set_denylist(["VaultApp", "com.corp.secretclient"]);
+    assert!(policy.is_app_denied("VaultApp Helper"));
+    assert!(policy.is_app_denied("com.corp.secretclient.agent"));
+    assert!(policy.is_app_denied("1Password"));
+
+    // Replace denylist allows full settings override; restore_defaults resets.
+    policy.replace_denylist(["OnlyThisApp"]);
+    assert!(policy.is_app_denied("OnlyThisApp"));
+    assert!(!policy.is_app_denied("1Password"));
+    policy.restore_defaults();
+    assert!(policy.is_app_denied("1Password"));
+    assert!(!policy.is_app_denied("OnlyThisApp"));
+
+    let decision = policy.inspect(
+        &["public.utf8-plain-text".to_string()],
+        Some("1Password 8"),
+        Some("com.1password.1password"),
+    );
+    assert!(matches!(decision, PrivacyDecision::BlockedDeniedApp(_)));
+}
+
+#[test]
+fn blob_store_persists_dedups_generates_bounded_thumbnails_and_transcodes_tiff() {
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+
+    let dir = TempDir::new().expect("tempdir");
+    let store = BlobStore::open(dir.path()).expect("open blob store");
+
+    // 1. Large 1000x500 PNG image -> thumbnail longest edge <= 256px and <= 16 KB.
+    let png = encode_gradient_image(1000, 500, ImageFormat::Png);
+    let asset = store
+        .store_image_bytes(&png, Some("image/png"))
+        .expect("store png");
+    assert_eq!(asset.width, 1000);
+    assert_eq!(asset.height, 500);
+    assert_eq!(asset.mime, "image/png");
+    assert!(asset.blob_path.starts_with(store.blobs_dir()));
+    assert!(asset.blob_path.is_file());
+    assert!(asset.thumb_path.starts_with(store.thumbs_dir()));
+    assert!(asset.thumb_path.is_file());
+    assert!(asset.thumb_bytes_len <= MAX_THUMB_ENCODED_BYTES);
+    assert!(asset.thumb_data_url.starts_with("data:image/"));
+
+    let cached_thumb = store
+        .read_thumbnail(&asset.sha256)
+        .expect("read thumb")
+        .expect("thumb present");
+    let decoded_thumb = image::load_from_memory(&cached_thumb.bytes).expect("decode thumb");
+    assert!(decoded_thumb.width() <= THUMB_MAX_EDGE_PX);
+    assert!(decoded_thumb.height() <= THUMB_MAX_EDGE_PX);
+    assert_eq!(decoded_thumb.width(), 256);
+    assert_eq!(decoded_thumb.height(), 128);
+
+    // 2. Identical image deduplicates cleanly to the same content-addressed path.
+    let asset_dup = store
+        .store_image_bytes(&png, Some("image/png"))
+        .expect("store dup png");
+    assert_eq!(asset_dup.sha256, asset.sha256);
+    assert_eq!(asset_dup.blob_path, asset.blob_path);
+
+    // 3. High-entropy noisy image must STILL stay <= 16 KB inline thumbnail cap and validate for sync.
+    let noisy = encode_noisy_png(640, 480);
+    let noisy_asset = store
+        .store_image_bytes(&noisy, Some("image/png"))
+        .expect("store noisy png");
+    assert!(
+        noisy_asset.thumb_bytes_len <= MAX_INLINE_THUMB_BYTES,
+        "noisy thumbnail {} exceeded {}",
+        noisy_asset.thumb_bytes_len,
+        MAX_INLINE_THUMB_BYTES
+    );
+    let noisy_stored = StoredClipItem {
+        id: "noisy-1".to_string(),
+        kind: ClipKind::Image,
+        mime: noisy_asset.mime.clone(),
+        sha256: noisy_asset.sha256.clone(),
+        byte_size: noisy_asset.byte_size,
+        preview_text: "Image 640x480".to_string(),
+        inline_text: None,
+        thumb_b64: Some(noisy_asset.thumb_data_url.clone()),
+        blob_path: Some(noisy_asset.blob_path.to_string_lossy().into_owned()),
+        image_width: Some(noisy_asset.width),
+        image_height: Some(noisy_asset.height),
+        origin_device_id: "mac-test".to_string(),
+        origin_platform: DevicePlatform::Macos,
+        source_app: None,
+        created_at_ms: 1_000,
+        last_used_at_ms: 1_000,
+        pinned: false,
+    };
+    assert!(noisy_stored.to_protocol_item(1, 999_999).is_ok());
+
+    // 4. TIFF input (macOS pasteboard fallback) transcodes cleanly to canonical PNG blob.
+    let tiff = encode_gradient_image(320, 200, ImageFormat::Tiff);
+    let tiff_asset = store
+        .store_image_bytes(&tiff, Some("image/tiff"))
+        .expect("store tiff");
+    assert_eq!(tiff_asset.mime, "image/png");
+    assert_eq!(
+        tiff_asset.blob_path.extension().and_then(|s| s.to_str()),
+        Some("png")
+    );
+    assert_eq!(tiff_asset.width, 320);
+    assert_eq!(tiff_asset.height, 200);
+}
+
+#[test]
+fn blob_store_enforces_max_blob_size_cap() {
+    let dir = TempDir::new().expect("tempdir");
+    // Verify default protocol cap constant is 20 MB.
+    assert_eq!(MAX_BLOB_BYTES, 20 * 1024 * 1024);
+
+    // Use a tight custom limit to verify BlobTooLarge enforcement quickly without 20 MB test allocs.
+    let limited = BlobStore::with_limits(dir.path(), 256, 4096).expect("open limited store");
+    let png = encode_gradient_image(128, 128, ImageFormat::Png);
+    assert!(png.len() > 256);
+    let err = limited
+        .store_image_bytes(&png, Some("image/png"))
+        .expect_err("oversized blob must fail");
+    assert!(matches!(err, ClipboardError::BlobTooLarge { .. }));
+}
+
+#[test]
+fn thumbnail_lru_enforces_16mb_byte_cap_and_evicts_least_recently_used() {
+    // Small exact-order LRU test.
+    let mut small = ThumbnailLruCache::new(100);
+    small.insert("k1", vec![1u8; 40], "image/webp");
+    small.insert("k2", vec![2u8; 40], "image/webp");
+    assert_eq!(small.current_bytes(), 80);
+
+    // Promote k1 so k2 becomes the least-recently-used key.
+    assert!(small.get("k1").is_some());
+    small.insert("k3", vec![3u8; 40], "image/webp");
+    assert!(small.current_bytes() <= 100);
+    assert!(small.contains("k1"));
+    assert!(!small.contains("k2"));
+    assert!(small.contains("k3"));
+
+    // Oversized single entry (> max_bytes) is rejected and never violates cap.
+    small.insert("huge", vec![9u8; 101], "image/webp");
+    assert!(!small.contains("huge"));
+    assert!(small.current_bytes() <= 100);
+
+    // Full 16 MB hard-cap stress test: insert 2,000 x 10 KB (~20 MB total).
+    let mut cache_16mb = ThumbnailLruCache::new(DEFAULT_THUMB_LRU_MAX_BYTES);
+    assert_eq!(cache_16mb.max_bytes(), 16 * 1024 * 1024);
+    let chunk_size = 10 * 1024;
+    for i in 0..2_000usize {
+        cache_16mb.insert(format!("sha-{i:04}"), vec![0xAB; chunk_size], "image/webp");
+        assert!(
+            cache_16mb.current_bytes() <= DEFAULT_THUMB_LRU_MAX_BYTES,
+            "cache exceeded 16 MB cap at item {i}: {}",
+            cache_16mb.current_bytes()
+        );
+    }
+    assert!(!cache_16mb.contains("sha-0000"), "oldest entry must be evicted");
+    assert!(cache_16mb.contains("sha-1999"), "newest entry must stay cached");
+    assert!(cache_16mb.len() <= DEFAULT_THUMB_LRU_MAX_BYTES / chunk_size);
+
+    // Verify BlobStore evicts thumbnails from RAM under a tight byte cap and reloads from disk on miss.
+    let dir = TempDir::new().expect("tempdir");
+    let tight_store = BlobStore::with_limits(dir.path(), MAX_BLOB_BYTES, 1_500).expect("open tight store");
+    let a1 = tight_store
+        .store_image_bytes(&encode_gradient_image(120, 90, ImageFormat::Png), Some("image/png"))
+        .expect("img 1");
+    let a2 = tight_store
+        .store_image_bytes(&encode_gradient_image(140, 90, ImageFormat::Png), Some("image/png"))
+        .expect("img 2");
+    let a3 = tight_store
+        .store_image_bytes(&encode_gradient_image(160, 90, ImageFormat::Png), Some("image/png"))
+        .expect("img 3");
+    assert!(tight_store.thumb_cache_bytes().expect("cache bytes") <= 1_500);
+    // Even after LRU eviction from memory, disk thumbnail fallback succeeds for all stored images.
+    for sha in [&a1.sha256, &a2.sha256, &a3.sha256] {
+        assert!(
+            tight_store.read_thumbnail(sha).expect("disk fallback").is_some(),
+            "thumbnail {sha} must reload from disk"
+        );
+    }
+    assert!(tight_store.thumb_cache_bytes().expect("cache bytes") <= 1_500);
+}
+
+#[test]
+fn blob_store_garbage_collects_unreferenced_blobs_and_thumbs() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = BlobStore::open(dir.path()).expect("open blob store");
+
+    let img_a = encode_gradient_image(120, 90, ImageFormat::Png);
+    let img_b = encode_gradient_image(160, 110, ImageFormat::Png);
+    let asset_a = store.store_image_bytes(&img_a, Some("image/png")).expect("a");
+    let asset_b = store.store_image_bytes(&img_b, Some("image/png")).expect("b");
+
+    let mut keep_paths = std::collections::HashSet::new();
+    keep_paths.insert(asset_a.blob_path.clone());
+    let mut keep_hashes = std::collections::HashSet::new();
+    keep_hashes.insert(asset_a.sha256.clone());
+
+    let report = store
+        .garbage_collect(&keep_paths, &keep_hashes)
+        .expect("gc");
+    assert_eq!(report.removed_blobs, 1);
+    assert_eq!(report.removed_thumbs, 1);
+    assert!(report.reclaimed_bytes > 0);
+    assert!(asset_a.blob_path.exists());
+    assert!(asset_a.thumb_path.exists());
+    assert!(!asset_b.blob_path.exists());
+    assert!(!asset_b.thumb_path.exists());
+}
+
+#[test]
+fn sqlite_store_wal_dedup_pin_filter_delete_prune_and_protocol_conversion() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("clipboard.db");
+    let mut store = ClipboardStore::open(&db_path).expect("open sqlite store");
+    assert_eq!(
+        store.journal_mode().expect("journal mode").to_ascii_lowercase(),
+        "wal"
+    );
+
+    // Insert three text items.
+    let item1 = store
+        .insert_or_bump(sample_text_new_item("first snippet 100%", 1_000, false))
+        .expect("insert 1");
+    let item2 = store
+        .insert_or_bump(sample_text_new_item("second rust snippet", 2_000, false))
+        .expect("insert 2");
+    let item3 = store
+        .insert_or_bump(sample_text_new_item("third item", 3_000, false))
+        .expect("insert 3");
+    assert_eq!(store.count().expect("count"), 3);
+
+    // Deduplicate item1 with newer timestamp -> bumps to top, keeps ID, does not duplicate.
+    let (bumped, was_dup) = store
+        .insert_or_bump_with_status(sample_text_new_item("first snippet 100%", 4_000, false))
+        .expect("bump 1");
+    assert!(was_dup);
+    assert_eq!(bumped.id, item1.id);
+    assert_eq!(bumped.created_at_ms, 1_000);
+    assert_eq!(bumped.last_used_at_ms, 4_000);
+    assert_eq!(store.count().expect("count"), 3);
+
+    let ordered = store.list(&ClipListQuery::default()).expect("list all");
+    assert_eq!(ordered[0].id, item1.id);
+    assert_eq!(ordered[1].id, item3.id);
+    assert_eq!(ordered[2].id, item2.id);
+
+    // Toggle pin on item2 -> moves ahead of unpinned in PinnedFirst, stays chronological in Chronological.
+    let pinned2 = store
+        .toggle_pin(&item2.id)
+        .expect("toggle pin")
+        .expect("exists");
+    assert!(pinned2.pinned);
+
+    let pinned_first = store
+        .list(&ClipListQuery {
+            order: ClipListOrder::PinnedFirst,
+            ..Default::default()
+        })
+        .expect("pinned first");
+    assert_eq!(pinned_first[0].id, item2.id);
+
+    let chrono = store
+        .list(&ClipListQuery {
+            order: ClipListOrder::Chronological,
+            ..Default::default()
+        })
+        .expect("chronological");
+    assert_eq!(chrono[0].id, item1.id);
+
+    // Pinned-only filter + literal `%` substring search.
+    let only_pinned = store
+        .list(&ClipListQuery {
+            pinned_only: true,
+            ..Default::default()
+        })
+        .expect("pinned only");
+    assert_eq!(only_pinned.len(), 1);
+    assert_eq!(only_pinned[0].id, item2.id);
+
+    let literal_pct = store
+        .list(&ClipListQuery {
+            query: Some("100%".to_string()),
+            ..Default::default()
+        })
+        .expect("like escaped");
+    assert_eq!(literal_pct.len(), 1);
+    assert_eq!(literal_pct[0].id, item1.id);
+
+    // Pagination.
+    let page = store
+        .list(&ClipListQuery {
+            limit: 1,
+            offset: 1,
+            ..Default::default()
+        })
+        .expect("page");
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, item1.id);
+
+    // Add old unpinned image item and old pinned image item to verify retention never deletes pinned.
+    let old_ts = 10_000;
+    let now_ts = old_ts + 40 * 86_400_000;
+    let old_unpinned = store
+        .insert_or_bump(NewClipItem {
+            id: None,
+            kind: ClipKind::Image,
+            mime: "image/png".to_string(),
+            sha256: sha256_hex(b"old-img-unpinned"),
+            byte_size: 4096,
+            preview_text: "Image 100x100 (image/png)".to_string(),
+            inline_text: None,
+            thumb_b64: Some("data:image/webp;base64,AAAA".to_string()),
+            blob_path: Some("/tmp/fake-old-unpinned.png".to_string()),
+            image_width: Some(100),
+            image_height: Some(100),
+            origin_device_id: "mac-test".to_string(),
+            origin_platform: DevicePlatform::Macos,
+            source_app: Some("Preview".to_string()),
+            now_ms: old_ts,
+            pinned: false,
+        })
+        .expect("insert old unpinned");
+
+    let old_pinned = store
+        .insert_or_bump(NewClipItem {
+            id: None,
+            kind: ClipKind::Image,
+            mime: "image/png".to_string(),
+            sha256: sha256_hex(b"old-img-pinned"),
+            byte_size: 8192,
+            preview_text: "Image 200x200 (image/png)".to_string(),
+            inline_text: None,
+            thumb_b64: Some("data:image/webp;base64,BBBB".to_string()),
+            blob_path: Some("/tmp/fake-old-pinned.png".to_string()),
+            image_width: Some(200),
+            image_height: Some(200),
+            origin_device_id: "mac-test".to_string(),
+            origin_platform: DevicePlatform::Macos,
+            source_app: Some("Preview".to_string()),
+            now_ms: old_ts,
+            pinned: true,
+        })
+        .expect("insert old pinned");
+
+    // Add two fresh unpinned items so max_unpinned=1 also triggers count-based pruning.
+    let fresh_a = store
+        .insert_or_bump(sample_text_new_item("fresh a", now_ts - 1000, false))
+        .expect("fresh a");
+    let fresh_b = store
+        .insert_or_bump(sample_text_new_item("fresh b", now_ts, false))
+        .expect("fresh b");
+
+    let pruned = store.prune_retention(1, 30, now_ts).expect("prune");
+    assert!(pruned.removed_count >= 4);
+    assert!(
+        pruned
+            .orphaned_blob_paths
+            .contains(&"/tmp/fake-old-unpinned.png".to_string())
+    );
+    assert!(
+        !pruned
+            .orphaned_blob_paths
+            .contains(&"/tmp/fake-old-pinned.png".to_string())
+    );
+    assert!(store.get_by_id(&old_unpinned.id).expect("get").is_none());
+    assert!(store.get_by_id(&old_pinned.id).expect("get").is_some());
+    assert!(store.get_by_id(&item2.id).expect("get").is_some());
+    assert!(store.get_by_id(&fresh_a.id).expect("get").is_none());
+    assert!(store.get_by_id(&fresh_b.id).expect("get").is_some());
+
+    // Clear unpinned preserves pinned items only.
+    let cleared = store.clear_unpinned().expect("clear unpinned");
+    assert_eq!(cleared.removed_count, 1);
+    assert_eq!(store.count().expect("count"), 2);
+    assert_eq!(store.count_pinned().expect("pinned count"), 2);
+
+    // Delete pinned item explicitly and verify orphaned blob path returned.
+    let deleted = store
+        .delete(&old_pinned.id)
+        .expect("delete")
+        .expect("existed");
+    assert_eq!(
+        deleted.orphaned_blob_path.as_deref(),
+        Some("/tmp/fake-old-pinned.png")
+    );
+
+    // StoredClipItem <-> palex_protocol::ClipItem round-trip validation.
+    let proto_text = item2
+        .to_protocol_item(7, now_ts + 86_400_000)
+        .expect("valid text protocol item");
+    assert_eq!(proto_text.validate(), Ok(()));
+    let roundtrip_text =
+        StoredClipItem::from_protocol_item(&proto_text, None, None, Some("Notes".to_string()));
+    assert_eq!(roundtrip_text.sha256, item2.sha256);
+    assert_eq!(roundtrip_text.inline_text, item2.inline_text);
+
+    let proto_img = old_pinned
+        .to_protocol_item(8, now_ts + 86_400_000)
+        .expect("valid image protocol item");
+    assert_eq!(proto_img.validate(), Ok(()));
+    assert_eq!(proto_img.thumb_webp_b64.as_deref(), Some("BBBB"));
+    assert_eq!(proto_img.blob_sha256.as_deref(), Some(old_pinned.sha256.as_str()));
+    let roundtrip_img = StoredClipItem::from_protocol_item(
+        &proto_img,
+        Some("/tmp/restored.png".to_string()),
+        Some((200, 200)),
+        None,
+    );
+    assert_eq!(
+        roundtrip_img.thumb_b64.as_deref(),
+        Some("data:image/webp;base64,BBBB")
+    );
+}
+
+#[test]
+fn inline_text_truncation_respects_utf8_boundaries() {
+    let repeated = "a".repeat(MAX_INLINE_TEXT_BYTES + 128);
+    let truncated = truncate_utf8_bytes(&repeated, MAX_INLINE_TEXT_BYTES);
+    assert_eq!(truncated.len(), MAX_INLINE_TEXT_BYTES);
+
+    // Multi-byte UTF-8 sequence constructed via Unicode escapes (pure 7-bit ASCII source).
+    let multibyte = "\u{4e2d}\u{6587}".repeat(20_000);
+    let cut = truncate_utf8_bytes(&multibyte, MAX_INLINE_TEXT_BYTES);
+    assert!(cut.len() <= MAX_INLINE_TEXT_BYTES);
+    assert!(cut.is_char_boundary(cut.len()));
+}
+
+#[test]
+fn service_echo_guard_privacy_and_disk_gc_with_mock_backend() {
+    let dir = TempDir::new().expect("tempdir");
+    let backend = Arc::new(MemoryClipboardBackend::new());
+    let config = ClipboardConfig::new(dir.path(), "mac-local");
+    let service = ClipboardService::new(config, backend.clone()).expect("create service");
+
+    // 1. Initial empty clipboard poll -> Empty, then Unchanged with zero extra reads.
+    assert_eq!(service.poll_once_at(1_000).expect("poll 1"), CaptureOutcome::Empty);
+    let reads_after_first = backend.read_count();
+    assert_eq!(
+        service.poll_once_at(1_750).expect("poll 2"),
+        CaptureOutcome::Unchanged
+    );
+    assert_eq!(backend.read_count(), reads_after_first);
+
+    // 2. Concealed marker is blocked and never persisted.
+    backend.push_text(
+        "super-secret-token",
+        vec![
+            "public.utf8-plain-text".to_string(),
+            "org.nspasteboard.ConcealedType".to_string(),
+        ],
+        Some("Notes".to_string()),
+        Some("com.apple.Notes".to_string()),
+    );
+    assert!(matches!(
+        service.poll_once_at(2_000).expect("poll concealed"),
+        CaptureOutcome::IgnoredPrivacy { .. }
+    ));
+    assert_eq!(service.count_items().expect("count"), 0);
+
+    // 3. Password-manager source app is blocked and never persisted.
+    backend.push_text(
+        "vault-password-123",
+        vec!["public.utf8-plain-text".to_string()],
+        Some("1Password 8".to_string()),
+        Some("com.1password.1password".to_string()),
+    );
+    assert!(matches!(
+        service.poll_once_at(3_000).expect("poll denied app"),
+        CaptureOutcome::IgnoredPrivacy { .. }
+    ));
+    assert_eq!(service.count_items().expect("count"), 0);
+
+    // 4. Normal text capture persists cleanly.
+    backend.push_text(
+        "cargo test --workspace",
+        vec!["public.utf8-plain-text".to_string()],
+        Some("Terminal".to_string()),
+        Some("com.apple.Terminal".to_string()),
+    );
+    let captured_text = match service.poll_once_at(4_000).expect("poll text") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured, got {other:?}"),
+    };
+    assert_eq!(captured_text.kind, ClipKind::Text);
+    assert_eq!(captured_text.source_app.as_deref(), Some("Terminal"));
+
+    // 5. Copying stored item back to OS clipboard arms EchoGuard (2000ms) and suppresses echo.
+    service
+        .copy_item_to_clipboard_at(&captured_text.id, 5_000)
+        .expect("copy text");
+    assert_eq!(backend.written_texts(), vec!["cargo test --workspace"]);
+    assert!(matches!(
+        service.poll_once_at(5_500).expect("poll echo"),
+        CaptureOutcome::SuppressedEcho { .. }
+    ));
+
+    // After the 2000ms EchoGuard window expires, re-copying externally captures & bumps again.
+    backend.push_text(
+        "cargo test --workspace",
+        vec!["public.utf8-plain-text".to_string()],
+        Some("Terminal".to_string()),
+        Some("com.apple.Terminal".to_string()),
+    );
+    let recapped = match service
+        .poll_once_at(5_000 + DEFAULT_ECHO_WINDOW_MS + 500)
+        .expect("poll after echo window")
+    {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured after echo window, got {other:?}"),
+    };
+    assert_eq!(recapped.id, captured_text.id);
+
+    // 6. Capture image, verify disk blob + thumb + EchoGuard on image copy, then delete & verify GC.
+    let png = encode_gradient_image(400, 300, ImageFormat::Png);
+    backend.push_image(
+        png.clone(),
+        "image/png",
+        vec!["public.png".to_string()],
+        Some("Preview".to_string()),
+        Some("com.apple.Preview".to_string()),
+    );
+    let captured_img = match service.poll_once_at(10_000).expect("poll image") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured image, got {other:?}"),
+    };
+    assert_eq!(captured_img.kind, ClipKind::Image);
+    assert_eq!(captured_img.image_width, Some(400));
+    assert_eq!(captured_img.image_height, Some(300));
+    let blob_path = captured_img.blob_path.clone().expect("blob_path");
+    assert!(Path::new(&blob_path).is_file());
+
+    service
+        .copy_item_to_clipboard_at(&captured_img.id, 11_000)
+        .expect("copy image");
+    assert_eq!(backend.written_images().len(), 1);
+    assert!(matches!(
+        service.poll_once_at(11_500).expect("poll image echo"),
+        CaptureOutcome::SuppressedEcho { .. }
+    ));
+
+    // Deleting the image item cleans up its blob and thumbnail on disk automatically.
+    assert!(service.delete_item(&captured_img.id).expect("delete image"));
+    assert!(!Path::new(&blob_path).exists());
+    assert!(
+        service
+            .blob_store()
+            .read_thumbnail(&captured_img.sha256)
+            .expect("read deleted thumb")
+            .is_none()
+    );
+}
+
+#[test]
+fn watcher_captures_background_events_and_shuts_down_cooperatively() {
+    // Verify default poll interval stays under the < 1.5 idle wakeups/s power budget.
+    assert_eq!(DEFAULT_POLL_INTERVAL, Duration::from_millis(750));
+    let wakeups_per_sec = 1.0 / DEFAULT_POLL_INTERVAL.as_secs_f64();
+    assert!(wakeups_per_sec < 1.5);
+
+    let dir = TempDir::new().expect("tempdir");
+    let backend = Arc::new(MemoryClipboardBackend::new());
+    let config = ClipboardConfig::new(dir.path(), "mac-watcher-test");
+    let service = Arc::new(ClipboardService::new(config, backend.clone()).expect("service"));
+
+    let (tx, rx) = mpsc::channel::<StoredClipItem>();
+    let watcher = ClipboardWatcher::start(
+        Arc::clone(&service),
+        Duration::from_millis(15),
+        move |item| {
+            let _ = tx.send(item);
+        },
+    )
+    .expect("start watcher");
+
+    // Push concealed item first: must NEVER fire callback.
+    backend.push_text(
+        "hidden-secret",
+        vec![
+            "public.utf8-plain-text".to_string(),
+            "org.nspasteboard.TransientType".to_string(),
+        ],
+        Some("Notes".to_string()),
+        Some("com.apple.Notes".to_string()),
+    );
+    assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());
+
+    // Push regular text item: callback fires promptly.
+    backend.push_text(
+        "hello background watcher",
+        vec!["public.utf8-plain-text".to_string()],
+        Some("Zed".to_string()),
+        Some("dev.zed.Zed".to_string()),
+    );
+    let first = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("watcher should emit captured text");
+    assert_eq!(first.inline_text.as_deref(), Some("hello background watcher"));
+    assert_eq!(first.source_app.as_deref(), Some("Zed"));
+
+    // Push image item: callback fires promptly.
+    let png = encode_gradient_image(128, 64, ImageFormat::Png);
+    backend.push_image(
+        png,
+        "image/png",
+        vec!["public.png".to_string()],
+        Some("Screenshot".to_string()),
+        Some("com.apple.screencaptureui".to_string()),
+    );
+    let second = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("watcher should emit captured image");
+    assert_eq!(second.kind, ClipKind::Image);
+    assert_eq!(second.image_width, Some(128));
+    assert_eq!(second.image_height, Some(64));
+
+    // Cooperative stop wakes the condvar immediately without waiting for poll timeout.
+    let start_stop = Instant::now();
+    watcher.stop();
+    assert!(start_stop.elapsed() < Duration::from_millis(500));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_native_backend_reads_change_token_safely_in_autoreleasepool() {
+    let backend = palex_clipboard::MacOsClipboardBackend::new();
+    let token_a = backend.change_token().expect("read NSPasteboard changeCount");
+    let token_b = backend.change_token().expect("read NSPasteboard changeCount");
+    assert!(token_b >= token_a);
+}
