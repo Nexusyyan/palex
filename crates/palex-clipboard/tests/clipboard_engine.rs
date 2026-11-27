@@ -810,6 +810,76 @@ fn macos_native_backend_reads_change_token_safely_in_autoreleasepool() {
     assert!(token_b >= token_a);
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_native_backend_reads_sequence_number_safely() {
+    use palex_clipboard::ClipboardBackend;
+
+    let backend = palex_clipboard::WindowsClipboardBackend::new();
+    let token_a = backend
+        .change_token()
+        .expect("read GetClipboardSequenceNumber");
+    let token_b = backend
+        .change_token()
+        .expect("read GetClipboardSequenceNumber");
+    assert!(token_b >= token_a);
+}
+
+#[test]
+fn service_blocks_windows_privacy_markers_and_exe_denylist() {
+    let dir = TempDir::new().expect("tempdir");
+    let backend = Arc::new(MemoryClipboardBackend::new());
+    let config = ClipboardConfig::new(dir.path(), "win-local");
+    let service = ClipboardService::new(config, backend.clone()).expect("create service");
+
+    for marker in WINDOWS_CONCEALED_FORMATS {
+        backend.push_text(
+            "secret-from-windows",
+            vec!["CF_UNICODETEXT".to_string(), (*marker).to_string()],
+            Some("Notepad".to_string()),
+            Some("notepad.exe".to_string()),
+        );
+        assert!(
+            matches!(
+                service.poll_once_at(1_000).expect("poll concealed win marker"),
+                CaptureOutcome::IgnoredPrivacy { .. }
+            ),
+            "expected Windows privacy marker {marker} to be ignored"
+        );
+    }
+
+    let (exe_name, app_stem) =
+        palex_clipboard::extract_exe_names(r"C:\Program Files\1Password\1Password.exe");
+    backend.push_text(
+        "win-vault-secret",
+        vec!["CF_UNICODETEXT".to_string()],
+        app_stem,
+        exe_name,
+    );
+    assert!(matches!(
+        service.poll_once_at(2_000).expect("poll denied win exe"),
+        CaptureOutcome::IgnoredPrivacy { .. }
+    ));
+    assert_eq!(service.count_items().expect("count"), 0);
+
+    // Normal Windows copy (where CanIncludeInClipboardHistory=1 is NOT emitted as a concealed
+    // marker by WindowsClipboardBackend) captures cleanly.
+    let (code_exe, code_stem) =
+        palex_clipboard::extract_exe_names(r"C:\Program Files\VS Code\Code.exe");
+    backend.push_text(
+        "hello from windows",
+        vec!["CF_UNICODETEXT".to_string()],
+        code_stem,
+        code_exe,
+    );
+    let captured = match service.poll_once_at(3_000).expect("poll normal win copy") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured, got {other:?}"),
+    };
+    assert_eq!(captured.inline_text.as_deref(), Some("hello from windows"));
+    assert_eq!(captured.source_app.as_deref(), Some("Code"));
+}
+
 #[test]
 fn remote_image_upsert_keeps_blob_lazy_until_attached_for_copy() {
     let tmp = tempfile::tempdir().expect("tempdir");
