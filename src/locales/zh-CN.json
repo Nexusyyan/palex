@@ -132,6 +132,7 @@
   "settings": {
     "title": "设置",
     "backToPalette": "返回面板",
+    "closeWindow": "关闭",
     "sidebarLabel": "设置分类",
     "general": "通用",
     "clipboard": "剪贴板",

@@ -132,6 +132,7 @@
   "settings": {
     "title": "Settings",
     "backToPalette": "Back to Palette",
+    "closeWindow": "Close",
     "sidebarLabel": "Settings sections",
     "general": "General",
     "clipboard": "Clipboard",

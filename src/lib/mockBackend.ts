@@ -22,10 +22,17 @@ const SETTINGS_STORAGE_KEY = "palex:settings:v1";
 
 export const DEFAULT_DENYLIST_APPS: readonly string[] = [
   "1Password",
+  "com.1password",
   "Bitwarden",
+  "com.bitwarden",
   "KeePassXC",
+  "org.keepassxc",
   "Keychain Access",
+  "com.apple.keychainaccess",
+  "LastPass",
+  "Dashlane",
   "Enpass",
+  "Secrets",
 ];
 
 function createWarmStudioCardThumb(
@@ -418,7 +425,7 @@ class MockPalexBackend {
         results.push({
           id: `calc:${query}`,
           title: calcValue,
-          subtitle: query,
+          subtitle: `${query} = ${calcValue}`,
           category: "calculator",
           score: 10000,
           matchIndices: [],

@@ -4,6 +4,7 @@ import { CheckIcon } from "./components/Icons";
 import { SettingsView } from "./components/SettingsView";
 import { I18nProvider, translate } from "./lib/i18n";
 import {
+  closeCurrentWindow,
   getSettings,
   isTauriRuntime,
   openSettingsWindow,
@@ -170,6 +171,10 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
   }, [syncBrowserUrlView]);
 
   const handleBackToPalette = useCallback(() => {
+    if (isTauriRuntime()) {
+      void closeCurrentWindow();
+      return;
+    }
     setView("palette");
     syncBrowserUrlView("palette");
   }, [syncBrowserUrlView]);

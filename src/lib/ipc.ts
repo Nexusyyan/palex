@@ -1,5 +1,6 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppSettings,
   ClearUnpinnedClipsResponse,
@@ -129,6 +130,12 @@ export async function openSettingsWindow(): Promise<void> {
 export async function hidePaletteWindow(): Promise<void> {
   if (isTauriRuntime()) {
     await invoke<void>("hide_palette_window", {});
+  }
+}
+
+export async function closeCurrentWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await getCurrentWindow().close();
   }
 }
 
