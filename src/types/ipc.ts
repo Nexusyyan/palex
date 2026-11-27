@@ -1,6 +1,25 @@
 export type PaletteTab = "all" | "apps" | "clipboard" | "pinned";
 
-export type PaletteCategory = "app" | "command" | "clipboard" | "calculator";
+export type PastelTone =
+  | "sand"
+  | "sage"
+  | "sky"
+  | "lilac"
+  | "butter"
+  | "rose"
+  | "teal"
+  | "peach"
+  | "gray";
+
+export type PaletteCategory =
+  | "app"
+  | "command"
+  | "clipboard"
+  | "calculator"
+  | "file"
+  | "plugin";
+
+export type RiskLevel = "normal" | "caution" | "destructive";
 
 export type ClipKind = "text" | "image" | "file_ref";
 
@@ -40,7 +59,84 @@ export type SettingsSectionId =
   | "clipboard"
   | "privacy"
   | "sync"
+  | "extensions"
   | "appearance";
+
+export interface PaletteBadge {
+  label: string;
+  tone: PastelTone;
+}
+
+export interface PaletteAction {
+  id: string;
+  label: string;
+  shortcutHint?: string | null;
+  isDefault?: boolean;
+  risk?: RiskLevel;
+}
+
+export type IconRef =
+  | { kind: "cached_path"; path: string }
+  | { kind: "builtin"; name: string; tone?: PastelTone | null }
+  | { kind: "ext_badge"; ext: string; tone?: PastelTone | null }
+  | { kind: "data_url"; url: string };
+
+export type DetailView =
+  | {
+      kind: "file_meta";
+      path: string;
+      isDir: boolean;
+      sizeBytes?: number | null;
+      modifiedMs?: number | null;
+      extension?: string | null;
+    }
+  | {
+      kind: "translation";
+      sourceLang: string;
+      targetLang: string;
+      sourceText: string;
+      translatedText: string;
+      providerLabel: string;
+      cached: boolean;
+      note?: string | null;
+    }
+  | {
+      kind: "color_swatch";
+      hex: string;
+      rgb: string;
+      hsl: string;
+    }
+  | {
+      kind: "rich_text";
+      title: string;
+      subtitle?: string | null;
+      body: string;
+      mono: boolean;
+      badges: PaletteBadge[];
+    }
+  | {
+      kind: "terminal_stream";
+      taskId?: string | null;
+      command: string;
+      cwd?: string | null;
+      stdout: string;
+      stderr: string;
+      running: boolean;
+      exitCode?: number | null;
+      durationMs?: number | null;
+    };
+
+export interface ScopeBadgeDto {
+  id: string;
+  trigger: string;
+  label: string;
+  tone: PastelTone;
+}
+
+export interface ConfirmationPrompt {
+  prompt: string;
+  commandPreview?: string | null;
+}
 
 export interface ClipboardEntryDto {
   id: string;
@@ -73,6 +169,14 @@ export interface PaletteResultItem {
   appPath?: string | null;
   calculatorValue?: string | null;
   clip?: ClipboardEntryDto | null;
+  providerId?: string | null;
+  badge?: PaletteBadge | null;
+  icon?: IconRef | null;
+  actions?: PaletteAction[];
+  preview?: DetailView | null;
+  payload?: unknown;
+  highlightCard?: boolean;
+  risk?: RiskLevel;
 }
 
 export interface PaletteSearchResponse {
@@ -80,11 +184,38 @@ export interface PaletteSearchResponse {
   totalCount: number;
   indexedAppCount: number;
   clipboardCount: number;
+  queryId?: number;
+  activeScope?: ScopeBadgeDto | null;
+  pendingProviders?: string[];
 }
 
 export interface ExecutePaletteItemResponse {
   action: string;
   message: string;
+  keepOpen?: boolean;
+  detail?: DetailView | null;
+  taskId?: string | null;
+  replaceQuery?: string | null;
+  needsConfirmation?: ConfirmationPrompt | null;
+}
+
+export interface SearchPatchEvent {
+  queryId: number;
+  providerId: string;
+  items: PaletteResultItem[];
+  done: boolean;
+  error?: string | null;
+}
+
+export interface TaskStreamEvent {
+  taskId: string;
+  command: string;
+  cwd?: string | null;
+  chunk: string;
+  stream: "stdout" | "stderr";
+  done: boolean;
+  exitCode?: number | null;
+  durationMs?: number | null;
 }
 
 export interface TogglePinClipResponse {
@@ -102,6 +233,66 @@ export interface ClearUnpinnedClipsResponse {
 
 export interface RefreshAppIndexResponse {
   indexedAppCount: number;
+}
+
+export type TranslatorBackend = "free" | "openai_compatible" | "deepl";
+
+export interface FileSearchSettings {
+  enabled: boolean;
+  trigger: string;
+  ambientEnabled: boolean;
+  everythingInstance: string;
+  maxResults: number;
+}
+
+export interface SmartEvalSettings {
+  enabled: boolean;
+  defaultCurrency: string;
+  currencyAutoRefresh: boolean;
+}
+
+export interface TranslatorSettings {
+  enabled: boolean;
+  trigger: string;
+  backend: TranslatorBackend;
+  defaultTargetLang: string;
+  openaiBaseUrl: string;
+  openaiModel: string;
+  deeplPro: boolean;
+  hasOpenaiKey: boolean;
+  hasDeeplKey: boolean;
+}
+
+export interface ShellSettings {
+  enabled: boolean;
+  trigger: string;
+  confirmDestructive: boolean;
+  preferredTerminal: string;
+  sshEnabled: boolean;
+}
+
+export interface QuicklinkConfig {
+  id: string;
+  keyword: string;
+  title: string;
+  urlTemplate: string;
+}
+
+export interface QuicklinksSettings {
+  enabled: boolean;
+  items: QuicklinkConfig[];
+}
+
+export interface ExtensionsSettings {
+  fileSearch: FileSearchSettings;
+  smartEval: SmartEvalSettings;
+  translator: TranslatorSettings;
+  shell: ShellSettings;
+  quicklinks: QuicklinksSettings;
+  systemActionsEnabled: boolean;
+  devUtilsEnabled: boolean;
+  disabledPlugins: string[];
+  pluginConfigs: Record<string, Record<string, unknown>>;
 }
 
 export interface AppSettings {
@@ -122,6 +313,7 @@ export interface AppSettings {
   lanDiscoveryEnabled: boolean;
   lanPeers: string[];
   hasLanSecret: boolean;
+  extensions?: ExtensionsSettings;
 }
 
 export interface SyncStatusDto {
@@ -134,6 +326,96 @@ export interface SyncStatusDto {
   listenPort?: number | null;
   peers: LanPeerDto[];
   message?: string | null;
+}
+
+export type SettingFieldKind =
+  | "boolean"
+  | "string"
+  | "number"
+  | "select"
+  | "secret";
+
+export interface SettingOption {
+  value: string;
+  label: string;
+}
+
+export interface SettingFieldSchema {
+  key: string;
+  label: string;
+  description?: string | null;
+  kind: SettingFieldKind;
+  defaultValue?: unknown;
+  required?: boolean;
+  placeholder?: string | null;
+  options?: SettingOption[];
+  min?: number | null;
+  max?: number | null;
+}
+
+export type ExtensionTier = "builtin" | "external";
+
+export type ExtensionHealthState =
+  | "ready"
+  | "degraded"
+  | "unavailable"
+  | "disabled";
+
+export interface ExtensionSummaryDto {
+  id: string;
+  name: string;
+  description: string;
+  version: string;
+  tier: ExtensionTier;
+  enabled: boolean;
+  triggers: string[];
+  health: ExtensionHealthState;
+  healthMessage?: string | null;
+  permissions: string[];
+  settingsSchema: SettingFieldSchema[];
+}
+
+export interface CancelStreamTaskParams {
+  taskId: string;
+}
+
+export interface CancelStreamTaskResponse {
+  cancelled: boolean;
+}
+
+export interface SaveProviderSecretParams {
+  providerId: string;
+  key: string;
+  value: string;
+}
+
+export interface SaveProviderSecretResponse {
+  saved: boolean;
+}
+
+export interface ClearProviderSecretParams {
+  providerId: string;
+  key: string;
+}
+
+export interface ClearProviderSecretResponse {
+  saved: boolean;
+}
+
+export interface FileSearchTestDto {
+  ok: boolean;
+  backendName: string;
+  version?: string | null;
+  message: string;
+  latencyMs?: number | null;
+}
+
+export interface CurrencyRatesRefreshDto {
+  ok: boolean;
+  source: string;
+  currencyCount: number;
+  updatedAtMs?: number | null;
+  message: string;
 }
 
 export interface SaveSyncTokenParams {
@@ -171,12 +453,18 @@ export interface SearchPaletteParams {
   query: string;
   tab: PaletteTab;
   limit: number;
+  queryId?: number;
+  scope?: string | null;
 }
 
 export interface ExecutePaletteItemParams {
   id: string;
   category: PaletteCategory;
   mode: ExecuteMode;
+  actionId?: string | null;
+  providerId?: string | null;
+  payload?: unknown;
+  confirmed?: boolean;
 }
 
 export interface TogglePinClipParams {

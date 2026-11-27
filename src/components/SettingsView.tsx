@@ -38,6 +38,7 @@ import {
   LanMeshIcon,
   MonitorIcon,
   MoonIcon,
+  PuzzleIcon,
   RefreshIcon,
   ShieldIcon,
   SlidersIcon,
@@ -46,6 +47,7 @@ import {
   SwatchIcon,
 } from "./Icons";
 import { BrandLogo } from "./BrandLogo";
+import { ExtensionsSettingsSection } from "./ExtensionsSettingsSection";
 import { SegmentedControl } from "./SegmentedControl";
 
 const PAIRING_KEY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
@@ -218,6 +220,12 @@ export function SettingsView({
       label: t("settings.sync"),
       tileClass: "palex-tile--sage",
       icon: <CloudSyncIcon size={15} />,
+    },
+    {
+      id: "extensions",
+      label: t("settings.extensions"),
+      tileClass: "palex-tile--sky",
+      icon: <PuzzleIcon size={15} />,
     },
     {
       id: "appearance",
@@ -649,6 +657,10 @@ export function SettingsView({
     sync: {
       title: t("settings.sync"),
       desc: t("settings.sections.syncDesc"),
+    },
+    extensions: {
+      title: t("settings.extensions"),
+      desc: t("settings.sections.extensionsDesc"),
     },
     appearance: {
       title: t("settings.appearance"),
@@ -1746,6 +1758,15 @@ export function SettingsView({
                   </>
                 )}
               </>
+            )}
+
+            {section === "extensions" && (
+              <ExtensionsSettingsSection
+                settings={settings}
+                onUpdateSettings={onUpdateSettings}
+                onRefreshState={onRefreshState}
+                onNotify={onNotify}
+              />
             )}
 
             {section === "appearance" && (
