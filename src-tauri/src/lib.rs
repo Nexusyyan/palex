@@ -175,6 +175,10 @@ pub fn run() {
 
             fs::create_dir_all(&data_dir)?;
             fs::create_dir_all(&cache_dir)?;
+            // Allow resolved data and cache directories in Tauri's asset protocol scope so
+            // Portable Mode (`portable.json`) and `PALEX_DATA_DIR` serve cached icons cleanly.
+            let _ = app.asset_protocol_scope().allow_directory(&data_dir, true);
+            let _ = app.asset_protocol_scope().allow_directory(&cache_dir, true);
 
             let settings_path = data_dir.join("settings.json");
             let needs_initial_save = match fs::read_to_string(&settings_path) {
