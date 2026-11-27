@@ -726,7 +726,9 @@ fn build_macos_open_arg(target: &OpenTarget) -> OsString {
         OpenTarget::Url(url) => OsString::from(url),
         OpenTarget::Path(path) => {
             if path.to_string_lossy().starts_with('-') {
-                Path::new(".").join(path).into_os_string()
+                let mut prefixed = OsString::from("./");
+                prefixed.push(path.as_os_str());
+                prefixed
             } else {
                 path.as_os_str().to_os_string()
             }
