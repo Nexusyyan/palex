@@ -5,13 +5,92 @@
   },
   "palette": {
     "searchPlaceholder": "搜索应用、快捷命令或剪贴板历史...",
+    "searchAriaLabel": "搜索应用、快捷命令或剪贴板历史",
+    "clearSearch": "清除搜索",
+    "tabsLabel": "按分类筛选结果",
+    "resultsLabel": "搜索结果",
     "tabs": {
       "all": "全部",
       "apps": "应用",
       "clipboard": "剪贴板",
       "pinned": "已置顶"
     },
+    "categories": {
+      "app": "应用",
+      "command": "命令",
+      "clipboard": "剪贴板",
+      "calculator": "计算",
+      "text": "文本",
+      "image": "图片",
+      "fileRef": "文件",
+      "pinned": "已置顶"
+    },
+    "platforms": {
+      "macos": "macOS",
+      "windows": "Windows",
+      "ios": "iOS",
+      "linux": "Linux"
+    },
+    "commands": {
+      "settings": {
+        "title": "打开设置",
+        "subtitle": "配置主题、语言、历史保留策略与隐私忽略列表"
+      },
+      "refreshApps": {
+        "title": "刷新应用索引",
+        "subtitle": "重新扫描已安装的桌面应用与图标缓存"
+      },
+      "clearClipboard": {
+        "title": "清空未置顶剪贴板历史",
+        "subtitle": "删除所有未置顶记录，同时保留已置顶内容"
+      },
+      "toggleTheme": {
+        "title": "切换浅色 / 深色主题",
+        "subtitle": "在暖纸浅色与深烘炭黑深色之间切换"
+      },
+      "quit": {
+        "title": "退出 Palex",
+        "subtitle": "关闭本地启动器与剪贴板监听服务"
+      }
+    },
+    "calculator": {
+      "badge": "计算结果",
+      "copyHint": "按 Enter 复制计算结果"
+    },
+    "actions": {
+      "pin": "置顶",
+      "unpin": "取消置顶",
+      "copy": "复制",
+      "copyPlain": "复制纯文本",
+      "delete": "删除",
+      "openSettings": "设置",
+      "toggleTheme": "切换主题",
+      "retry": "重试"
+    },
+    "preview": {
+      "title": "剪贴板预览",
+      "size": "大小",
+      "dimensions": "尺寸",
+      "source": "来源应用",
+      "origin": "设备平台",
+      "captured": "记录时间",
+      "digest": "SHA-256",
+      "imageAlt": "剪贴板图片预览",
+      "unknownSource": "系统"
+    },
+    "status": {
+      "localReady": "本地就绪",
+      "counts": "{apps} 个应用 / {clips} 条记录"
+    },
+    "loading": "正在搜索工作区...",
+    "errorTitle": "无法加载搜索结果",
+    "errorFallback": "本地搜索服务暂未响应。",
     "empty": "没有找到匹配项",
+    "emptySearchHint": "尝试更短的关键词、应用名称，或输入算式例如 48 * 12。",
+    "emptyClipboard": "剪贴板历史为空",
+    "emptyClipboardHint": "复制任意文本或图片后，记录会自动显示在这里。",
+    "emptyPinned": "暂无已置顶记录",
+    "emptyPinnedHint": "按 Cmd+P 或点击剪贴板条目上的置顶按钮即可固定常用内容。",
     "hints": {
       "open": "打开 / 粘贴",
       "copy": "复制",
@@ -19,22 +98,100 @@
       "dismiss": "隐藏"
     }
   },
+  "time": {
+    "justNow": "刚刚",
+    "minutesAgo": "{n} 分钟前",
+    "hoursAgo": "{n} 小时前",
+    "daysAgo": "{n} 天前"
+  },
+  "toast": {
+    "copied": "已复制到剪贴板",
+    "copiedValue": "已复制 {value}",
+    "launched": "已打开 {name}",
+    "pinned": "已置顶剪贴板条目",
+    "unpinned": "已取消置顶",
+    "deleted": "已删除剪贴板条目",
+    "clearedUnpinned": "已清理 {count} 条未置顶记录",
+    "nothingToClear": "没有可清理的未置顶记录",
+    "refreshedApps": "已索引 {count} 个应用",
+    "themeSwitchedLight": "已切换为浅色主题",
+    "themeSwitchedDark": "已切换为深色主题",
+    "settingsSaved": "偏好设置已保存",
+    "denylistRestored": "已恢复默认隐私忽略列表",
+    "denylistAdded": "已将 {app} 加入隐私忽略列表",
+    "denylistRemoved": "已将 {app} 移出隐私忽略列表",
+    "paletteHidden": "已隐藏命令面板（预览模式）",
+    "quitRequested": "已发送退出指令"
+  },
   "sync": {
     "connected": "已同步",
+    "localOnly": "仅本地",
     "offline": "离线",
     "reconnecting": "正在重连..."
   },
   "settings": {
     "title": "设置",
+    "backToPalette": "返回面板",
+    "sidebarLabel": "设置分类",
     "general": "通用",
     "clipboard": "剪贴板",
+    "privacy": "隐私",
     "sync": "同步与中继",
     "appearance": "外观",
     "language": "语言",
+    "languageEnglish": "English",
+    "languageChinese": "简体中文",
     "theme": {
       "light": "浅色",
       "dark": "深色",
       "system": "跟随系统"
+    },
+    "sections": {
+      "generalDesc": "管理全局呼出快捷键、登录自启动以及本地应用索引。",
+      "clipboardDesc": "控制 Palex 在本地磁盘保留的文本与缩略图历史上限。",
+      "privacyDesc": "自动排除密码管理器与系统标记的敏感剪贴板内容。",
+      "appearanceDesc": "自定义暖纸工作室浅色与深色外观及界面显示语言。"
+    },
+    "generalFields": {
+      "hotkeyTitle": "全局呼出快捷键",
+      "hotkeyDesc": "在任意工作区按下此快捷键即可呼出命令面板。",
+      "launchTitle": "登录时自动启动",
+      "launchDesc": "进入系统后自动启动轻量化本地服务。",
+      "indexTitle": "应用索引",
+      "indexDesc": "重新扫描已安装桌面应用并更新 64px 磁盘图标缓存。",
+      "refreshButton": "刷新索引",
+      "indexedSummary": "已索引 {count} 个应用"
+    },
+    "clipboardFields": {
+      "maxItemsTitle": "最大历史条数",
+      "maxItemsDesc": "超出上限时优先清理最早的未置顶记录，已置顶项永久保留。",
+      "maxItemsUnit": "{count} 条",
+      "retentionTitle": "历史保留天数",
+      "retentionDesc": "自动清理超过指定天数的未置顶剪贴板记录。",
+      "retentionUnit": "{days} 天",
+      "cleanupTitle": "清空未置顶历史",
+      "cleanupDesc": "立即删除全部未置顶的文本和图片记录。",
+      "cleanupButton": "清空未置顶"
+    },
+    "privacyFields": {
+      "osGuardTitle": "系统级敏感剪贴板保护",
+      "osGuardDesc": "始终开启。严格遵循 macOS ConcealedType / TransientType 与 Windows CanIncludeInClipboardHistory 隐私标记。",
+      "osGuardStatus": "已保护",
+      "denylistTitle": "忽略的应用列表",
+      "denylistDesc": "来自以下应用的复制内容不会被记录或同步。",
+      "denylistPlaceholder": "输入应用名称（例如 KeePassXC）...",
+      "denylistAdd": "添加应用",
+      "denylistEmpty": "当前未添加忽略应用。",
+      "denylistRemove": "移除 {app}",
+      "restoreDefaults": "恢复默认"
+    },
+    "appearanceFields": {
+      "themeTitle": "外观主题",
+      "themeDesc": "在暖纸浅色、深烘炭黑深色与跟随系统之间即时切换。",
+      "languageTitle": "界面语言",
+      "languageDesc": "切换后立即同步应用至命令面板与设置工作区。",
+      "previewTitle": "表面色板预览",
+      "previewDesc": "锁定 Notion / Arc Warm 暖纸中性色与 9 组柔和分类标签。"
     }
   }
 }
