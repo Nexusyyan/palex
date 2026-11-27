@@ -52,10 +52,30 @@ function makeDefaultTauriSettings(overrides: Record<string, unknown> = {}) {
     denylistApps: [...DEFAULT_DENYLIST_APPS],
     launchAtLogin: true,
     syncEnabled: false,
+    syncMode: "relay",
     relayUrl: "",
     deviceId: "mac-a1b2c3d4",
     autoCopyRemoteText: false,
     hasSyncToken: false,
+    lanPort: 48787,
+    lanDiscoveryEnabled: true,
+    lanPeers: [],
+    hasLanSecret: false,
+    ...overrides,
+  };
+}
+
+function makeDefaultTauriSyncStatus(overrides: Partial<SyncStatusDto> = {}): SyncStatusDto {
+  return {
+    mode: "relay",
+    state: "disabled",
+    latestSeq: 0,
+    latencyMs: null,
+    pendingCount: 0,
+    connectedPeers: 0,
+    listenPort: null,
+    peers: [],
+    message: null,
     ...overrides,
   };
 }
@@ -79,7 +99,7 @@ describe("Tauri runtime integration", () => {
         return makeDefaultTauriSettings();
       }
       if (cmd === "get_sync_status") {
-        return { state: "disabled", latestSeq: 0, latencyMs: null, pendingCount: 0, message: null };
+        return makeDefaultTauriSyncStatus();
       }
       return undefined;
     });
@@ -105,7 +125,7 @@ describe("Tauri runtime integration", () => {
         return makeDefaultTauriSettings();
       }
       if (cmd === "get_sync_status") {
-        return { state: "disabled", latestSeq: 0, latencyMs: null, pendingCount: 0, message: null };
+        return makeDefaultTauriSyncStatus();
       }
       if (cmd === "search_palette") {
         return {
@@ -178,20 +198,46 @@ describe("Tauri runtime integration", () => {
     });
   });
 
-  it("wires live sync status events and Sync & Relay IPC commands in Tauri runtime", async () => {
+  it("wires live sync status events and dual-mode Relay + LAN P2P IPC commands in Tauri runtime", async () => {
     const user = userEvent.setup();
     setTauriRuntime(true);
 
     let savedHasToken = false;
+    let savedHasLanSecret = false;
+    let currentMode: "relay" | "lan_p2p" = "relay";
+    const mockPeers = [
+      {
+        deviceId: "win-studio",
+        platform: "windows" as const,
+        address: "192.168.1.42:48787",
+        connected: true,
+        latencyMs: 2,
+        lastSeenMs: Date.now(),
+        discoveredVia: "multicast" as const,
+      },
+    ];
+
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "get_settings") {
         return makeDefaultTauriSettings({
+          syncMode: currentMode,
           relayUrl: "https://relay.example.com",
           hasSyncToken: savedHasToken,
+          hasLanSecret: savedHasLanSecret,
         });
       }
       if (cmd === "get_sync_status") {
-        return { state: "disabled", latestSeq: 0, latencyMs: null, pendingCount: 0, message: null };
+        if (currentMode === "lan_p2p") {
+          return makeDefaultTauriSyncStatus({
+            mode: "lan_p2p",
+            state: savedHasLanSecret ? "connected" : "disabled",
+            connectedPeers: savedHasLanSecret ? mockPeers.length : 0,
+            listenPort: savedHasLanSecret ? 48787 : null,
+            latencyMs: savedHasLanSecret ? 2 : null,
+            peers: savedHasLanSecret ? mockPeers : [],
+          });
+        }
+        return makeDefaultTauriSyncStatus();
       }
       if (cmd === "search_palette") {
         return { items: [], totalCount: 0, indexedAppCount: 5, clipboardCount: 0 };
@@ -203,6 +249,17 @@ describe("Tauri runtime integration", () => {
       if (cmd === "clear_sync_token") {
         savedHasToken = false;
         return { hasSyncToken: false };
+      }
+      if (cmd === "save_lan_secret") {
+        savedHasLanSecret = true;
+        return { hasLanSecret: true };
+      }
+      if (cmd === "clear_lan_secret") {
+        savedHasLanSecret = false;
+        return { hasLanSecret: false };
+      }
+      if (cmd === "get_lan_peers") {
+        return savedHasLanSecret ? mockPeers : [];
       }
       if (cmd === "test_sync_connection") {
         return {
@@ -216,7 +273,11 @@ describe("Tauri runtime integration", () => {
         };
       }
       if (cmd === "update_settings") {
-        return args?.settings;
+        const nextSettings = args?.settings as Record<string, unknown> | undefined;
+        if (nextSettings?.syncMode === "lan_p2p" || nextSettings?.syncMode === "relay") {
+          currentMode = nextSettings.syncMode;
+        }
+        return nextSettings;
       }
       return undefined;
     });
@@ -224,35 +285,49 @@ describe("Tauri runtime integration", () => {
     const { unmount } = render(<App />);
 
     const footerPill = await screen.findByRole("button", {
-      name: "Open Sync & Relay settings",
+      name: "Open Cross-Device Sync settings",
     });
     expect(footerPill).toHaveTextContent("Local ready");
 
-    // Simulate live palex://sync-status event from Rust backend.
+    // Simulate live palex://sync-status event from Rust backend for Relay and LAN P2P.
     const syncHandler = listenHandlers.get("palex://sync-status");
     expect(syncHandler).toBeDefined();
     act(() => {
-      const payload: SyncStatusDto = {
+      const payload: SyncStatusDto = makeDefaultTauriSyncStatus({
+        mode: "relay",
         state: "connected",
         latestSeq: 9,
         latencyMs: 7,
-        pendingCount: 0,
-        message: null,
-      };
+      });
       syncHandler!({ payload });
     });
+    expect(footerPill).toHaveTextContent("Relay");
     expect(footerPill).toHaveTextContent("Synced");
     expect(footerPill).toHaveTextContent("7 ms");
+
+    act(() => {
+      const payload: SyncStatusDto = makeDefaultTauriSyncStatus({
+        mode: "lan_p2p",
+        state: "connected",
+        latencyMs: 2,
+        connectedPeers: 2,
+        listenPort: 48787,
+        peers: mockPeers,
+      });
+      syncHandler!({ payload });
+    });
+    expect(footerPill).toHaveTextContent("LAN");
+    expect(footerPill).toHaveTextContent("2 peers");
 
     // Clicking footer pill asks Tauri to open Settings directly on section="sync".
     await user.click(footerPill);
     expect(invokeMock).toHaveBeenCalledWith("open_settings_window", { section: "sync" });
     unmount();
 
-    // Open Settings directly on ?view=settings&section=sync and verify token + diagnostics IPC.
+    // Open Settings directly on ?view=settings&section=sync and verify Relay + LAN P2P IPC commands.
     window.history.replaceState(null, "", "/?view=settings&section=sync");
     render(<App />);
-    expect(await screen.findByRole("heading", { name: "Sync & Relay" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Cross-Device Sync" })).toBeInTheDocument();
 
     const tokenInput = screen.getByLabelText("Relay Bearer Token");
     await user.type(tokenInput, "keychain-secret-token");
@@ -279,6 +354,38 @@ describe("Tauri runtime integration", () => {
     await user.click(screen.getByRole("button", { name: "Clear Token" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("clear_sync_token", {});
+    });
+
+    // Switch to LAN P2P mode and verify save_lan_secret, get_lan_peers, and clear_lan_secret IPC calls.
+    await user.click(screen.getByRole("button", { name: "LAN P2P" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({ syncMode: "lan_p2p" }),
+        }),
+      );
+    });
+
+    const lanSecretInput = screen.getByLabelText("Pairing Key");
+    await user.type(lanSecretInput, "lan-keychain-secret-1234");
+    await user.click(screen.getByRole("button", { name: "Save Key" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("save_lan_secret", {
+        secret: "lan-keychain-secret-1234",
+      });
+    });
+    expect(await screen.findByText("win-studio")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("get_lan_peers", {});
+    });
+
+    await user.click(screen.getByRole("button", { name: "Clear Key" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("clear_lan_secret", {});
     });
   });
 });

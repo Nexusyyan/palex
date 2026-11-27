@@ -8,8 +8,11 @@ import type {
   DeleteClipResponse,
   ExecutePaletteItemParams,
   ExecutePaletteItemResponse,
+  LanPeerDto,
   PaletteSearchResponse,
   RefreshAppIndexResponse,
+  SaveLanSecretParams,
+  SaveLanSecretResponse,
   SaveSyncTokenParams,
   SaveSyncTokenResponse,
   SearchPaletteParams,
@@ -162,6 +165,33 @@ export async function testSyncConnection(
     });
   }
   return mockBackend.testSyncConnection(params);
+}
+
+export async function saveLanSecret(
+  params: SaveLanSecretParams | string,
+): Promise<SaveLanSecretResponse> {
+  const payload: SaveLanSecretParams =
+    typeof params === "string" ? { secret: params } : params;
+  if (isTauriRuntime()) {
+    return invoke<SaveLanSecretResponse>("save_lan_secret", {
+      secret: payload.secret,
+    });
+  }
+  return mockBackend.saveLanSecret(payload);
+}
+
+export async function clearLanSecret(): Promise<SaveLanSecretResponse> {
+  if (isTauriRuntime()) {
+    return invoke<SaveLanSecretResponse>("clear_lan_secret", {});
+  }
+  return mockBackend.clearLanSecret();
+}
+
+export async function getLanPeers(): Promise<LanPeerDto[]> {
+  if (isTauriRuntime()) {
+    return invoke<LanPeerDto[]>("get_lan_peers", {});
+  }
+  return mockBackend.getLanPeers();
 }
 
 export async function openSettingsWindow(section?: SettingsSectionId): Promise<void> {

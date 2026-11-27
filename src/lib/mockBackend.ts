@@ -6,14 +6,18 @@ import type {
   DeleteClipResponse,
   ExecutePaletteItemParams,
   ExecutePaletteItemResponse,
+  LanPeerDto,
   LocaleCode,
   PaletteResultItem,
   PaletteSearchResponse,
   RefreshAppIndexResponse,
+  SaveLanSecretParams,
+  SaveLanSecretResponse,
   SaveSyncTokenParams,
   SaveSyncTokenResponse,
   SearchPaletteParams,
   SyncConnectionTestDto,
+  SyncMode,
   SyncStateKind,
   SyncStatusDto,
   TestSyncConnectionParams,
@@ -302,6 +306,57 @@ export function detectInitialLocale(): LocaleCode {
   return "en";
 }
 
+const DEFAULT_LAN_PORT = 48787;
+
+function clampLanPort(port: unknown): number {
+  if (typeof port === "number" && Number.isFinite(port)) {
+    const rounded = Math.round(port);
+    if (rounded >= 1024 && rounded <= 65535) {
+      return rounded;
+    }
+  }
+  return DEFAULT_LAN_PORT;
+}
+
+function createMockMulticastPeers(nowMs: number, port: number): LanPeerDto[] {
+  return [
+    {
+      deviceId: "macbook-air-m3",
+      platform: "macos",
+      address: `192.168.1.18:${port}`,
+      connected: true,
+      latencyMs: 1,
+      lastSeenMs: nowMs - 2000,
+      discoveredVia: "multicast",
+    },
+    {
+      deviceId: "workstation-win",
+      platform: "windows",
+      address: `192.168.1.42:${port}`,
+      connected: true,
+      latencyMs: 2,
+      lastSeenMs: nowMs - 4500,
+      discoveredVia: "multicast",
+    },
+  ];
+}
+
+function buildManualPeerDtos(manualPeers: string[], nowMs: number): LanPeerDto[] {
+  return manualPeers.map((address, index) => {
+    const hostPart = address.replace(/^\[|\].*$/g, "").split(":")[0] || `peer-${index + 1}`;
+    const safeId = hostPart.replace(/[^a-zA-Z0-9-]/g, "-").slice(0, 20);
+    return {
+      deviceId: `lan-${safeId}`,
+      platform: "linux",
+      address,
+      connected: true,
+      latencyMs: 3 + index,
+      lastSeenMs: nowMs - 1500,
+      discoveredVia: "manual",
+    };
+  });
+}
+
 function createDefaultSettings(): AppSettings {
   return {
     theme: "light",
@@ -312,10 +367,15 @@ function createDefaultSettings(): AppSettings {
     denylistApps: [...DEFAULT_DENYLIST_APPS],
     launchAtLogin: true,
     syncEnabled: false,
+    syncMode: "relay",
     relayUrl: "",
     deviceId: "mac-studio01",
     autoCopyRemoteText: false,
     hasSyncToken: false,
+    lanPort: DEFAULT_LAN_PORT,
+    lanDiscoveryEnabled: true,
+    lanPeers: [],
+    hasLanSecret: false,
   };
 }
 
@@ -328,12 +388,16 @@ function loadPersistedSettings(): AppSettings {
   const queryTheme = params.get("theme");
   const queryLocale = params.get("locale");
   const querySyncState = params.get("syncState");
+  const querySyncMode = params.get("syncMode");
+  const queryLanPeer = params.get("lanPeer");
   const themeOverride =
     queryTheme === "light" || queryTheme === "dark" || queryTheme === "system"
       ? queryTheme
       : null;
   const localeOverride =
     queryLocale === "en" || queryLocale === "zh-CN" ? queryLocale : null;
+  const syncModeOverride: SyncMode | null =
+    querySyncMode === "relay" || querySyncMode === "lan_p2p" ? querySyncMode : null;
 
   let base = defaults;
   try {
@@ -348,6 +412,10 @@ function loadPersistedSettings(): AppSettings {
         parsed.locale === "en" || parsed.locale === "zh-CN"
           ? parsed.locale
           : defaults.locale;
+      const validSyncMode: SyncMode =
+        parsed.syncMode === "relay" || parsed.syncMode === "lan_p2p"
+          ? parsed.syncMode
+          : defaults.syncMode;
       base = {
         theme: validTheme,
         locale: validLocale,
@@ -375,6 +443,7 @@ function loadPersistedSettings(): AppSettings {
             : defaults.launchAtLogin,
         syncEnabled:
           typeof parsed.syncEnabled === "boolean" ? parsed.syncEnabled : defaults.syncEnabled,
+        syncMode: validSyncMode,
         relayUrl:
           typeof parsed.relayUrl === "string" ? parsed.relayUrl.trim() : defaults.relayUrl,
         deviceId:
@@ -386,72 +455,176 @@ function loadPersistedSettings(): AppSettings {
             ? parsed.autoCopyRemoteText
             : defaults.autoCopyRemoteText,
         hasSyncToken: false,
+        lanPort: clampLanPort(parsed.lanPort),
+        lanDiscoveryEnabled:
+          typeof parsed.lanDiscoveryEnabled === "boolean"
+            ? parsed.lanDiscoveryEnabled
+            : defaults.lanDiscoveryEnabled,
+        lanPeers: Array.isArray(parsed.lanPeers)
+          ? parsed.lanPeers.filter(
+              (v): v is string => typeof v === "string" && v.trim().length > 0,
+            )
+          : defaults.lanPeers,
+        hasLanSecret: false,
       };
     }
   } catch {
     base = defaults;
   }
 
+  const effectiveMode = syncModeOverride ?? base.syncMode;
+  const activeQuerySync =
+    querySyncState === "connected" ||
+    querySyncState === "connecting" ||
+    querySyncState === "reconnecting" ||
+    querySyncState === "auth_error";
+
+  const seededLanPeers =
+    queryLanPeer && queryLanPeer.trim()
+      ? Array.from(new Set([...base.lanPeers, queryLanPeer.trim()]))
+      : base.lanPeers;
+
   return {
     ...base,
     theme: themeOverride ?? base.theme,
     locale: localeOverride ?? base.locale,
-    syncEnabled:
-      querySyncState === "connected" ||
-      querySyncState === "reconnecting" ||
-      querySyncState === "auth_error"
-        ? true
-        : base.syncEnabled,
+    syncMode: effectiveMode,
+    syncEnabled: activeQuerySync ? true : base.syncEnabled,
     relayUrl:
-      !base.relayUrl &&
-      (querySyncState === "connected" ||
-        querySyncState === "reconnecting" ||
-        querySyncState === "auth_error")
+      !base.relayUrl && effectiveMode === "relay" && activeQuerySync
         ? "https://relay.example.com"
         : base.relayUrl,
+    lanPeers: seededLanPeers,
   };
 }
 
 function persistSettings(settings: AppSettings): void {
   if (typeof window === "undefined") return;
   try {
-    const { hasSyncToken: _omit, ...nonSecret } = settings;
-    void _omit;
+    const { hasSyncToken: _omitToken, hasLanSecret: _omitLanSecret, ...nonSecret } = settings;
+    void _omitToken;
+    void _omitLanSecret;
     window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(nonSecret));
   } catch {
     // Ignore storage quota or sandbox errors.
   }
 }
 
-function resolveInitialPreviewSyncStatus(): SyncStatusDto {
+function resolveInitialPreviewSyncStatus(settings: AppSettings): SyncStatusDto {
+  const mode = settings.syncMode;
   if (typeof window !== "undefined") {
-    const raw = new URLSearchParams(window.location.search).get("syncState") as SyncStateKind | null;
-    if (raw === "connected") {
-      return { state: "connected", latestSeq: 42, latencyMs: 8, pendingCount: 0, message: null };
-    }
-    if (raw === "reconnecting") {
-      return {
-        state: "reconnecting",
-        latestSeq: 42,
-        latencyMs: null,
-        pendingCount: 2,
-        message: "Relay unreachable; retrying with backoff",
-      };
-    }
-    if (raw === "auth_error") {
-      return {
-        state: "auth_error",
-        latestSeq: 0,
-        latencyMs: null,
-        pendingCount: 0,
-        message: "Relay rejected Bearer token (401 unauthorized)",
-      };
-    }
-    if (raw === "connecting") {
-      return { state: "connecting", latestSeq: 0, latencyMs: null, pendingCount: 0, message: null };
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get("syncState") as SyncStateKind | null;
+    if (mode === "lan_p2p") {
+      if (raw === "connected") {
+        const now = Date.now();
+        const multicastPeers = createMockMulticastPeers(now, settings.lanPort);
+        const manualPeers = buildManualPeerDtos(settings.lanPeers, now);
+        const peers = [...multicastPeers, ...manualPeers];
+        return {
+          mode: "lan_p2p",
+          state: "connected",
+          latestSeq: 0,
+          latencyMs: 2,
+          pendingCount: 0,
+          connectedPeers: peers.filter((p) => p.connected).length,
+          listenPort: settings.lanPort,
+          peers,
+          message: null,
+        };
+      }
+      if (raw === "connecting") {
+        return {
+          mode: "lan_p2p",
+          state: "connecting",
+          latestSeq: 0,
+          latencyMs: null,
+          pendingCount: 0,
+          connectedPeers: 0,
+          listenPort: settings.lanPort,
+          peers: [],
+          message: null,
+        };
+      }
+      if (raw === "auth_error") {
+        return {
+          mode: "lan_p2p",
+          state: "auth_error",
+          latestSeq: 0,
+          latencyMs: null,
+          pendingCount: 0,
+          connectedPeers: 0,
+          listenPort: settings.lanPort,
+          peers: [],
+          message: "LAN peer rejected pairing key (handshake auth failed)",
+        };
+      }
+    } else {
+      if (raw === "connected") {
+        return {
+          mode: "relay",
+          state: "connected",
+          latestSeq: 42,
+          latencyMs: 8,
+          pendingCount: 0,
+          connectedPeers: 0,
+          listenPort: null,
+          peers: [],
+          message: null,
+        };
+      }
+      if (raw === "reconnecting") {
+        return {
+          mode: "relay",
+          state: "reconnecting",
+          latestSeq: 42,
+          latencyMs: null,
+          pendingCount: 2,
+          connectedPeers: 0,
+          listenPort: null,
+          peers: [],
+          message: "Relay unreachable; retrying with backoff",
+        };
+      }
+      if (raw === "auth_error") {
+        return {
+          mode: "relay",
+          state: "auth_error",
+          latestSeq: 0,
+          latencyMs: null,
+          pendingCount: 0,
+          connectedPeers: 0,
+          listenPort: null,
+          peers: [],
+          message: "Relay rejected Bearer token (401 unauthorized)",
+        };
+      }
+      if (raw === "connecting") {
+        return {
+          mode: "relay",
+          state: "connecting",
+          latestSeq: 0,
+          latencyMs: null,
+          pendingCount: 0,
+          connectedPeers: 0,
+          listenPort: null,
+          peers: [],
+          message: null,
+        };
+      }
     }
   }
-  return { state: "disabled", latestSeq: 0, latencyMs: null, pendingCount: 0, message: null };
+  return {
+    mode,
+    state: "disabled",
+    latestSeq: 0,
+    latencyMs: null,
+    pendingCount: 0,
+    connectedPeers: 0,
+    listenPort: null,
+    peers: [],
+    message: null,
+  };
 }
 
 type ClipboardListener = () => void;
@@ -463,12 +636,21 @@ class MockPalexBackend {
   private settings: AppSettings = loadPersistedSettings();
   private syncToken: string | null =
     typeof window !== "undefined" &&
+    (new URLSearchParams(window.location.search).get("syncMode") ?? "relay") !== "lan_p2p" &&
     ["connected", "reconnecting"].includes(
       new URLSearchParams(window.location.search).get("syncState") ?? "",
     )
       ? "preview-keychain-token"
       : null;
-  private syncStatus: SyncStatusDto = resolveInitialPreviewSyncStatus();
+  private lanSecret: string | null =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("syncMode") === "lan_p2p" &&
+    ["connected", "connecting"].includes(
+      new URLSearchParams(window.location.search).get("syncState") ?? "",
+    )
+      ? "palex-demo-94k2-m7p3"
+      : null;
+  private syncStatus: SyncStatusDto = resolveInitialPreviewSyncStatus(this.settings);
   private readonly clipboardListeners = new Set<ClipboardListener>();
   private readonly settingsListeners = new Set<SettingsListener>();
   private readonly syncStatusListeners = new Set<SyncStatusListener>();
@@ -477,22 +659,34 @@ class MockPalexBackend {
     settings?: Partial<AppSettings>;
     clips?: ClipboardEntryDto[];
     syncToken?: string | null;
+    lanSecret?: string | null;
     syncStatus?: SyncStatusDto;
   }): void {
-    this.clips = overrides?.clips ? overrides.clips.map((c) => ({ ...c })) : createInitialClips(Date.now());
+    this.clips = overrides?.clips
+      ? overrides.clips.map((c) => ({ ...c }))
+      : createInitialClips(Date.now());
     const defaults = createDefaultSettings();
     this.syncToken = overrides?.syncToken ?? null;
+    this.lanSecret = overrides?.lanSecret ?? null;
     this.settings = {
       ...defaults,
       ...overrides?.settings,
       denylistApps: overrides?.settings?.denylistApps
         ? [...overrides.settings.denylistApps]
         : [...defaults.denylistApps],
+      lanPeers: overrides?.settings?.lanPeers
+        ? [...overrides.settings.lanPeers]
+        : [...defaults.lanPeers],
+      lanPort: clampLanPort(overrides?.settings?.lanPort ?? defaults.lanPort),
       hasSyncToken: this.syncToken !== null,
+      hasLanSecret: this.lanSecret !== null,
     };
     this.syncStatus = overrides?.syncStatus
-      ? { ...overrides.syncStatus }
-      : resolveInitialPreviewSyncStatus();
+      ? {
+          ...overrides.syncStatus,
+          peers: overrides.syncStatus.peers.map((p) => ({ ...p })),
+        }
+      : resolveInitialPreviewSyncStatus(this.settings);
     persistSettings(this.settings);
   }
 
@@ -518,7 +712,10 @@ class MockPalexBackend {
   }
 
   setSyncStatusForTest(next: SyncStatusDto): void {
-    this.syncStatus = { ...next };
+    this.syncStatus = {
+      ...next,
+      peers: next.peers.map((p) => ({ ...p })),
+    };
     this.emitSyncStatus();
   }
 
@@ -536,7 +733,7 @@ class MockPalexBackend {
   }
 
   private emitSyncStatus(): void {
-    const snapshot = { ...this.syncStatus };
+    const snapshot = this.cloneSyncStatus();
     for (const listener of this.syncStatusListeners) {
       listener(snapshot);
     }
@@ -546,28 +743,122 @@ class MockPalexBackend {
     return {
       ...this.settings,
       hasSyncToken: this.syncToken !== null,
+      hasLanSecret: this.lanSecret !== null,
       denylistApps: [...this.settings.denylistApps],
+      lanPeers: [...this.settings.lanPeers],
+    };
+  }
+
+  private cloneSyncStatus(): SyncStatusDto {
+    return {
+      ...this.syncStatus,
+      peers: this.syncStatus.peers.map((p) => ({ ...p })),
     };
   }
 
   private reconcileMockSync(): void {
+    const mode = this.settings.syncMode;
+
     if (!this.settings.syncEnabled) {
       this.syncStatus = {
+        mode,
         state: "disabled",
         latestSeq: this.syncStatus.latestSeq,
         latencyMs: null,
         pendingCount: 0,
+        connectedPeers: 0,
+        listenPort: null,
+        peers: [],
         message: null,
       };
       this.emitSyncStatus();
       return;
     }
+
+    if (mode === "lan_p2p") {
+      if (!this.lanSecret) {
+        this.syncStatus = {
+          mode: "lan_p2p",
+          state: "disabled",
+          latestSeq: 0,
+          latencyMs: null,
+          pendingCount: 0,
+          connectedPeers: 0,
+          listenPort: null,
+          peers: [],
+          message: "Save a LAN pairing key in Keychain to start P2P sync.",
+        };
+        this.emitSyncStatus();
+        return;
+      }
+
+      if (this.lanSecret === "wrong-key") {
+        this.syncStatus = {
+          mode: "lan_p2p",
+          state: "auth_error",
+          latestSeq: 0,
+          latencyMs: null,
+          pendingCount: 0,
+          connectedPeers: 0,
+          listenPort: this.settings.lanPort,
+          peers: [],
+          message: "LAN peer rejected pairing key (handshake auth failed)",
+        };
+        this.emitSyncStatus();
+        return;
+      }
+
+      const now = Date.now();
+      const multicastPeers = this.settings.lanDiscoveryEnabled
+        ? createMockMulticastPeers(now, this.settings.lanPort)
+        : [];
+      const manualPeers = buildManualPeerDtos(this.settings.lanPeers, now);
+      const peers = [...multicastPeers, ...manualPeers];
+      const connectedCount = peers.filter((p) => p.connected).length;
+
+      if (connectedCount === 0) {
+        this.syncStatus = {
+          mode: "lan_p2p",
+          state: "connecting",
+          latestSeq: 0,
+          latencyMs: null,
+          pendingCount: 0,
+          connectedPeers: 0,
+          listenPort: this.settings.lanPort,
+          peers: [],
+          message: null,
+        };
+      } else {
+        const latencies = peers
+          .map((p) => p.latencyMs)
+          .filter((ms): ms is number => typeof ms === "number");
+        const bestLatency = latencies.length > 0 ? Math.min(...latencies) : 2;
+        this.syncStatus = {
+          mode: "lan_p2p",
+          state: "connected",
+          latestSeq: 0,
+          latencyMs: bestLatency,
+          pendingCount: 0,
+          connectedPeers: connectedCount,
+          listenPort: this.settings.lanPort,
+          peers,
+          message: null,
+        };
+      }
+      this.emitSyncStatus();
+      return;
+    }
+
     if (!this.settings.relayUrl.trim()) {
       this.syncStatus = {
+        mode: "relay",
         state: "disabled",
         latestSeq: this.syncStatus.latestSeq,
         latencyMs: null,
         pendingCount: 0,
+        connectedPeers: 0,
+        listenPort: null,
+        peers: [],
         message: "Relay URL is required to enable sync.",
       };
       this.emitSyncStatus();
@@ -575,10 +866,14 @@ class MockPalexBackend {
     }
     if (!this.syncToken) {
       this.syncStatus = {
+        mode: "relay",
         state: "disabled",
         latestSeq: this.syncStatus.latestSeq,
         latencyMs: null,
         pendingCount: 0,
+        connectedPeers: 0,
+        listenPort: null,
+        peers: [],
         message: "Save a relay Bearer token in Keychain to sync.",
       };
       this.emitSyncStatus();
@@ -586,20 +881,28 @@ class MockPalexBackend {
     }
     if (this.syncToken === "wrong-token") {
       this.syncStatus = {
+        mode: "relay",
         state: "auth_error",
         latestSeq: this.syncStatus.latestSeq,
         latencyMs: null,
         pendingCount: 0,
+        connectedPeers: 0,
+        listenPort: null,
+        peers: [],
         message: "Relay rejected authentication (401 unauthorized)",
       };
       this.emitSyncStatus();
       return;
     }
     this.syncStatus = {
+      mode: "relay",
       state: "connected",
       latestSeq: Math.max(this.syncStatus.latestSeq, 12),
       latencyMs: 4,
       pendingCount: 0,
+      connectedPeers: 0,
+      listenPort: null,
+      peers: [],
       message: null,
     };
     this.emitSyncStatus();
@@ -902,9 +1205,19 @@ class MockPalexBackend {
           .filter((item) => item.length > 0),
       ),
     );
+    const cleanedLanPeers = Array.from(
+      new Set(
+        (params.settings.lanPeers ?? [])
+          .map((item) => item.trim())
+          .filter((item) => item.length > 0),
+      ),
+    );
     const cleanedDeviceId = params.settings.deviceId.trim() || this.settings.deviceId;
+    const nextMode: SyncMode =
+      params.settings.syncMode === "lan_p2p" ? "lan_p2p" : "relay";
     this.settings = {
       ...params.settings,
+      syncMode: nextMode,
       maxClipboardItems: Math.max(50, Math.min(5000, Math.round(params.settings.maxClipboardItems))),
       clipboardRetentionDays: Math.max(
         1,
@@ -914,6 +1227,10 @@ class MockPalexBackend {
       relayUrl: params.settings.relayUrl.trim(),
       deviceId: cleanedDeviceId,
       hasSyncToken: this.syncToken !== null,
+      lanPort: clampLanPort(params.settings.lanPort),
+      lanDiscoveryEnabled: Boolean(params.settings.lanDiscoveryEnabled),
+      lanPeers: cleanedLanPeers,
+      hasLanSecret: this.lanSecret !== null,
     };
     persistSettings(this.settings);
     this.emitSettingsUpdated();
@@ -922,7 +1239,7 @@ class MockPalexBackend {
   }
 
   getSyncStatus(): SyncStatusDto {
-    return { ...this.syncStatus };
+    return this.cloneSyncStatus();
   }
 
   saveSyncToken(params: SaveSyncTokenParams): SaveSyncTokenResponse {
@@ -946,6 +1263,33 @@ class MockPalexBackend {
     this.emitSettingsUpdated();
     this.reconcileMockSync();
     return { hasSyncToken: false };
+  }
+
+  saveLanSecret(params: SaveLanSecretParams): SaveLanSecretResponse {
+    const trimmed = params.secret.trim();
+    if (trimmed.length < 8) {
+      throw new Error("pairing key must be at least 8 characters");
+    }
+    if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+      throw new Error("pairing key must not contain control characters");
+    }
+    this.lanSecret = trimmed;
+    this.settings = { ...this.settings, hasLanSecret: true };
+    this.emitSettingsUpdated();
+    this.reconcileMockSync();
+    return { hasLanSecret: true };
+  }
+
+  clearLanSecret(): SaveLanSecretResponse {
+    this.lanSecret = null;
+    this.settings = { ...this.settings, hasLanSecret: false };
+    this.emitSettingsUpdated();
+    this.reconcileMockSync();
+    return { hasLanSecret: false };
+  }
+
+  getLanPeers(): LanPeerDto[] {
+    return this.syncStatus.peers.map((p) => ({ ...p }));
   }
 
   testSyncConnection(params: TestSyncConnectionParams): SyncConnectionTestDto {
