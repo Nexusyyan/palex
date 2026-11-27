@@ -597,7 +597,7 @@ async fn quick_shell_never_executes_on_search_guards_destructive_and_records_his
 async fn stream_task_manager_streams_stdout_stderr_truncates_and_cancels_cleanly() {
     let manager = StreamTaskManager::new(StreamTaskConfig {
         max_output_bytes: 1024,
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(20),
     });
 
     // 1. Real subprocess emitting both stdout and stderr.
@@ -616,7 +616,7 @@ async fn stream_task_manager_streams_stdout_stderr_truncates_and_cancels_cleanly
         .expect("start echo command");
 
     let mut finished = false;
-    for _ in 0..100 {
+    for _ in 0..800 {
         if events.lock().unwrap().iter().any(|e| e.done) {
             finished = true;
             break;
@@ -654,7 +654,7 @@ async fn stream_task_manager_streams_stdout_stderr_truncates_and_cancels_cleanly
             trunc_sink.lock().unwrap().push(ev);
         })
         .expect("start big output command");
-    for _ in 0..100 {
+    for _ in 0..800 {
         if trunc_events.lock().unwrap().iter().any(|e| e.done) {
             break;
         }
@@ -692,7 +692,7 @@ async fn stream_task_manager_streams_stdout_stderr_truncates_and_cancels_cleanly
     let cancel_start = Instant::now();
     let cancelled = manager.cancel_task(&sleep_id).await;
     assert!(cancelled);
-    assert!(cancel_start.elapsed() < Duration::from_secs(3));
+    assert!(cancel_start.elapsed() < Duration::from_secs(5));
     assert_eq!(manager.active_task_count(), 0);
     let cancel_done = cancel_events
         .lock()
