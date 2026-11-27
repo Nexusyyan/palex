@@ -1,8 +1,10 @@
-//! Palex Tauri v2 desktop host library wiring `palex-core`, `palex-clipboard`, and the React UI.
+//! Palex Tauri v2 desktop host library wiring `palex-core`, `palex-clipboard`, `palex-sync`, and the React UI.
 
 pub mod commands;
 pub mod settings;
 pub mod state;
+pub mod sync_manager;
+pub mod token_store;
 
 use std::fs;
 use std::path::PathBuf;
@@ -16,37 +18,56 @@ use palex_core::{FrecencyStore, IconCache, IconCacheConfig, LauncherEngine};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
 
 use crate::commands::{
-    EVENT_CLIPBOARD_UPDATED, PALETTE_WINDOW_LABEL, hide_palette, open_or_focus_settings,
-    register_global_hotkey, show_palette_window, toggle_palette_window,
+    EVENT_CLIPBOARD_UPDATED, EVENT_SETTINGS_UPDATED, EVENT_SYNC_STATUS, PALETTE_WINDOW_LABEL,
+    hide_palette, open_or_focus_settings, register_global_hotkey, show_palette_window,
+    toggle_palette_window,
 };
-use crate::settings::load_settings;
+use crate::settings::{AppSettings, load_settings, save_settings};
 use crate::state::DesktopState;
+use crate::sync_manager::{DesktopEventSink, SyncStatusDto};
+use crate::token_store::KeyringTokenStore;
 
-fn resolve_device_id() -> String {
-    for key in ["COMPUTERNAME", "HOSTNAME", "HOST"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
+struct TauriEventSink {
+    app: AppHandle,
+}
+
+impl DesktopEventSink for TauriEventSink {
+    fn emit_clipboard_updated(&self) {
+        let _ = self.app.emit(EVENT_CLIPBOARD_UPDATED, ());
+    }
+
+    fn emit_settings_updated(&self, settings: &AppSettings) {
+        let _ = self.app.emit(EVENT_SETTINGS_UPDATED, settings);
+    }
+
+    fn emit_sync_status(&self, status: &SyncStatusDto) {
+        let _ = self.app.emit(EVENT_SYNC_STATUS, status);
+    }
+}
+
+fn resolve_data_and_cache_dirs(app: &tauri::App) -> Result<(PathBuf, PathBuf), String> {
+    if let Ok(raw) = std::env::var("PALEX_DATA_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let data_dir = PathBuf::from(trimmed);
+            let cache_dir = data_dir.join("cache");
+            return Ok((data_dir, cache_dir));
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        "mac-local".to_string()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        "win-local".to_string()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        "desktop-local".to_string()
-    }
+
+    let data_dir: PathBuf = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("failed to resolve app data dir: {err}"))?;
+    let cache_dir: PathBuf = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| data_dir.join("cache"));
+    Ok((data_dir, cache_dir))
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -78,7 +99,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "tray_toggle" => toggle_palette_window(app),
             "tray_settings" => {
                 hide_palette(app);
-                if let Err(err) = open_or_focus_settings(app) {
+                if let Err(err) = open_or_focus_settings(app, None) {
                     eprintln!("[palex] warning: {err}");
                 }
             }
@@ -95,7 +116,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             "tray_quit" => {
                 let state = app.state::<Arc<DesktopState>>();
-                state.stop_watcher();
+                state.shutdown();
                 app.exit(0);
             }
             _ => {}
@@ -123,20 +144,28 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
-            let data_dir: PathBuf = app
-                .path()
-                .app_data_dir()
-                .map_err(|err| format!("failed to resolve app data dir: {err}"))?;
-            let cache_dir: PathBuf = app
-                .path()
-                .app_cache_dir()
-                .unwrap_or_else(|_| data_dir.join("cache"));
+            let (data_dir, cache_dir) = resolve_data_and_cache_dirs(app)?;
 
             fs::create_dir_all(&data_dir)?;
             fs::create_dir_all(&cache_dir)?;
 
             let settings_path = data_dir.join("settings.json");
+            let needs_initial_save = match fs::read_to_string(&settings_path) {
+                Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|val| {
+                        val.get("deviceId")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().is_empty())
+                    })
+                    .unwrap_or(true),
+                Err(_) => true,
+            };
             let loaded_settings = load_settings(&settings_path);
+            if needs_initial_save {
+                // Persist auto-generated stable deviceId and OS locale on first launch or Phase 1 upgrade.
+                let _ = save_settings(&settings_path, &loaded_settings);
+            }
 
             let icon_cache = IconCache::new(IconCacheConfig::new(cache_dir.join("icons"))).ok();
             let frecency = FrecencyStore::load_or_default(data_dir.join("frecency.json"))
@@ -144,7 +173,7 @@ pub fn run() {
             let launcher = LauncherEngine::new(icon_cache, frecency);
 
             let mut clip_config =
-                ClipboardConfig::new(data_dir.join("clipboard"), resolve_device_id());
+                ClipboardConfig::new(data_dir.join("clipboard"), loaded_settings.device_id.clone());
             clip_config.poll_interval = DEFAULT_POLL_INTERVAL;
             clip_config.max_unpinned_items = loaded_settings.max_clipboard_items;
             clip_config.retention_days = loaded_settings.clipboard_retention_days;
@@ -158,25 +187,35 @@ pub fn run() {
             // Seed change token so pre-existing clipboard contents are not captured unexpectedly.
             let _ = clipboard.seed_change_token();
 
-            let desktop_state = Arc::new(DesktopState::new(
+            let token_store = Arc::new(KeyringTokenStore::from_env());
+            let sync_state_path = data_dir.join("sync-state.json");
+            let desktop_state = Arc::new(DesktopState::with_sync(
                 launcher,
                 Arc::clone(&clipboard),
                 loaded_settings.clone(),
                 settings_path,
+                sync_state_path,
+                token_store,
             ));
+            desktop_state.set_event_sink(Arc::new(TauriEventSink {
+                app: app.handle().clone(),
+            }));
 
             // Start low-power clipboard watcher (< 1.5 idle wakeups/s at 750ms interval).
-            let watcher_app_handle = app.handle().clone();
+            let watcher_state = Arc::clone(&desktop_state);
             match ClipboardWatcher::start(
                 Arc::clone(&clipboard),
                 DEFAULT_POLL_INTERVAL,
-                move |_item| {
-                    let _ = watcher_app_handle.emit(EVENT_CLIPBOARD_UPDATED, ());
+                move |item| {
+                    watcher_state.on_local_clip_captured(item);
                 },
             ) {
                 Ok(watcher) => desktop_state.attach_watcher(watcher),
                 Err(err) => eprintln!("[palex] warning: failed to start clipboard watcher: {err}"),
             }
+
+            // Reconcile background relay sync without blocking initial UI paint.
+            desktop_state.start_sync_if_enabled();
 
             // Register global shortcut without crashing on conflicts.
             if let Err(err) = register_global_hotkey(app.handle(), &loaded_settings.hotkey) {
@@ -219,6 +258,10 @@ pub fn run() {
             commands::refresh_app_index,
             commands::get_settings,
             commands::update_settings,
+            commands::get_sync_status,
+            commands::save_sync_token,
+            commands::clear_sync_token,
+            commands::test_sync_connection,
             commands::open_settings_window,
             commands::hide_palette_window,
         ])
@@ -228,7 +271,7 @@ pub fn run() {
     app.run(|app_handle, event| match event {
         RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<Arc<DesktopState>>() {
-                state.stop_watcher();
+                state.shutdown();
             }
         }
         #[cfg(target_os = "macos")]

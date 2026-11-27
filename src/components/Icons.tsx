@@ -280,3 +280,24 @@ export function AlertCircleIcon(props: IconProps) {
     </BaseSvg>
   );
 }
+
+export function CloudSyncIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M6.8 17.5h9.8a4.2 4.2 0 0 0 .8-8.3A5.8 5.8 0 0 0 6.2 7.8a4.6 4.6 0 0 0 .6 9.7Z" />
+      <path d="M10.2 12.2 12 10.4l1.8 1.8" />
+      <path d="M12 10.4v4.6" />
+    </BaseSvg>
+  );
+}
+
+export function KeyIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <circle cx="8" cy="15" r="4" />
+      <path d="m11 12 8.5-8.5" />
+      <path d="m16.5 6.5 2.5 2.5" />
+      <path d="m14 9 2 2" />
+    </BaseSvg>
+  );
+}

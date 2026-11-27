@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use palex_protocol::{ClipKind, DevicePlatform, EchoGuard, MAX_INLINE_TEXT_BYTES};
+use palex_protocol::{ClipItem, ClipKind, DevicePlatform, EchoGuard, MAX_INLINE_TEXT_BYTES};
 
 use crate::blob_store::{BlobStore, DEFAULT_THUMB_LRU_MAX_BYTES, GcReport, sha256_hex};
 use crate::error::{ClipboardError, ClipboardResult};
@@ -402,6 +402,114 @@ impl ClipboardService {
             .map_err(|_| ClipboardError::LockPoisoned)?
             .echo_window_ms;
         self.record_echo_suppression(sha256, now_ms, echo_window_ms)
+    }
+
+    /// Upserts a replicated remote protocol [`ClipItem`] into local SQLite storage without
+    /// downloading full image bytes, then applies retention pruning.
+    pub fn upsert_remote_item(&self, item: &ClipItem) -> ClipboardResult<StoredClipItem> {
+        let runtime = self
+            .settings
+            .read()
+            .map_err(|_| ClipboardError::LockPoisoned)?
+            .clone();
+        let now_ms = now_epoch_ms().max(item.created_at_ms);
+        let (stored, orphaned_paths) = {
+            let mut store = self
+                .store
+                .lock()
+                .map_err(|_| ClipboardError::LockPoisoned)?;
+            let stored = store.upsert_remote_item(item)?;
+            let prune = store.prune_retention(runtime.max_unpinned_items, 0, now_ms)?;
+            (stored, prune.orphaned_blob_paths)
+        };
+        if !orphaned_paths.is_empty() {
+            let _ = self.blob_store.delete_orphaned_paths(&orphaned_paths);
+        }
+        Ok(stored)
+    }
+
+    /// Attaches a lazily fetched local blob path and dimensions to an existing entry.
+    pub fn attach_blob(
+        &self,
+        id: &str,
+        blob_path: &str,
+        image_width: Option<u32>,
+        image_height: Option<u32>,
+    ) -> ClipboardResult<Option<StoredClipItem>> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        store.attach_blob(id, blob_path, image_width, image_height)
+    }
+
+    /// Stores lazily fetched remote image bytes in the local [`BlobStore`] and attaches
+    /// the resulting disk path and dimensions to entry `id`.
+    pub fn attach_remote_image_bytes(
+        &self,
+        id: &str,
+        bytes: &[u8],
+        preferred_mime: Option<&str>,
+    ) -> ClipboardResult<StoredClipItem> {
+        let asset = self.blob_store.store_image_bytes(bytes, preferred_mime)?;
+        let blob_path_str = asset.blob_path.to_string_lossy().into_owned();
+        let attached = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ClipboardError::LockPoisoned)?;
+            store.attach_blob(id, &blob_path_str, Some(asset.width), Some(asset.height))?
+        };
+        match attached {
+            Some(item) => Ok(item),
+            None => {
+                let is_referenced = {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| ClipboardError::LockPoisoned)?;
+                    store.is_blob_path_referenced(&blob_path_str)?
+                };
+                if !is_referenced {
+                    let _ = self.blob_store.delete_blob_and_thumb(&asset.blob_path);
+                }
+                Err(ClipboardError::NotFound(id.to_string()))
+            }
+        }
+    }
+
+    /// Updates the local device ID stamped onto newly captured items.
+    pub fn update_device_id(&self, device_id: impl Into<String>) -> ClipboardResult<()> {
+        let trimmed = device_id.into();
+        let trimmed = trimmed.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let mut settings = self
+            .settings
+            .write()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        settings.device_id = trimmed.to_string();
+        Ok(())
+    }
+
+    /// Returns the configured local device ID.
+    pub fn device_id(&self) -> ClipboardResult<String> {
+        Ok(self
+            .settings
+            .read()
+            .map_err(|_| ClipboardError::LockPoisoned)?
+            .device_id
+            .clone())
+    }
+
+    /// Returns the configured local device platform.
+    pub fn platform(&self) -> ClipboardResult<DevicePlatform> {
+        Ok(self
+            .settings
+            .read()
+            .map_err(|_| ClipboardError::LockPoisoned)?
+            .platform)
     }
 
     /// Lists stored clipboard entries using the given query filter.

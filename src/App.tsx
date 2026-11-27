@@ -6,9 +6,12 @@ import { I18nProvider, translate } from "./lib/i18n";
 import {
   closeCurrentWindow,
   getSettings,
+  getSyncStatus,
   isTauriRuntime,
   openSettingsWindow,
+  subscribeSettingsSection,
   subscribeSettingsUpdated,
+  subscribeSyncStatus,
   updateSettings,
 } from "./lib/ipc";
 import { DEFAULT_DENYLIST_APPS, detectInitialLocale } from "./lib/mockBackend";
@@ -18,9 +21,28 @@ import {
   resolveTheme,
   subscribeSystemThemeChange,
 } from "./lib/theme";
-import type { AppSettings, LocaleCode, ResolvedTheme, ThemeMode } from "./types/ipc";
+import type {
+  AppSettings,
+  LocaleCode,
+  ResolvedTheme,
+  SettingsSectionId,
+  SyncStatusDto,
+  ThemeMode,
+} from "./types/ipc";
 
 export type AppViewMode = "palette" | "settings";
+
+const VALID_SETTINGS_SECTIONS: readonly SettingsSectionId[] = [
+  "general",
+  "clipboard",
+  "privacy",
+  "sync",
+  "appearance",
+];
+
+function isValidSection(raw: string | null): raw is SettingsSectionId {
+  return raw !== null && (VALID_SETTINGS_SECTIONS as readonly string[]).includes(raw);
+}
 
 function resolveInitialView(): AppViewMode {
   if (typeof window === "undefined") return "palette";
@@ -31,6 +53,16 @@ function resolveInitialView(): AppViewMode {
     return "settings";
   }
   return "palette";
+}
+
+function resolveInitialSettingsSection(): SettingsSectionId {
+  if (typeof window !== "undefined") {
+    const querySection = new URLSearchParams(window.location.search).get("section");
+    if (isValidSection(querySection)) {
+      return querySection;
+    }
+  }
+  return "general";
 }
 
 function resolveInitialThemeHint(): ThemeMode {
@@ -62,14 +94,31 @@ function createFallbackSettings(): AppSettings {
     clipboardRetentionDays: 30,
     denylistApps: [...DEFAULT_DENYLIST_APPS],
     launchAtLogin: false,
+    syncEnabled: false,
+    relayUrl: "",
+    deviceId: "mac-local",
+    autoCopyRemoteText: false,
+    hasSyncToken: false,
   };
 }
+
+const DEFAULT_SYNC_STATUS: SyncStatusDto = {
+  state: "disabled",
+  latestSeq: 0,
+  latencyMs: null,
+  pendingCount: 0,
+  message: null,
+};
 
 export function App({ initialView }: { initialView?: AppViewMode }) {
   const [view, setView] = useState<AppViewMode>(
     () => initialView ?? resolveInitialView(),
   );
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>(
+    resolveInitialSettingsSection,
+  );
   const [settings, setSettings] = useState<AppSettings>(createFallbackSettings);
+  const [syncStatus, setSyncStatus] = useState<SyncStatusDto>(DEFAULT_SYNC_STATUS);
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
     resolveTheme(resolveInitialThemeHint()),
   );
@@ -87,6 +136,21 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
     }, 2400);
   }, []);
 
+  const refreshSettingsAndSync = useCallback(async () => {
+    try {
+      const [loadedSettings, loadedSync] = await Promise.all([
+        getSettings(),
+        getSyncStatus(),
+      ]);
+      setSettings(loadedSettings);
+      if (loadedSync) {
+        setSyncStatus(loadedSync);
+      }
+    } catch {
+      // Keep current state if backend is unavailable.
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) {
@@ -99,21 +163,56 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
     let active = true;
     void getSettings()
       .then((loaded) => {
-        if (!active) return;
+        if (!active || !loaded) return;
         setSettings(loaded);
       })
       .catch(() => {
         // Keep fallback settings if backend is unavailable.
       });
 
-    let unlisten: (() => void) | null = null;
+    void getSyncStatus()
+      .then((status) => {
+        if (!active || !status) return;
+        setSyncStatus(status);
+      })
+      .catch(() => {
+        // Keep default disabled status if backend is unavailable.
+      });
+
+    let unlistenSettings: (() => void) | null = null;
     void subscribeSettingsUpdated((next) => {
       if (active) {
         setSettings(next);
       }
     }).then((fn) => {
       if (active) {
-        unlisten = fn;
+        unlistenSettings = fn;
+      } else {
+        fn();
+      }
+    });
+
+    let unlistenSync: (() => void) | null = null;
+    void subscribeSyncStatus((next) => {
+      if (active) {
+        setSyncStatus(next);
+      }
+    }).then((fn) => {
+      if (active) {
+        unlistenSync = fn;
+      } else {
+        fn();
+      }
+    });
+
+    let unlistenSection: (() => void) | null = null;
+    void subscribeSettingsSection((targetSection) => {
+      if (active && isValidSection(targetSection)) {
+        setSettingsSection(targetSection);
+      }
+    }).then((fn) => {
+      if (active) {
+        unlistenSection = fn;
       } else {
         fn();
       }
@@ -121,7 +220,9 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
 
     return () => {
       active = false;
-      if (unlisten) unlisten();
+      if (unlistenSettings) unlistenSettings();
+      if (unlistenSync) unlistenSync();
+      if (unlistenSection) unlistenSection();
     };
   }, []);
 
@@ -169,29 +270,50 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
     void handleUpdateSettings({ ...settings, theme: nextTheme }, msg);
   }, [handleUpdateSettings, resolvedTheme, settings]);
 
-  const syncBrowserUrlView = useCallback((nextView: AppViewMode) => {
-    if (typeof window === "undefined" || isTauriRuntime()) return;
-    try {
-      const url = new URL(window.location.href);
-      if (nextView === "settings") {
-        url.searchParams.set("view", "settings");
-      } else {
-        url.searchParams.delete("view");
+  const syncBrowserUrlView = useCallback(
+    (nextView: AppViewMode, section?: SettingsSectionId) => {
+      if (typeof window === "undefined" || isTauriRuntime()) return;
+      try {
+        const url = new URL(window.location.href);
+        if (nextView === "settings") {
+          url.searchParams.set("view", "settings");
+          if (section) {
+            url.searchParams.set("section", section);
+          }
+        } else {
+          url.searchParams.delete("view");
+          url.searchParams.delete("section");
+        }
+        window.history.replaceState(null, "", url.toString());
+      } catch {
+        // Ignore history restrictions in non-standard test origins.
       }
-      window.history.replaceState(null, "", url.toString());
-    } catch {
-      // Ignore history restrictions in non-standard test origins.
-    }
-  }, []);
+    },
+    [],
+  );
 
-  const handleOpenSettings = useCallback(() => {
-    if (isTauriRuntime()) {
-      void openSettingsWindow();
-    } else {
-      setView("settings");
-      syncBrowserUrlView("settings");
-    }
-  }, [syncBrowserUrlView]);
+  const handleOpenSettings = useCallback(
+    (section?: SettingsSectionId) => {
+      if (isTauriRuntime()) {
+        void openSettingsWindow(section);
+      } else {
+        if (section) {
+          setSettingsSection(section);
+        }
+        setView("settings");
+        syncBrowserUrlView("settings", section);
+      }
+    },
+    [syncBrowserUrlView],
+  );
+
+  const handleSectionChange = useCallback(
+    (next: SettingsSectionId) => {
+      setSettingsSection(next);
+      syncBrowserUrlView("settings", next);
+    },
+    [syncBrowserUrlView],
+  );
 
   const handleBackToPalette = useCallback(() => {
     if (isTauriRuntime()) {
@@ -207,14 +329,19 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
       {view === "settings" ? (
         <SettingsView
           settings={settings}
+          syncStatus={syncStatus}
+          section={settingsSection}
           resolvedTheme={resolvedTheme}
+          onSectionChange={handleSectionChange}
           onUpdateSettings={handleUpdateSettings}
+          onRefreshState={refreshSettingsAndSync}
           onBackToPalette={handleBackToPalette}
           onNotify={notify}
         />
       ) : (
         <CommandPalette
           resolvedTheme={resolvedTheme}
+          syncStatus={syncStatus}
           onToggleTheme={handleToggleTheme}
           onOpenSettings={handleOpenSettings}
           onNotify={notify}

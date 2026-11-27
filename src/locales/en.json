@@ -121,13 +121,23 @@
     "denylistAdded": "Added {app} to privacy denylist",
     "denylistRemoved": "Removed {app} from privacy denylist",
     "paletteHidden": "Palette dismissed (preview mode)",
-    "quitRequested": "Quit command sent"
+    "quitRequested": "Quit command sent",
+    "tokenSaved": "Sync token saved to Keychain",
+    "tokenCleared": "Sync token removed from Keychain",
+    "tokenError": "Unable to update sync token",
+    "syncEnabled": "Cross-device sync enabled",
+    "syncDisabled": "Cross-device sync disabled"
   },
   "sync": {
     "connected": "Synced",
     "localOnly": "Local only",
+    "localReady": "Local ready",
     "offline": "Offline",
-    "reconnecting": "Reconnecting..."
+    "connecting": "Connecting...",
+    "reconnecting": "Reconnecting...",
+    "authError": "Auth error",
+    "openSettings": "Open Sync & Relay settings",
+    "latency": "{ms} ms"
   },
   "settings": {
     "title": "Settings",
@@ -151,6 +161,7 @@
       "generalDesc": "Global activation shortcut, startup preference, and local application index.",
       "clipboardDesc": "Control how many recent text and thumbnail entries Palex keeps on disk.",
       "privacyDesc": "Keep secrets, password managers, and concealed OS pasteboard items out of history.",
+      "syncDesc": "Connect to your private relay for real-time cross-device clipboard sync with Keychain token security.",
       "appearanceDesc": "Personalize Warm Paper Studio light and dark surfaces and interface language."
     },
     "generalFields": {
@@ -185,6 +196,38 @@
       "denylistEmpty": "No applications in denylist.",
       "denylistRemove": "Remove {app}",
       "restoreDefaults": "Restore Defaults"
+    },
+    "syncFields": {
+      "statusTitle": "Relay Sync Status",
+      "statusIdleNote": "Clipboard history stays on this device until sync is enabled.",
+      "statusConnectedNote": "Connected to your private relay. Text and image thumbnails sync in real time.",
+      "statusConnectingNote": "Connecting to your private relay server...",
+      "cursorLabel": "Seq Cursor",
+      "latencyLabel": "Latency",
+      "pendingLabel": "Pending",
+      "enableTitle": "Enable Cross-Device Sync",
+      "enableDesc": "Sync text items and lightweight image thumbnails via your private relay. Full images download lazily on copy.",
+      "autoCopyTitle": "Auto-Copy Remote Text",
+      "autoCopyDesc": "Write incoming remote text clips directly to this device's clipboard with EchoGuard loop protection.",
+      "relayUrlTitle": "Relay Server URL",
+      "relayUrlDesc": "Base URL of your private palex-relay instance (http, https, ws, or wss).",
+      "relayUrlPlaceholder": "https://relay.example.com",
+      "deviceIdTitle": "Device ID",
+      "deviceIdDesc": "Stable ASCII identifier shown on peer devices for origin attribution.",
+      "deviceIdPlaceholder": "mac-a1b2c3d4",
+      "saveEndpointButton": "Save",
+      "tokenTitle": "Relay Bearer Token",
+      "tokenDesc": "Stored exclusively in OS Keychain / Credential Manager. Never persisted in settings.json or logs.",
+      "tokenSaved": "Saved in Keychain",
+      "tokenMissing": "Not configured",
+      "tokenPlaceholder": "Enter Bearer token...",
+      "saveTokenButton": "Save Token",
+      "clearTokenButton": "Clear Token",
+      "diagnosticsTitle": "Connection Diagnostics",
+      "diagnosticsDesc": "Check /health latency and Bearer token authentication against your relay.",
+      "testButton": "Test Connection",
+      "testingButton": "Testing...",
+      "testConnected": "Connected | v{version} | {latency} ms | {devices} device(s)"
     },
     "appearanceFields": {
       "themeTitle": "Color Theme",

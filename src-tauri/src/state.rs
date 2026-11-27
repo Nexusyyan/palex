@@ -1,10 +1,11 @@
 //! Shared GUI-independent desktop application state wiring `palex-core` and `palex-clipboard`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use palex_clipboard::{
-    ClipListOrder, ClipListQuery, ClipboardService, ClipboardWatcher, StoredClipItem,
+    CaptureOutcome, ClipListOrder, ClipListQuery, ClipboardService, ClipboardWatcher,
+    StoredClipItem,
 };
 use palex_core::{
     CMD_CLEAR_CLIPBOARD, CMD_QUIT, CMD_REFRESH_APPS, CMD_SETTINGS, CMD_TOGGLE_THEME,
@@ -15,6 +16,11 @@ use palex_protocol::{ClipKind, DevicePlatform};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{AppSettings, ThemeMode, save_settings};
+use crate::sync_manager::{
+    DesktopEventSink, NoopEventSink, SaveSyncTokenResponse, SyncConnectionTestDto, SyncManager,
+    SyncStatusDto,
+};
+use crate::token_store::{MemoryTokenStore, TokenStore};
 
 /// Prefix applied to clipboard entry IDs in `PaletteResultItem.id`.
 pub const CLIP_ID_PREFIX: &str = "clip:";
@@ -184,37 +190,92 @@ pub fn strip_clip_prefix(id: &str) -> &str {
     id.strip_prefix(CLIP_ID_PREFIX).unwrap_or(id)
 }
 
-/// Thread-safe desktop application state shared across Tauri commands, tray actions, and watcher.
+/// Thread-safe desktop application state shared across Tauri commands, tray actions, watcher, and sync.
 pub struct DesktopState {
     launcher: Mutex<LauncherEngine>,
     clipboard: Arc<ClipboardService>,
-    settings: RwLock<AppSettings>,
+    settings: Arc<RwLock<AppSettings>>,
     settings_path: PathBuf,
+    token_store: Arc<dyn TokenStore>,
+    event_sink: Arc<RwLock<Arc<dyn DesktopEventSink>>>,
+    sync_manager: Arc<SyncManager>,
     last_calculator_value: Mutex<Option<String>>,
     watcher: Mutex<Option<ClipboardWatcher>>,
 }
 
 impl DesktopState {
-    /// Creates a new desktop state container from initialized core services.
+    /// Creates a desktop state container with an isolated in-memory token store (convenience for tests).
     pub fn new(
         launcher: LauncherEngine,
         clipboard: Arc<ClipboardService>,
         settings: AppSettings,
         settings_path: PathBuf,
     ) -> Self {
+        let sync_state_path = settings_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("sync-state.json"))
+            .unwrap_or_else(|| PathBuf::from("sync-state.json"));
+        Self::with_sync(
+            launcher,
+            clipboard,
+            settings,
+            settings_path,
+            sync_state_path,
+            Arc::new(MemoryTokenStore::new()),
+        )
+    }
+
+    /// Creates a desktop state container wired with a `TokenStore` and persisted sync cursor path.
+    pub fn with_sync(
+        launcher: LauncherEngine,
+        clipboard: Arc<ClipboardService>,
+        settings: AppSettings,
+        settings_path: PathBuf,
+        sync_state_path: PathBuf,
+        token_store: Arc<dyn TokenStore>,
+    ) -> Self {
+        let sanitized = settings.sanitized();
+        let _ = clipboard.update_device_id(&sanitized.device_id);
+        let shared_settings = Arc::new(RwLock::new(sanitized));
+        let event_sink: Arc<RwLock<Arc<dyn DesktopEventSink>>> =
+            Arc::new(RwLock::new(Arc::new(NoopEventSink)));
+        let sync_manager = Arc::new(SyncManager::new(
+            Arc::clone(&clipboard),
+            Arc::clone(&shared_settings),
+            Arc::clone(&token_store),
+            sync_state_path,
+            Arc::clone(&event_sink),
+        ));
+
         Self {
             launcher: Mutex::new(launcher),
             clipboard,
-            settings: RwLock::new(settings.sanitized()),
+            settings: shared_settings,
             settings_path,
+            token_store,
+            event_sink,
+            sync_manager,
             last_calculator_value: Mutex::new(None),
             watcher: Mutex::new(None),
+        }
+    }
+
+    /// Attaches a UI event sink (for example the Tauri `AppHandle` emitter).
+    pub fn set_event_sink(&self, sink: Arc<dyn DesktopEventSink>) {
+        if let Ok(mut guard) = self.event_sink.write() {
+            *guard = sink;
         }
     }
 
     /// Returns a handle to the underlying clipboard service.
     pub fn clipboard(&self) -> Arc<ClipboardService> {
         Arc::clone(&self.clipboard)
+    }
+
+    /// Returns a handle to the sync lifecycle manager.
+    pub fn sync_manager(&self) -> Arc<SyncManager> {
+        Arc::clone(&self.sync_manager)
     }
 
     /// Stores the active background clipboard watcher for cooperative shutdown on exit.
@@ -231,6 +292,48 @@ impl DesktopState {
         {
             watcher.stop();
         }
+    }
+
+    /// Cleanly stops both the clipboard watcher and the background sync client.
+    pub fn shutdown(&self) {
+        self.stop_watcher();
+        self.sync_manager.shutdown_blocking();
+    }
+
+    /// Async shutdown helper for tests and async runtimes.
+    pub async fn shutdown_async(&self) {
+        self.stop_watcher();
+        self.sync_manager.shutdown_async().await;
+    }
+
+    /// Schedules initial sync reconciliation on startup (non-blocking).
+    pub fn start_sync_if_enabled(&self) {
+        self.sync_manager.schedule_reconcile(false);
+    }
+
+    /// Handles a locally captured clipboard item from `ClipboardWatcher`: notifies UI and pushes to sync.
+    pub fn on_local_clip_captured(&self, item: StoredClipItem) {
+        if let Ok(guard) = self.event_sink.read() {
+            guard.emit_clipboard_updated();
+        }
+        self.sync_manager.spawn_push_captured_item(item);
+    }
+
+    /// Polls the OS clipboard once and awaits any sync blob upload + metadata push (for deterministic E2E tests).
+    pub async fn poll_clipboard_once_and_sync(&self) -> Result<CaptureOutcome, String> {
+        let outcome = self
+            .clipboard
+            .poll_once()
+            .map_err(|err| format!("failed to poll clipboard: {err}"))?;
+        if let CaptureOutcome::Captured(ref item) = outcome {
+            if let Ok(guard) = self.event_sink.read() {
+                guard.emit_clipboard_updated();
+            }
+            self.sync_manager
+                .push_captured_item_async((**item).clone())
+                .await?;
+        }
+        Ok(outcome)
     }
 
     /// Rescans installed applications and updates the bounded 64px icon cache.
@@ -353,6 +456,37 @@ impl DesktopState {
         })
     }
 
+    /// Executes a palette selection asynchronously, lazily fetching remote image blobs on demand.
+    pub async fn execute_palette_item_async(
+        &self,
+        id: &str,
+        category: PaletteCategory,
+        mode: ExecuteMode,
+    ) -> Result<ExecuteOutcome, String> {
+        if category == PaletteCategory::Clipboard {
+            let raw_id = strip_clip_prefix(id);
+            let maybe_item = self
+                .clipboard
+                .get_item(raw_id)
+                .map_err(|err| format!("failed to read clipboard item: {err}"))?;
+            if let Some(item) = maybe_item
+                && item.kind == ClipKind::Image
+            {
+                let needs_fetch = match item.blob_path.as_deref() {
+                    Some(path) => !Path::new(path).is_file(),
+                    None => true,
+                };
+                if needs_fetch {
+                    let bytes = self.sync_manager.fetch_blob(&item.sha256).await?;
+                    self.clipboard
+                        .attach_remote_image_bytes(&item.id, &bytes, Some(&item.mime))
+                        .map_err(|err| format!("failed to store fetched remote image: {err}"))?;
+                }
+            }
+        }
+        self.execute_palette_item(id, category, mode)
+    }
+
     /// Executes a palette selection and returns a structured response plus window side effects.
     pub fn execute_palette_item(
         &self,
@@ -398,12 +532,13 @@ impl DesktopState {
 
             PaletteCategory::Clipboard => {
                 let raw_id = strip_clip_prefix(id);
-                if mode == ExecuteMode::CopyPlain {
-                    let item = self
-                        .clipboard
-                        .get_item(raw_id)
-                        .map_err(|err| format!("failed to read clipboard item: {err}"))?
-                        .ok_or_else(|| format!("clipboard item not found: {raw_id}"))?;
+                let item = self
+                    .clipboard
+                    .get_item(raw_id)
+                    .map_err(|err| format!("failed to read clipboard item: {err}"))?
+                    .ok_or_else(|| format!("clipboard item not found: {raw_id}"))?;
+
+                if mode == ExecuteMode::CopyPlain && item.kind != ClipKind::Image {
                     let text = item.inline_text.as_deref().unwrap_or(&item.preview_text);
                     self.clipboard
                         .copy_plain_text(text, true)
@@ -426,7 +561,11 @@ impl DesktopState {
                         .map_err(|err| format!("failed to copy clipboard item: {err}"))?;
                     Ok(ExecuteOutcome {
                         response: ExecutePaletteItemResponse {
-                            action: "copied_clip".to_string(),
+                            action: if mode == ExecuteMode::CopyPlain {
+                                "copied_plain".to_string()
+                            } else {
+                                "copied_clip".to_string()
+                            },
                             message: copied.preview_text,
                         },
                         hide_palette: false,
@@ -581,13 +720,16 @@ impl DesktopState {
         })
     }
 
-    /// Deletes a single clipboard entry and cleans up any orphaned disk blobs.
+    /// Deletes a single clipboard entry locally, cleans up orphaned blobs, and propagates tombstone if syncing.
     pub fn delete_clip(&self, id: &str) -> Result<DeleteClipResponse, String> {
         let raw_id = strip_clip_prefix(id);
         let deleted = self
             .clipboard
             .delete_item(raw_id)
             .map_err(|err| format!("failed to delete clipboard item: {err}"))?;
+        if deleted {
+            self.sync_manager.propagate_delete(raw_id);
+        }
         Ok(DeleteClipResponse { deleted })
     }
 
@@ -600,23 +742,53 @@ impl DesktopState {
         Ok(ClearUnpinnedClipsResponse { removed_count })
     }
 
-    /// Returns a snapshot of current persisted settings.
+    /// Returns a snapshot of current persisted settings with live `has_sync_token` computed from `TokenStore`.
     pub fn get_settings(&self) -> Result<AppSettings, String> {
+        let has_token = self.token_store.has_token().unwrap_or(false);
         self.settings
             .read()
-            .map(|guard| guard.clone())
+            .map(|guard| guard.clone().with_has_sync_token(has_token))
             .map_err(|_| "settings lock poisoned".to_string())
     }
 
-    /// Persists updated settings, syncs clipboard privacy/retention, and reports if hotkey changed.
+    /// Persists updated settings, syncs clipboard privacy/retention/device_id, and schedules sync reconcile.
     pub fn update_settings(&self, incoming: AppSettings) -> Result<(AppSettings, bool), String> {
+        let (saved, hotkey_changed) = self.persist_settings_inner(incoming)?;
+        self.sync_manager.schedule_reconcile(false);
+        Ok((saved, hotkey_changed))
+    }
+
+    /// Async settings update that awaits `SyncClient` reconciliation before returning.
+    pub async fn update_settings_async(
+        &self,
+        incoming: AppSettings,
+    ) -> Result<(AppSettings, bool, SyncStatusDto), String> {
+        let (saved, hotkey_changed) = self.persist_settings_inner(incoming)?;
+        let status = self.sync_manager.reconcile(false).await;
+        Ok((saved, hotkey_changed, status))
+    }
+
+    fn persist_settings_inner(&self, mut incoming: AppSettings) -> Result<(AppSettings, bool), String> {
+        let (hotkey_changed, existing_device_id) = {
+            let current = self
+                .settings
+                .read()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            (
+                current.hotkey != incoming.hotkey.trim(),
+                current.device_id.clone(),
+            )
+        };
+        if incoming.device_id.trim().is_empty() {
+            incoming.device_id = existing_device_id;
+        }
         let sanitized = incoming.sanitized();
         let hotkey_changed = {
             let current = self
                 .settings
                 .read()
                 .map_err(|_| "settings lock poisoned".to_string())?;
-            current.hotkey != sanitized.hotkey
+            hotkey_changed || current.hotkey != sanitized.hotkey
         };
 
         save_settings(&self.settings_path, &sanitized)?;
@@ -630,6 +802,9 @@ impl DesktopState {
                 sanitized.clipboard_retention_days,
             )
             .map_err(|err| format!("failed to update clipboard retention: {err}"))?;
+        self.clipboard
+            .update_device_id(&sanitized.device_id)
+            .map_err(|err| format!("failed to update clipboard device_id: {err}"))?;
         let _ = self.clipboard.prune_retention();
 
         {
@@ -640,7 +815,55 @@ impl DesktopState {
             *guard = sanitized.clone();
         }
 
-        Ok((sanitized, hotkey_changed))
+        let has_token = self.token_store.has_token().unwrap_or(false);
+        Ok((sanitized.with_has_sync_token(has_token), hotkey_changed))
+    }
+
+    /// Returns live sync status DTO.
+    pub fn get_sync_status(&self) -> SyncStatusDto {
+        self.sync_manager.status()
+    }
+
+    /// Validates and saves the relay Bearer token in OS Keychain, restarting sync if enabled.
+    pub async fn save_sync_token_async(
+        &self,
+        token: &str,
+    ) -> Result<(SaveSyncTokenResponse, AppSettings, SyncStatusDto), String> {
+        self.token_store.set_token(token)?;
+        let status = self.sync_manager.reconcile(true).await;
+        let updated_settings = self.get_settings()?;
+        Ok((
+            SaveSyncTokenResponse {
+                has_sync_token: updated_settings.has_sync_token,
+            },
+            updated_settings,
+            status,
+        ))
+    }
+
+    /// Removes the relay Bearer token from OS Keychain and cleanly stops active sync.
+    pub async fn clear_sync_token_async(
+        &self,
+    ) -> Result<(SaveSyncTokenResponse, AppSettings, SyncStatusDto), String> {
+        self.token_store.delete_token()?;
+        let status = self.sync_manager.reconcile(true).await;
+        let updated_settings = self.get_settings()?;
+        Ok((
+            SaveSyncTokenResponse {
+                has_sync_token: updated_settings.has_sync_token,
+            },
+            updated_settings,
+            status,
+        ))
+    }
+
+    /// Tests connectivity and Bearer authentication against `relay_url`.
+    pub async fn test_sync_connection(
+        &self,
+        relay_url: &str,
+        token: Option<&str>,
+    ) -> SyncConnectionTestDto {
+        self.sync_manager.test_connection(relay_url, token).await
     }
 }
 
@@ -973,6 +1196,7 @@ mod tests {
             clipboard_retention_days: 7,
             denylist_apps: vec!["SecretVault".to_string(), "secretvault".to_string()],
             launch_at_login: true,
+            ..AppSettings::default()
         };
 
         let (saved, hotkey_changed) = state.update_settings(next).expect("update settings");

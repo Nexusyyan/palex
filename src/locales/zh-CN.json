@@ -121,13 +121,23 @@
     "denylistAdded": "已将 {app} 加入隐私忽略列表",
     "denylistRemoved": "已将 {app} 移出隐私忽略列表",
     "paletteHidden": "已隐藏命令面板（预览模式）",
-    "quitRequested": "已发送退出指令"
+    "quitRequested": "已发送退出指令",
+    "tokenSaved": "同步令牌已存入钥匙串",
+    "tokenCleared": "已从钥匙串清除同步令牌",
+    "tokenError": "更新同步令牌失败",
+    "syncEnabled": "已启用跨设备同步",
+    "syncDisabled": "已关闭跨设备同步"
   },
   "sync": {
     "connected": "已同步",
     "localOnly": "仅本地",
+    "localReady": "本地就绪",
     "offline": "离线",
-    "reconnecting": "正在重连..."
+    "connecting": "正在连接...",
+    "reconnecting": "正在重连...",
+    "authError": "鉴权失败",
+    "openSettings": "打开同步与中继设置",
+    "latency": "{ms} ms"
   },
   "settings": {
     "title": "设置",
@@ -151,6 +161,7 @@
       "generalDesc": "管理全局呼出快捷键、登录自启动以及本地应用索引。",
       "clipboardDesc": "控制 Palex 在本地磁盘保留的文本与缩略图历史上限。",
       "privacyDesc": "自动排除密码管理器与系统标记的敏感剪贴板内容。",
+      "syncDesc": "连接私有中继服务以实现实时跨设备剪贴板同步，令牌安全存储于系统钥匙串。",
       "appearanceDesc": "自定义暖纸工作室浅色与深色外观及界面显示语言。"
     },
     "generalFields": {
@@ -185,6 +196,38 @@
       "denylistEmpty": "当前未添加忽略应用。",
       "denylistRemove": "移除 {app}",
       "restoreDefaults": "恢复默认"
+    },
+    "syncFields": {
+      "statusTitle": "中继同步状态",
+      "statusIdleNote": "启用同步前，剪贴板历史仅保留在本机。",
+      "statusConnectedNote": "已连接至私有中继，文本与图片缩略图正在实时同步。",
+      "statusConnectingNote": "正在连接私有中继服务器...",
+      "cursorLabel": "同步游标",
+      "latencyLabel": "网络延迟",
+      "pendingLabel": "待发队列",
+      "enableTitle": "启用跨设备同步",
+      "enableDesc": "通过私有中继同步文本与轻量图片缩略图，完整原图仅在复制时按需下载。",
+      "autoCopyTitle": "自动复制远端文本",
+      "autoCopyDesc": "收到远端文本记录时自动写入本机剪贴板，并通过 EchoGuard 防止同步回环。",
+      "relayUrlTitle": "中继服务器地址",
+      "relayUrlDesc": "私有 palex-relay 实例的基础地址（支持 http、https、ws 或 wss）。",
+      "relayUrlPlaceholder": "https://relay.example.com",
+      "deviceIdTitle": "设备标识",
+      "deviceIdDesc": "用于在其他设备上标注剪贴板来源的稳定 ASCII 标识。",
+      "deviceIdPlaceholder": "mac-a1b2c3d4",
+      "saveEndpointButton": "保存",
+      "tokenTitle": "中继访问令牌",
+      "tokenDesc": "仅保存在系统钥匙串 / 凭据管理器中，绝不写入 settings.json 或日志。",
+      "tokenSaved": "已存入钥匙串",
+      "tokenMissing": "未配置",
+      "tokenPlaceholder": "输入 Bearer 令牌...",
+      "saveTokenButton": "保存令牌",
+      "clearTokenButton": "清除令牌",
+      "diagnosticsTitle": "连接诊断",
+      "diagnosticsDesc": "检测中继服务的 /health 延迟及 Bearer 令牌鉴权状态。",
+      "testButton": "测试连接",
+      "testingButton": "正在测试...",
+      "testConnected": "已连接 | v{version} | {latency} ms | {devices} 台设备"
     },
     "appearanceFields": {
       "themeTitle": "外观主题",
