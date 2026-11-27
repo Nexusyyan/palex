@@ -90,7 +90,7 @@
     "emptyClipboard": "剪贴板历史为空",
     "emptyClipboardHint": "复制任意文本或图片后，记录会自动显示在这里。",
     "emptyPinned": "暂无已置顶记录",
-    "emptyPinnedHint": "按 Cmd+P 或点击剪贴板条目上的置顶按钮即可固定常用内容。",
+    "emptyPinnedHint": "按 {{shortcut}} 或点击剪贴板条目上的置顶按钮即可固定常用内容。",
     "hints": {
       "open": "打开",
       "copy": "复制",
@@ -256,7 +256,7 @@
       "testingButton": "正在测试...",
       "testConnected": "已连接 | v{version} | {latency} ms | {devices} 台设备",
       "lanSecretTitle": "配对密钥",
-      "lanSecretDesc": "至少 8 位字符的共享密钥，用于局域网双向鉴权与端到端加密。仅保存在系统钥匙串中。",
+      "lanSecretDesc": "至少 8 位字符的共享密钥，用于局域网双向鉴权与端到端加密。仅保存在系统钥匙串 / 凭据管理器中。",
       "lanSecretPlaceholder": "输入配对密钥（至少 8 位）...",
       "lanSecretMinLengthError": "配对密钥长度至少需要 8 位字符。",
       "lanSecretGenerateButton": "生成配对密钥",
