@@ -442,3 +442,11 @@ export function PowerIcon(props: IconProps) {
     </BaseSvg>
   );
 }
+
+export function ChevronRightIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="m9 6 6 6-6 6" />
+    </BaseSvg>
+  );
+}

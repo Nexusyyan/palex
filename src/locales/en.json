@@ -421,5 +421,21 @@
       "previewTitle": "Surface Palette Preview",
       "previewDesc": "Calibrated warm surfaces and pastel category tags locked to Notion / Arc Warm."
     }
+  },
+  "tray": {
+    "ariaLabel": "Palex system tray controls",
+    "openPalette": "Palette",
+    "syncTitle": "Cross-Device Sync",
+    "syncToggleAria": "Toggle Cross-Device Sync",
+    "warnAuth": "Auth failed - open Sync settings",
+    "warnReconnecting": "Relay unreachable - retrying in background",
+    "appsCount": "{count} apps",
+    "clipsCount": "{count} clips",
+    "refreshApps": "Refresh application index",
+    "latestClipBadge": "Recent",
+    "copiedLatest": "Copied latest clip",
+    "openSettings": "Settings...",
+    "openExtensions": "Extensions & Plugins...",
+    "quit": "Quit Palex"
   }
 }

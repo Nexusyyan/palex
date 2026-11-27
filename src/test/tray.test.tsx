@@ -1,0 +1,104 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it } from "vitest";
+import { App } from "../App";
+import { mockBackend } from "../lib/mockBackend";
+
+describe("Custom Warm Paper Tray Popover", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.history.replaceState(null, "", "/?view=tray&theme=light&locale=en");
+    mockBackend.reset({
+      settings: {
+        theme: "light",
+        locale: "en",
+        hotkey: "Alt+Space",
+        syncEnabled: false,
+        syncMode: "relay",
+      },
+    });
+  });
+
+  it("renders tray summary, sync controls, workspace stats, latest clip, and footer actions", async () => {
+    render(<App initialView="tray" />);
+
+    expect(await screen.findByLabelText("Palex system tray controls")).toBeInTheDocument();
+    expect(await screen.findByText("8 apps")).toBeInTheDocument();
+    expect(screen.getByText("6 clips")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Palette" })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Toggle Cross-Device Sync" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    expect(screen.getByText("Recent")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Settings\.\.\./i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Extensions & Plugins/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Quit Palex" })).toBeInTheDocument();
+  });
+
+  it("toggles sync switch, switches sync mode, copies latest clip, and switches locale/theme", async () => {
+    const user = userEvent.setup();
+    render(<App initialView="tray" />);
+
+    const syncSwitch = await screen.findByRole("switch", {
+      name: "Toggle Cross-Device Sync",
+    });
+    await user.click(syncSwitch);
+    await waitFor(() => {
+      expect(syncSwitch).toHaveAttribute("aria-checked", "true");
+    });
+
+    await user.click(screen.getByRole("button", { name: "LAN P2P" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "LAN P2P" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+    });
+
+    const latestClipBtn = screen.getByText("Recent").closest("button");
+    expect(latestClipBtn).not.toBeNull();
+    await user.click(latestClipBtn!);
+    expect(await screen.findByText("Copied latest clip")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Dark" }));
+    await waitFor(() => {
+      expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+    });
+
+    await user.click(screen.getByRole("button", { name: "Language" }));
+    expect(await screen.findByText("\u8de8\u8bbe\u5907\u540c\u6b65")).toBeInTheDocument();
+  });
+
+  it("shows clickable auth error warning banner and opens Settings -> Extensions", async () => {
+    const user = userEvent.setup();
+    mockBackend.reset({
+      settings: {
+        theme: "light",
+        locale: "en",
+        syncEnabled: true,
+        syncMode: "relay",
+      },
+      syncStatus: {
+        mode: "relay",
+        state: "auth_error",
+        latestSeq: 0,
+        latencyMs: null,
+        pendingCount: 0,
+        connectedPeers: 0,
+        listenPort: null,
+        peers: [],
+        message: "Relay rejected Bearer token",
+      },
+    });
+
+    render(<App initialView="tray" />);
+
+    expect(
+      await screen.findByText("Auth failed - open Sync settings"),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Extensions & Plugins/i }));
+    expect(await screen.findByText("Native File Search")).toBeInTheDocument();
+  });
+});

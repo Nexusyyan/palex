@@ -675,4 +675,89 @@ describe("Tauri runtime integration", () => {
     ).not.toBeInTheDocument();
     expect(screen.getByText("macOS Spotlight (mdfind)")).toBeInTheDocument();
   });
+
+  it("wires custom tray popover IPC commands and refreshes live state on palex://tray-opened", async () => {
+    const user = userEvent.setup();
+    setTauriRuntime(true);
+    window.history.replaceState(null, "", "/?view=tray");
+
+    let latestClipCount = 4;
+    let latestSyncState: SyncStatusDto = makeDefaultTauriSyncStatus({
+      mode: "relay",
+      state: "connected",
+      latestSeq: 12,
+    });
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings") {
+        return makeDefaultTauriSettings({ syncEnabled: true, syncMode: "relay" });
+      }
+      if (cmd === "get_sync_status") {
+        return latestSyncState;
+      }
+      if (cmd === "search_palette") {
+        return {
+          items: [
+            {
+              id: "clip:99",
+              category: "clipboard",
+              title: "cargo test --workspace",
+              subtitle: "Terminal",
+              clip: {
+                id: 99,
+                kind: "text",
+                previewText: "cargo test --workspace",
+                fullText: "cargo test --workspace",
+                pinned: false,
+                sourceApp: "Terminal",
+                createdAt: Date.now(),
+              },
+            },
+          ],
+          totalCount: 1,
+          indexedAppCount: 11,
+          clipboardCount: latestClipCount,
+          queryId: 1,
+          activeScope: null,
+          pendingProviders: [],
+        };
+      }
+      return undefined;
+    });
+
+    render(<App />);
+    expect(await screen.findByText("11 apps")).toBeInTheDocument();
+    expect(screen.getByText("4 clips")).toBeInTheDocument();
+    expect(await screen.findByText("Synced")).toBeInTheDocument();
+
+    // Simulate backend reopening tray after sync fault & new clip arrival.
+    latestClipCount = 7;
+    latestSyncState = makeDefaultTauriSyncStatus({
+      mode: "relay",
+      state: "auth_error",
+      message: "Token rejected",
+    });
+    const trayOpenedHandler = listenHandlers.get("palex://tray-opened");
+    expect(trayOpenedHandler).toBeDefined();
+    await act(async () => {
+      trayOpenedHandler?.({ payload: null });
+    });
+
+    expect(await screen.findByText("7 clips")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Auth failed - open Sync settings"),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Palette" }));
+    expect(invokeMock).toHaveBeenCalledWith("show_palette_window_cmd", {});
+
+    await user.click(screen.getByRole("button", { name: /Extensions & Plugins/i }));
+    expect(invokeMock).toHaveBeenCalledWith("open_settings_window", { section: "extensions" });
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(invokeMock).toHaveBeenCalledWith("hide_tray_popup", {});
+
+    await user.click(screen.getByRole("button", { name: "Quit Palex" }));
+    expect(invokeMock).toHaveBeenCalledWith("quit_app", {});
+  });
 });
