@@ -12,9 +12,20 @@ use palex_core::{
     LauncherEngine, ResultCategory, ScoredPaletteEntry, SearchFilter, evaluate_expression,
     fuzzy_score_text,
 };
+use palex_files::FILE_PROVIDER_ID;
+use palex_plugin_api::{
+    ConfirmationPrompt, DetailView, IconRef, PaletteAction, PaletteBadge, ProviderCategory,
+    ProviderResultItem, RiskLevel, ScopeBadgeDto,
+};
 use palex_protocol::{ClipKind, DevicePlatform};
+use palex_tools::{DEEPL_API_KEY_NAME, OPENAI_API_KEY_NAME, TRANSLATOR_SECRET_NAMESPACE};
 use serde::{Deserialize, Serialize};
 
+use crate::provider_hub::{
+    CancelStreamTaskResponse, ClearProviderSecretResponse, CurrencyRatesRefreshDto,
+    ExtensionSummaryDto, FileSearchTestDto, ProviderHub, ProviderSearchBatch,
+    SaveProviderSecretResponse,
+};
 use crate::settings::{AppSettings, SyncMode, ThemeMode, save_settings};
 use crate::sync_manager::{
     DesktopEventSink, LanPeerDto, NoopEventSink, SaveLanSecretResponse, SaveSyncTokenResponse,
@@ -47,6 +58,8 @@ pub enum PaletteCategory {
     Command,
     Clipboard,
     Calculator,
+    File,
+    Plugin,
 }
 
 /// Execution mode matching `src/types/ipc.ts`.
@@ -111,7 +124,7 @@ impl From<StoredClipItem> for ClipboardEntryDto {
 }
 
 /// CamelCase ranked palette row matching `PaletteResultItem` in `src/types/ipc.ts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaletteResultItem {
     pub id: String,
@@ -125,16 +138,38 @@ pub struct PaletteResultItem {
     pub app_path: Option<String>,
     pub calculator_value: Option<String>,
     pub clip: Option<ClipboardEntryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<PaletteBadge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<IconRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<PaletteAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<DetailView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+    #[serde(default)]
+    pub highlight_card: bool,
+    #[serde(default)]
+    pub risk: RiskLevel,
 }
 
 /// Response DTO for `search_palette`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaletteSearchResponse {
     pub items: Vec<PaletteResultItem>,
     pub total_count: usize,
     pub indexed_app_count: usize,
     pub clipboard_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_scope: Option<ScopeBadgeDto>,
+    #[serde(default)]
+    pub pending_providers: Vec<String>,
 }
 
 /// Response DTO for `execute_palette_item`.
@@ -143,6 +178,30 @@ pub struct PaletteSearchResponse {
 pub struct ExecutePaletteItemResponse {
     pub action: String,
     pub message: String,
+    #[serde(default)]
+    pub keep_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<DetailView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_confirmation: Option<ConfirmationPrompt>,
+}
+
+impl ExecutePaletteItemResponse {
+    pub fn simple(action: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            action: action.into(),
+            message: message.into(),
+            keep_open: false,
+            detail: None,
+            task_id: None,
+            replace_query: None,
+            needs_confirmation: None,
+        }
+    }
 }
 
 /// Response DTO for `toggle_pin_clip`.
@@ -180,6 +239,7 @@ pub struct ExecuteOutcome {
     pub response: ExecutePaletteItemResponse,
     pub hide_palette: bool,
     pub open_settings: bool,
+    pub open_settings_section: Option<String>,
     pub emit_clipboard_updated: bool,
     pub emit_settings_updated: Option<AppSettings>,
     pub request_quit: bool,
@@ -192,13 +252,14 @@ pub fn strip_clip_prefix(id: &str) -> &str {
 
 /// Thread-safe desktop application state shared across Tauri commands, tray actions, watcher, and sync.
 pub struct DesktopState {
-    launcher: Mutex<LauncherEngine>,
+    launcher: Arc<Mutex<LauncherEngine>>,
     clipboard: Arc<ClipboardService>,
     settings: Arc<RwLock<AppSettings>>,
     settings_path: PathBuf,
     token_store: Arc<dyn TokenStore>,
     event_sink: Arc<RwLock<Arc<dyn DesktopEventSink>>>,
     sync_manager: Arc<SyncManager>,
+    provider_hub: Arc<ProviderHub>,
     last_calculator_value: Mutex<Option<String>>,
     watcher: Mutex<Option<ClipboardWatcher>>,
 }
@@ -235,8 +296,42 @@ impl DesktopState {
         sync_state_path: PathBuf,
         token_store: Arc<dyn TokenStore>,
     ) -> Self {
+        let base_dir = settings_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        let cache_dir = base_dir.as_ref().map(|d| d.join("cache"));
+        let plugins_dir = base_dir
+            .as_ref()
+            .map(|d| d.join("plugins"))
+            .unwrap_or_else(|| PathBuf::from("plugins"));
+        Self::with_paths(
+            launcher,
+            clipboard,
+            settings,
+            settings_path,
+            sync_state_path,
+            cache_dir,
+            plugins_dir,
+            token_store,
+        )
+    }
+
+    /// Creates a desktop state container with explicit cache and plugins directories (used by Tauri host).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_paths(
+        launcher: LauncherEngine,
+        clipboard: Arc<ClipboardService>,
+        settings: AppSettings,
+        settings_path: PathBuf,
+        sync_state_path: PathBuf,
+        cache_dir: Option<PathBuf>,
+        plugins_dir: PathBuf,
+        token_store: Arc<dyn TokenStore>,
+    ) -> Self {
         let sanitized = settings.sanitized();
         let _ = clipboard.update_device_id(&sanitized.device_id);
+        let initial_extensions = sanitized.extensions.clone();
         let shared_settings = Arc::new(RwLock::new(sanitized));
         let event_sink: Arc<RwLock<Arc<dyn DesktopEventSink>>> =
             Arc::new(RwLock::new(Arc::new(NoopEventSink)));
@@ -247,15 +342,27 @@ impl DesktopState {
             sync_state_path,
             Arc::clone(&event_sink),
         ));
+        let shared_launcher = Arc::new(Mutex::new(launcher));
+        let provider_hub = Arc::new(ProviderHub::new(
+            cache_dir.as_deref(),
+            plugins_dir,
+            &initial_extensions,
+            Arc::clone(&clipboard),
+            Arc::clone(&shared_launcher),
+            Arc::clone(&token_store),
+            Arc::clone(&event_sink),
+            sync_manager.runtime_handle(),
+        ));
 
         Self {
-            launcher: Mutex::new(launcher),
+            launcher: shared_launcher,
             clipboard,
             settings: shared_settings,
             settings_path,
             token_store,
             event_sink,
             sync_manager,
+            provider_hub,
             last_calculator_value: Mutex::new(None),
             watcher: Mutex::new(None),
         }
@@ -278,6 +385,16 @@ impl DesktopState {
         Arc::clone(&self.sync_manager)
     }
 
+    /// Returns a handle to the Tier 1 + Tier 2 provider coordinator.
+    pub fn provider_hub(&self) -> Arc<ProviderHub> {
+        Arc::clone(&self.provider_hub)
+    }
+
+    /// Schedules initial manifest discovery of `<data_dir>/plugins` without spawning child processes.
+    pub fn start_providers_discovery(&self) {
+        self.provider_hub.schedule_initial_plugin_discovery();
+    }
+
     /// Stores the active background clipboard watcher for cooperative shutdown on exit.
     pub fn attach_watcher(&self, watcher: ClipboardWatcher) {
         if let Ok(mut guard) = self.watcher.lock() {
@@ -294,15 +411,17 @@ impl DesktopState {
         }
     }
 
-    /// Cleanly stops both the clipboard watcher and the background sync client.
+    /// Cleanly stops the clipboard watcher, streaming shell tasks, external plugins, and sync client.
     pub fn shutdown(&self) {
         self.stop_watcher();
+        self.provider_hub.shutdown_blocking();
         self.sync_manager.shutdown_blocking();
     }
 
     /// Async shutdown helper for tests and async runtimes.
     pub async fn shutdown_async(&self) {
         self.stop_watcher();
+        self.provider_hub.shutdown_async().await;
         self.sync_manager.shutdown_async().await;
     }
 
@@ -346,7 +465,8 @@ impl DesktopState {
         Ok(RefreshAppIndexResponse { indexed_app_count })
     }
 
-    /// Searches applications, built-in commands, inline calculator, and local clipboard history.
+    /// Searches applications, built-in commands, inline calculator, local clipboard history,
+    /// and Tier 1/Tier 2 providers synchronously (backward-compatible entrypoint).
     pub fn search_palette(
         &self,
         query: &str,
@@ -354,8 +474,40 @@ impl DesktopState {
         limit: usize,
     ) -> Result<PaletteSearchResponse, String> {
         let effective_limit = limit.clamp(1, 200);
+        let provider_batch =
+            self.provider_hub
+                .search_blocking(query, tab, effective_limit, None, None);
+        self.assemble_search_response(query, tab, effective_limit, provider_batch)
+    }
+
+    /// Asynchronous two-phase palette search supporting `query_id` cancellation,
+    /// scoped triggers (`f `, `tr `, `> `, `ssh `, etc.), and Phase 2 `search-patch` streaming.
+    pub async fn search_palette_async(
+        &self,
+        query: &str,
+        tab: PaletteTab,
+        limit: usize,
+        query_id: Option<u64>,
+        scope: Option<&str>,
+    ) -> Result<PaletteSearchResponse, String> {
+        let effective_limit = limit.clamp(1, 200);
+        let provider_batch = self
+            .provider_hub
+            .search_async(query, tab, effective_limit, query_id, scope)
+            .await;
+        self.assemble_search_response(query, tab, effective_limit, provider_batch)
+    }
+
+    fn assemble_search_response(
+        &self,
+        query: &str,
+        tab: PaletteTab,
+        effective_limit: usize,
+        provider_batch: ProviderSearchBatch,
+    ) -> Result<PaletteSearchResponse, String> {
         let trimmed = query.trim();
         let is_empty_query = trimmed.is_empty();
+        let exclusive_scope = provider_batch.exclusive_scope;
 
         let (indexed_app_count, launcher_entries) = {
             let engine = self
@@ -363,10 +515,14 @@ impl DesktopState {
                 .lock()
                 .map_err(|_| "launcher state lock poisoned".to_string())?;
             let count = engine.app_count();
-            let entries = match tab {
-                PaletteTab::All => engine.search(trimmed, SearchFilter::All, usize::MAX),
-                PaletteTab::Apps => engine.search(trimmed, SearchFilter::Apps, usize::MAX),
-                PaletteTab::Clipboard | PaletteTab::Pinned => Vec::new(),
+            let entries = if exclusive_scope {
+                Vec::new()
+            } else {
+                match tab {
+                    PaletteTab::All => engine.search(trimmed, SearchFilter::All, usize::MAX),
+                    PaletteTab::Apps => engine.search(trimmed, SearchFilter::Apps, usize::MAX),
+                    PaletteTab::Clipboard | PaletteTab::Pinned => Vec::new(),
+                }
             };
             (count, entries)
         };
@@ -387,7 +543,7 @@ impl DesktopState {
             .count_items()
             .map_err(|err| format!("failed to count clipboard items: {err}"))?;
 
-        if matches!(tab, PaletteTab::All | PaletteTab::Clipboard | PaletteTab::Pinned) {
+        if !exclusive_scope && matches!(tab, PaletteTab::All | PaletteTab::Clipboard | PaletteTab::Pinned) {
             let list_query = ClipListQuery {
                 pinned_only: tab == PaletteTab::Pinned,
                 kind: None,
@@ -438,6 +594,10 @@ impl DesktopState {
             }
         }
 
+        for provider_item in provider_batch.items {
+            results.push(map_provider_item(provider_item));
+        }
+
         results.sort_by(|a, b| {
             b.score
                 .cmp(&a.score)
@@ -453,6 +613,9 @@ impl DesktopState {
             total_count,
             indexed_app_count,
             clipboard_count,
+            query_id: Some(provider_batch.query_id),
+            active_scope: provider_batch.active_scope,
+            pending_providers: provider_batch.pending_providers,
         })
     }
 
@@ -463,6 +626,35 @@ impl DesktopState {
         category: PaletteCategory,
         mode: ExecuteMode,
     ) -> Result<ExecuteOutcome, String> {
+        self.execute_palette_item_with_context_async(id, category, mode, None, None, None, false)
+            .await
+    }
+
+    /// Executes either a provider-owned item (Tier 1/Tier 2) or a core launcher/clipboard item.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_palette_item_with_context_async(
+        &self,
+        id: &str,
+        category: PaletteCategory,
+        mode: ExecuteMode,
+        action_id: Option<&str>,
+        provider_id: Option<&str>,
+        payload: Option<serde_json::Value>,
+        confirmed: bool,
+    ) -> Result<ExecuteOutcome, String> {
+        let target_provider = provider_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| ProviderHub::infer_provider_id(id))
+            .or_else(|| (category == PaletteCategory::File).then_some(FILE_PROVIDER_ID));
+
+        if let Some(pid) = target_provider {
+            return self
+                .provider_hub
+                .execute_item(pid, id, mode, action_id, payload, confirmed)
+                .await;
+        }
+
         if category == PaletteCategory::Clipboard {
             let raw_id = strip_clip_prefix(id);
             let maybe_item = self
@@ -523,12 +715,10 @@ impl DesktopState {
                     .map_err(|err| format!("failed to copy calculator result: {err}"))?;
 
                 Ok(ExecuteOutcome {
-                    response: ExecutePaletteItemResponse {
-                        action: "copied_calculator".to_string(),
-                        message: value,
-                    },
+                    response: ExecutePaletteItemResponse::simple("copied_calculator", value),
                     hide_palette: false,
                     open_settings: false,
+                    open_settings_section: None,
                     emit_clipboard_updated: false,
                     emit_settings_updated: None,
                     request_quit: false,
@@ -549,12 +739,13 @@ impl DesktopState {
                         .copy_plain_text(text, true)
                         .map_err(|err| format!("failed to copy plain text: {err}"))?;
                     Ok(ExecuteOutcome {
-                        response: ExecutePaletteItemResponse {
-                            action: "copied_plain".to_string(),
-                            message: item.preview_text,
-                        },
+                        response: ExecutePaletteItemResponse::simple(
+                            "copied_plain",
+                            item.preview_text,
+                        ),
                         hide_palette: false,
                         open_settings: false,
+                        open_settings_section: None,
                         emit_clipboard_updated: false,
                         emit_settings_updated: None,
                         request_quit: false,
@@ -565,16 +756,17 @@ impl DesktopState {
                         .copy_item_to_clipboard(raw_id)
                         .map_err(|err| format!("failed to copy clipboard item: {err}"))?;
                     Ok(ExecuteOutcome {
-                        response: ExecutePaletteItemResponse {
-                            action: if mode == ExecuteMode::CopyPlain {
-                                "copied_plain".to_string()
+                        response: ExecutePaletteItemResponse::simple(
+                            if mode == ExecuteMode::CopyPlain {
+                                "copied_plain"
                             } else {
-                                "copied_clip".to_string()
+                                "copied_clip"
                             },
-                            message: copied.preview_text,
-                        },
+                            copied.preview_text,
+                        ),
                         hide_palette: false,
                         open_settings: false,
+                        open_settings_section: None,
                         emit_clipboard_updated: true,
                         emit_settings_updated: None,
                         request_quit: false,
@@ -604,12 +796,10 @@ impl DesktopState {
                         .copy_plain_text(&app_path, true)
                         .map_err(|err| format!("failed to copy application path: {err}"))?;
                     Ok(ExecuteOutcome {
-                        response: ExecutePaletteItemResponse {
-                            action: "copied_path".to_string(),
-                            message: app_path,
-                        },
+                        response: ExecutePaletteItemResponse::simple("copied_path", app_path),
                         hide_palette: false,
                         open_settings: false,
+                        open_settings_section: None,
                         emit_clipboard_updated: false,
                         emit_settings_updated: None,
                         request_quit: false,
@@ -619,12 +809,10 @@ impl DesktopState {
                         .launch_app_by_id(id)
                         .map_err(|err| format!("failed to launch application: {err}"))?;
                     Ok(ExecuteOutcome {
-                        response: ExecutePaletteItemResponse {
-                            action: "launched_app".to_string(),
-                            message: app_name,
-                        },
+                        response: ExecutePaletteItemResponse::simple("launched_app", app_name),
                         hide_palette: true,
                         open_settings: false,
+                        open_settings_section: None,
                         emit_clipboard_updated: false,
                         emit_settings_updated: None,
                         request_quit: false,
@@ -633,18 +821,20 @@ impl DesktopState {
             }
 
             PaletteCategory::Command => self.execute_builtin_command(id),
+
+            PaletteCategory::File | PaletteCategory::Plugin => Err(format!(
+                "provider item `{id}` must be executed via execute_palette_item_with_context_async"
+            )),
         }
     }
 
     fn execute_builtin_command(&self, command_id: &str) -> Result<ExecuteOutcome, String> {
         match command_id {
             CMD_SETTINGS => Ok(ExecuteOutcome {
-                response: ExecutePaletteItemResponse {
-                    action: "open_settings".to_string(),
-                    message: "open_settings".to_string(),
-                },
+                response: ExecutePaletteItemResponse::simple("open_settings", "open_settings"),
                 hide_palette: true,
                 open_settings: true,
+                open_settings_section: None,
                 emit_clipboard_updated: false,
                 emit_settings_updated: None,
                 request_quit: false,
@@ -652,12 +842,13 @@ impl DesktopState {
             CMD_REFRESH_APPS => {
                 let res = self.refresh_app_index()?;
                 Ok(ExecuteOutcome {
-                    response: ExecutePaletteItemResponse {
-                        action: "refreshed_apps".to_string(),
-                        message: res.indexed_app_count.to_string(),
-                    },
+                    response: ExecutePaletteItemResponse::simple(
+                        "refreshed_apps",
+                        res.indexed_app_count.to_string(),
+                    ),
                     hide_palette: false,
                     open_settings: false,
+                    open_settings_section: None,
                     emit_clipboard_updated: true,
                     emit_settings_updated: None,
                     request_quit: false,
@@ -666,12 +857,13 @@ impl DesktopState {
             CMD_CLEAR_CLIPBOARD => {
                 let res = self.clear_unpinned_clips()?;
                 Ok(ExecuteOutcome {
-                    response: ExecutePaletteItemResponse {
-                        action: "cleared_unpinned".to_string(),
-                        message: res.removed_count.to_string(),
-                    },
+                    response: ExecutePaletteItemResponse::simple(
+                        "cleared_unpinned",
+                        res.removed_count.to_string(),
+                    ),
                     hide_palette: false,
                     open_settings: false,
+                    open_settings_section: None,
                     emit_clipboard_updated: true,
                     emit_settings_updated: None,
                     request_quit: false,
@@ -685,24 +877,23 @@ impl DesktopState {
                 };
                 let (saved, _) = self.update_settings(next)?;
                 Ok(ExecuteOutcome {
-                    response: ExecutePaletteItemResponse {
-                        action: "toggled_theme".to_string(),
-                        message: saved.theme.as_str().to_string(),
-                    },
+                    response: ExecutePaletteItemResponse::simple(
+                        "toggled_theme",
+                        saved.theme.as_str(),
+                    ),
                     hide_palette: false,
                     open_settings: false,
+                    open_settings_section: None,
                     emit_clipboard_updated: false,
                     emit_settings_updated: Some(saved),
                     request_quit: false,
                 })
             }
             CMD_QUIT => Ok(ExecuteOutcome {
-                response: ExecutePaletteItemResponse {
-                    action: "quit".to_string(),
-                    message: "quit".to_string(),
-                },
+                response: ExecutePaletteItemResponse::simple("quit", "quit"),
                 hide_palette: true,
                 open_settings: false,
+                open_settings_section: None,
                 emit_clipboard_updated: false,
                 emit_settings_updated: None,
                 request_quit: true,
@@ -747,29 +938,49 @@ impl DesktopState {
         Ok(ClearUnpinnedClipsResponse { removed_count })
     }
 
-    /// Returns a snapshot of current persisted settings with live Keychain flags computed from `TokenStore`.
-    pub fn get_settings(&self) -> Result<AppSettings, String> {
+    fn stamp_secret_flags(&self, settings: AppSettings) -> AppSettings {
         let has_token = self.token_store.has_token().unwrap_or(false);
         let has_lan_secret = self.token_store.has_lan_secret().unwrap_or(false);
-        self.settings
-            .read()
-            .map(|guard| guard.clone().with_secret_flags(has_token, has_lan_secret))
-            .map_err(|_| "settings lock poisoned".to_string())
+        let has_openai_key = self
+            .token_store
+            .has_provider_secret(TRANSLATOR_SECRET_NAMESPACE, OPENAI_API_KEY_NAME)
+            .unwrap_or(false);
+        let has_deepl_key = self
+            .token_store
+            .has_provider_secret(TRANSLATOR_SECRET_NAMESPACE, DEEPL_API_KEY_NAME)
+            .unwrap_or(false);
+        settings
+            .with_secret_flags(has_token, has_lan_secret)
+            .with_translator_secret_flags(has_openai_key, has_deepl_key)
     }
 
-    /// Persists updated settings, syncs clipboard privacy/retention/device_id, and schedules sync reconcile.
+    /// Returns a snapshot of current persisted settings with live Keychain flags computed from `TokenStore`.
+    pub fn get_settings(&self) -> Result<AppSettings, String> {
+        let snapshot = self
+            .settings
+            .read()
+            .map(|guard| guard.clone())
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        Ok(self.stamp_secret_flags(snapshot))
+    }
+
+    /// Persists updated settings, syncs clipboard/providers, and schedules sync reconcile.
     pub fn update_settings(&self, incoming: AppSettings) -> Result<(AppSettings, bool), String> {
         let (saved, hotkey_changed) = self.persist_settings_inner(incoming)?;
+        self.provider_hub.reconcile_settings_sync(&saved.extensions);
         self.sync_manager.schedule_reconcile(false);
         Ok((saved, hotkey_changed))
     }
 
-    /// Async settings update that awaits `SyncClient` reconciliation before returning.
+    /// Async settings update that reconciles both providers and `SyncClient` before returning.
     pub async fn update_settings_async(
         &self,
         incoming: AppSettings,
     ) -> Result<(AppSettings, bool, SyncStatusDto), String> {
         let (saved, hotkey_changed) = self.persist_settings_inner(incoming)?;
+        self.provider_hub
+            .reconcile_settings_async(&saved.extensions)
+            .await;
         let status = self.sync_manager.reconcile(false).await;
         Ok((saved, hotkey_changed, status))
     }
@@ -821,12 +1032,59 @@ impl DesktopState {
             *guard = sanitized.clone();
         }
 
-        let has_token = self.token_store.has_token().unwrap_or(false);
-        let has_lan_secret = self.token_store.has_lan_secret().unwrap_or(false);
+        Ok((self.stamp_secret_flags(sanitized), hotkey_changed))
+    }
+
+    /// Cancels an active streaming shell task cleanly.
+    pub async fn cancel_stream_task(&self, task_id: &str) -> CancelStreamTaskResponse {
+        self.provider_hub.cancel_stream_task(task_id).await
+    }
+
+    /// Lists all Tier 1 built-in providers and Tier 2 external plugins with live health diagnostics.
+    pub async fn list_extensions(&self) -> Result<Vec<ExtensionSummaryDto>, String> {
+        self.provider_hub.list_extensions().await
+    }
+
+    /// Reloads Tier 2 external plugins from `<data_dir>/plugins` and returns fresh summaries.
+    pub async fn refresh_extensions(&self) -> Result<Vec<ExtensionSummaryDto>, String> {
+        self.provider_hub.refresh_extensions().await
+    }
+
+    /// Validates and saves a provider-scoped secret in OS Keychain / Credential Manager.
+    pub fn save_provider_secret(
+        &self,
+        provider_id: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(SaveProviderSecretResponse, AppSettings), String> {
+        self.token_store
+            .set_provider_secret(provider_id, key, value)?;
+        let updated_settings = self.get_settings()?;
+        Ok((SaveProviderSecretResponse { saved: true }, updated_settings))
+    }
+
+    /// Removes a provider-scoped secret from OS Keychain / Credential Manager cleanly.
+    pub fn clear_provider_secret(
+        &self,
+        provider_id: &str,
+        key: &str,
+    ) -> Result<(ClearProviderSecretResponse, AppSettings), String> {
+        self.token_store.delete_provider_secret(provider_id, key)?;
+        let updated_settings = self.get_settings()?;
         Ok((
-            sanitized.with_secret_flags(has_token, has_lan_secret),
-            hotkey_changed,
+            ClearProviderSecretResponse { saved: false },
+            updated_settings,
         ))
+    }
+
+    /// Tests active connectivity against the configured file search backend (Everything / Spotlight).
+    pub async fn test_file_search_backend(&self) -> FileSearchTestDto {
+        self.provider_hub.test_file_search_backend().await
+    }
+
+    /// Fetches fresh live currency exchange rates and caches them in SQLite `KvCache`.
+    pub async fn refresh_currency_rates(&self) -> CurrencyRatesRefreshDto {
+        self.provider_hub.refresh_currency_rates().await
     }
 
     /// Returns live sync status DTO.
@@ -964,6 +1222,8 @@ fn map_launcher_entry(
         entry.score
     };
 
+    let highlight_card = entry.category == ResultCategory::Calculator;
+
     PaletteResultItem {
         id,
         title: entry.title,
@@ -976,6 +1236,14 @@ fn map_launcher_entry(
         app_path: entry.app_path,
         calculator_value: entry.calculator_value,
         clip: None,
+        provider_id: None,
+        badge: None,
+        icon: None,
+        actions: Vec::new(),
+        preview: None,
+        payload: None,
+        highlight_card,
+        risk: RiskLevel::Normal,
     }
 }
 
@@ -999,6 +1267,63 @@ fn map_clip_entry(
         app_path: None,
         calculator_value: None,
         clip: Some(ClipboardEntryDto::from(clip)),
+        provider_id: None,
+        badge: None,
+        icon: None,
+        actions: Vec::new(),
+        preview: None,
+        payload: None,
+        highlight_card: false,
+        risk: RiskLevel::Normal,
+    }
+}
+
+fn map_provider_item(item: ProviderResultItem) -> PaletteResultItem {
+    let category = match item.category {
+        ProviderCategory::App => PaletteCategory::App,
+        ProviderCategory::Command => PaletteCategory::Command,
+        ProviderCategory::Clipboard => PaletteCategory::Clipboard,
+        ProviderCategory::Calculator => PaletteCategory::Calculator,
+        ProviderCategory::File => PaletteCategory::File,
+        ProviderCategory::Plugin => PaletteCategory::Plugin,
+    };
+
+    let icon_path = match &item.icon {
+        Some(IconRef::CachedPath { path }) => Some(path.clone()),
+        _ => None,
+    };
+
+    let calculator_value = if item.category == ProviderCategory::Calculator {
+        item.payload
+            .as_ref()
+            .and_then(|val| val.get("copyText"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| Some(item.title.clone()))
+    } else {
+        None
+    };
+
+    PaletteResultItem {
+        id: item.id,
+        title: item.title,
+        subtitle: item.subtitle,
+        category,
+        score: item.score,
+        match_indices: item.match_indices,
+        icon_path,
+        command_id: None,
+        app_path: None,
+        calculator_value,
+        clip: None,
+        provider_id: Some(item.provider_id),
+        badge: item.badge,
+        icon: item.icon,
+        actions: item.actions,
+        preview: item.preview,
+        payload: item.payload,
+        highlight_card: item.highlight_card,
+        risk: item.risk,
     }
 }
 
