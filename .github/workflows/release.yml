@@ -1,0 +1,515 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0; defaults to v<version> from Cargo.toml)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  APP_DISPLAY_NAME: 'Palex'
+  APP_BIN_NAME: 'palex'
+  RELAY_BIN_NAME: 'palex-relay'
+  PORTABLE_DATA_DIR: './palex-data'
+
+jobs:
+  meta:
+    name: Resolve & Validate Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve tag and verify version alignment
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const fs = require('node:fs');
+
+          const cargoToml = fs.readFileSync('Cargo.toml', 'utf8');
+          const cargoMatch = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+          if (!cargoMatch) {
+            throw new Error('Failed to read workspace version from Cargo.toml');
+          }
+          const cargoVersion = cargoMatch[1].trim();
+          const pkgVersion = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+          const tauriVersion = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8')).version;
+
+          if (cargoVersion !== pkgVersion || cargoVersion !== tauriVersion) {
+            throw new Error(
+              `Version mismatch across manifests: Cargo.toml=${cargoVersion}, package.json=${pkgVersion}, src-tauri/tauri.conf.json=${tauriVersion}`
+            );
+          }
+
+          let tag;
+          if (process.env.GITHUB_EVENT_NAME === 'push') {
+            tag = (process.env.GITHUB_REF_NAME || '').trim();
+          } else if (process.env.INPUT_TAG && process.env.INPUT_TAG.trim().length > 0) {
+            tag = process.env.INPUT_TAG.trim();
+          } else {
+            tag = `v${cargoVersion}`;
+          }
+
+          if (!/^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(tag)) {
+            throw new Error(`Invalid release tag '${tag}'. Expected format like v0.1.0`);
+          }
+
+          const tagVersion = tag.slice(1);
+          const baseVersion = tagVersion.split('-')[0];
+          if (cargoVersion !== tagVersion && cargoVersion !== baseVersion) {
+            throw new Error(
+              `Release tag '${tag}' does not align with manifest version '${cargoVersion}'`
+            );
+          }
+
+          console.log(`Resolved release tag: ${tag} (manifest version: ${cargoVersion})`);
+          const outPath = process.env.GITHUB_OUTPUT;
+          fs.appendFileSync(outPath, `tag=${tag}\nversion=${cargoVersion}\n`, 'utf8');
+          EOF
+
+  build-windows:
+    name: Build Windows x64 Desktop & Relay
+    needs: [meta]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify pure 7-bit ASCII source files
+        shell: bash
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const exts = new Set(['.rs', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.css', '.ps1', '.yml']);
+          const skipDirs = new Set(['target', 'node_modules', 'dist', 'dist-release', 'release-artifacts', 'release-stage', '.git']);
+          const offending = [];
+
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (entry.isDirectory()) {
+                if (!skipDirs.has(entry.name)) {
+                  walk(path.join(dir, entry.name));
+                }
+                continue;
+              }
+              if (!entry.isFile()) continue;
+              if (!exts.has(path.extname(entry.name).toLowerCase())) continue;
+              const fullPath = path.join(dir, entry.name);
+              const buf = fs.readFileSync(fullPath);
+              for (let i = 0; i < buf.length; i += 1) {
+                if (buf[i] > 127) {
+                  offending.push(fullPath);
+                  break;
+                }
+              }
+            }
+          }
+
+          walk('.');
+          if (offending.length > 0) {
+            console.error('Non-ASCII characters found in:\n' + offending.join('\n'));
+            process.exit(1);
+          }
+          console.log('OK: all audited source files are pure 7-bit ASCII');
+          EOF
+
+      - name: Install frontend dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm install --frozen-lockfile '--config.strict-dep-builds=false'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run quality gates
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows release binaries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm tauri build --no-bundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build -p palex-relay --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $appExe = "target/release/$($env:APP_BIN_NAME).exe"
+          $relayExe = "target/release/$($env:RELAY_BIN_NAME).exe"
+          if (-not (Test-Path $appExe)) {
+            throw "Expected $appExe was not produced"
+          }
+          if (-not (Test-Path $relayExe)) {
+            throw "Expected $relayExe was not produced"
+          }
+
+      - name: Package Windows portable ZIP, standalone EXE, and relay EXE
+        env:
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $bin = $env:APP_BIN_NAME
+          $relayBin = $env:RELAY_BIN_NAME
+          $outDir = 'release-artifacts'
+          $stageDir = 'release-stage'
+
+          Remove-Item -Recurse -Force $outDir, $stageDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $outDir, $stageDir | Out-Null
+
+          $standaloneName = "$bin-$tag-x86_64-windows.exe"
+          $portableZipName = "$bin-$tag-x86_64-windows-portable.zip"
+          $relayName = "$relayBin-$tag-x86_64-windows.exe"
+          $builtAppExe = "target/release/$bin.exe"
+          $builtRelayExe = "target/release/$relayBin.exe"
+
+          Copy-Item $builtAppExe (Join-Path $outDir $standaloneName)
+          Copy-Item $builtRelayExe (Join-Path $outDir $relayName)
+
+          # Flat archive root so Windows Extract All creates one clean folder
+          Copy-Item $builtAppExe (Join-Path $stageDir "$bin.exe")
+          foreach ($doc in @('LICENSE-MIT', 'LICENSE-APACHE', 'README.md', 'README.zh-CN.md')) {
+            if (Test-Path $doc) {
+              Copy-Item $doc (Join-Path $stageDir $doc)
+            }
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Resolve-Path $stageDir).Path 'portable.json'),
+            "{`"portable`":true}`n",
+            $utf8NoBom
+          )
+
+          Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath (Join-Path $outDir $portableZipName) -CompressionLevel Optimal
+
+          Get-ChildItem $outDir | ForEach-Object {
+            Write-Host ("Artifact: {0} ({1:N2} MB)" -f $_.Name, ($_.Length / 1MB))
+          }
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: palex-${{ needs.meta.outputs.tag }}-x86_64-windows
+          path: |
+            release-artifacts/*.zip
+            release-artifacts/*.exe
+
+  build-macos:
+    name: Build macOS arm64 Desktop & Relay
+    needs: [meta]
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+
+      - name: Run quality gates
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const exts = new Set(['.rs', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.css', '.ps1', '.yml']);
+          const skipDirs = new Set(['target', 'node_modules', 'dist', 'dist-release', 'release-artifacts', 'release-stage', '.git']);
+          const offending = [];
+
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (entry.isDirectory()) {
+                if (!skipDirs.has(entry.name)) {
+                  walk(path.join(dir, entry.name));
+                }
+                continue;
+              }
+              if (!entry.isFile()) continue;
+              if (!exts.has(path.extname(entry.name).toLowerCase())) continue;
+              const fullPath = path.join(dir, entry.name);
+              const buf = fs.readFileSync(fullPath);
+              for (let i = 0; i < buf.length; i += 1) {
+                if (buf[i] > 127) {
+                  offending.push(fullPath);
+                  break;
+                }
+              }
+            }
+          }
+
+          walk('.');
+          if (offending.length > 0) {
+            console.error('Non-ASCII characters found in:\n' + offending.join('\n'));
+            process.exit(1);
+          }
+          EOF
+
+          pnpm typecheck
+          pnpm test
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build macOS app bundle and relay binary
+        run: |
+          set -euo pipefail
+          pnpm tauri build --bundles app
+          cargo build -p palex-relay --release
+
+          app_bundle="target/release/bundle/macos/Palex.app"
+          test -d "${app_bundle}"
+          test -f "target/release/palex-relay"
+
+          if ! codesign --verify --deep --strict "${app_bundle}" 2>/dev/null; then
+            codesign --force --deep --sign - "${app_bundle}"
+          fi
+          codesign --verify --deep --strict --verbose=2 "${app_bundle}"
+
+      - name: Package macOS ZIP and relay tar.gz
+        env:
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf release-artifacts release-stage
+          mkdir -p release-artifacts release-stage
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            "target/release/bundle/macos/Palex.app" \
+            "release-artifacts/palex-${RELEASE_TAG}-aarch64-macos.zip"
+
+          cp "target/release/palex-relay" release-stage/palex-relay
+          cp LICENSE-MIT LICENSE-APACHE .env.example release-stage/
+          tar -czf "release-artifacts/palex-relay-${RELEASE_TAG}-aarch64-macos.tar.gz" -C release-stage .
+
+          ls -lh release-artifacts
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: palex-${{ needs.meta.outputs.tag }}-aarch64-macos
+          path: |
+            release-artifacts/*.zip
+            release-artifacts/*.tar.gz
+
+  build-linux-relay:
+    name: Build Linux x64 Relay
+    needs: [meta]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test and build palex-relay
+        run: |
+          set -euo pipefail
+          cargo clippy -p palex-protocol -p palex-sync -p palex-relay --all-targets -- -D warnings
+          cargo test -p palex-protocol -p palex-sync -p palex-relay
+          cargo build -p palex-relay --release
+          test -f target/release/palex-relay
+
+      - name: Package Linux relay tar.gz
+        env:
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf release-artifacts release-stage
+          mkdir -p release-artifacts release-stage
+
+          cp target/release/palex-relay release-stage/palex-relay
+          cp LICENSE-MIT LICENSE-APACHE .env.example release-stage/
+          tar -czf "release-artifacts/palex-relay-${RELEASE_TAG}-x86_64-linux.tar.gz" -C release-stage .
+
+          ls -lh release-artifacts
+
+      - name: Upload Linux relay artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: palex-relay-${{ needs.meta.outputs.tag }}-x86_64-linux
+          path: release-artifacts/*.tar.gz
+
+  publish-release:
+    name: Generate Checksums & Publish GitHub Release
+    needs: [meta, build-windows, build-macos, build-linux-relay]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt and release notes
+        env:
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG}"
+
+          macos_zip="palex-${tag}-aarch64-macos.zip"
+          win_portable_zip="palex-${tag}-x86_64-windows-portable.zip"
+          win_standalone_exe="palex-${tag}-x86_64-windows.exe"
+          relay_macos_tgz="palex-relay-${tag}-aarch64-macos.tar.gz"
+          relay_win_exe="palex-relay-${tag}-x86_64-windows.exe"
+          relay_linux_tgz="palex-relay-${tag}-x86_64-linux.tar.gz"
+
+          files=(
+            "${macos_zip}"
+            "${win_portable_zip}"
+            "${win_standalone_exe}"
+            "${relay_macos_tgz}"
+            "${relay_win_exe}"
+            "${relay_linux_tgz}"
+          )
+
+          for f in "${files[@]}"; do
+            test -f "release-artifacts/${f}" || {
+              echo "Missing expected artifact: ${f}" >&2
+              exit 1
+            }
+          done
+
+          (
+            cd release-artifacts
+            sha256sum "${files[@]}" > SHA256SUMS.txt
+          )
+
+          get_hash() {
+            awk -v name="$1" '$2 == name { print tolower($1) }' release-artifacts/SHA256SUMS.txt
+          }
+
+          cat > release-notes.md <<EOF
+          ### Downloads
+
+          | Package | Platform | Description | SHA-256 |
+          | --- | --- | --- | --- |
+          | \`${macos_zip}\` | macOS (Apple Silicon) | Signed \`Palex.app\` bundle packaged with \`ditto\`. Extract and drag to \`/Applications\`. | \`$(get_hash "${macos_zip}")\` |
+          | \`${win_portable_zip}\` | Windows (x64) | **Portable bundle** (\`palex.exe\` + \`portable.json\` + licenses/docs). Extract and run; app data stays inside \`${PORTABLE_DATA_DIR}\`. | \`$(get_hash "${win_portable_zip}")\` |
+          | \`${win_standalone_exe}\` | Windows (x64) | **Standalone executable**. Run directly using OS AppData, or place \`portable.json\` (\`{"portable":true}\`) beside it. | \`$(get_hash "${win_standalone_exe}")\` |
+          | \`${relay_linux_tgz}\` | Linux (x64) | Standalone \`palex-relay\` private sync relay server binary. | \`$(get_hash "${relay_linux_tgz}")\` |
+          | \`${relay_macos_tgz}\` | macOS (Apple Silicon) | Standalone \`palex-relay\` private sync relay server binary. | \`$(get_hash "${relay_macos_tgz}")\` |
+          | \`${relay_win_exe}\` | Windows (x64) | Standalone \`palex-relay\` private sync relay server binary. | \`$(get_hash "${relay_win_exe}")\` |
+
+          > Built transparently from source via GitHub Actions (\`macos-latest\`, \`windows-latest\`, \`ubuntu-latest\`). Verify downloads against \`SHA256SUMS.txt\`.
+          EOF
+
+          cat release-artifacts/SHA256SUMS.txt
+          cat release-notes.md
+
+      - name: Publish GitHub Release idempotently
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG}"
+          assets=(
+            "release-artifacts/palex-${tag}-aarch64-macos.zip"
+            "release-artifacts/palex-${tag}-x86_64-windows-portable.zip"
+            "release-artifacts/palex-${tag}-x86_64-windows.exe"
+            "release-artifacts/palex-relay-${tag}-aarch64-macos.tar.gz"
+            "release-artifacts/palex-relay-${tag}-x86_64-windows.exe"
+            "release-artifacts/palex-relay-${tag}-x86_64-linux.tar.gz"
+            "release-artifacts/SHA256SUMS.txt"
+          )
+
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists; updating assets and notes..."
+            gh release upload "${tag}" "${assets[@]}" --clobber
+            gh release edit "${tag}" --title "${APP_DISPLAY_NAME} ${tag}" --notes-file release-notes.md
+          else
+            echo "Creating GitHub Release ${tag}..."
+            cmd_args=(
+              release create "${tag}"
+              "${assets[@]}"
+              --title "${APP_DISPLAY_NAME} ${tag}"
+              --notes-file release-notes.md
+              --generate-notes
+              --target "${GITHUB_SHA}"
+            )
+            if [[ "${tag}" == *-* ]]; then
+              cmd_args+=(--prerelease)
+            fi
+            gh "${cmd_args[@]}"
+          fi

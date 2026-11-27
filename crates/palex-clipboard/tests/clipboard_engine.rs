@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use image::{ImageFormat, Rgba, RgbaImage};
 use palex_clipboard::{
-    BlobStore, CaptureOutcome, ClipListOrder, ClipListQuery, ClipboardBackend, ClipboardConfig,
-    ClipboardError, ClipboardService, ClipboardStore, ClipboardWatcher, DEFAULT_DENYLIST_APPS,
+    BlobStore, CaptureOutcome, ClipListOrder, ClipListQuery, ClipboardConfig, ClipboardError,
+    ClipboardService, ClipboardStore, ClipboardWatcher, DEFAULT_DENYLIST_APPS,
     DEFAULT_ECHO_WINDOW_MS, DEFAULT_POLL_INTERVAL, DEFAULT_THUMB_LRU_MAX_BYTES,
     MAX_THUMB_ENCODED_BYTES, MemoryClipboardBackend, NewClipItem, PrivacyDecision, PrivacyPolicy,
     StoredClipItem, THUMB_MAX_EDGE_PX, ThumbnailLruCache, build_preview_text, is_concealed_marker,
@@ -802,6 +802,8 @@ fn watcher_captures_background_events_and_shuts_down_cooperatively() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_native_backend_reads_change_token_safely_in_autoreleasepool() {
+    use palex_clipboard::ClipboardBackend;
+
     let backend = palex_clipboard::MacOsClipboardBackend::new();
     let token_a = backend.change_token().expect("read NSPasteboard changeCount");
     let token_b = backend.change_token().expect("read NSPasteboard changeCount");

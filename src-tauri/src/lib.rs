@@ -7,7 +7,7 @@ pub mod sync_manager;
 pub mod token_store;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
@@ -15,6 +15,7 @@ use palex_clipboard::{
     ClipboardConfig, ClipboardService, ClipboardWatcher, DEFAULT_POLL_INTERVAL, PrivacyPolicy,
 };
 use palex_core::{FrecencyStore, IconCache, IconCacheConfig, LauncherEngine};
+use serde::Deserialize;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -23,8 +24,7 @@ use tauri_plugin_global_shortcut::ShortcutState;
 
 use crate::commands::{
     EVENT_CLIPBOARD_UPDATED, EVENT_SETTINGS_UPDATED, EVENT_SYNC_STATUS, PALETTE_WINDOW_LABEL,
-    hide_palette, open_or_focus_settings, register_global_hotkey, show_palette_window,
-    toggle_palette_window,
+    hide_palette, open_or_focus_settings, register_global_hotkey, toggle_palette_window,
 };
 use crate::settings::{AppSettings, load_settings, save_settings};
 use crate::state::DesktopState;
@@ -49,6 +49,28 @@ impl DesktopEventSink for TauriEventSink {
     }
 }
 
+#[derive(Deserialize)]
+struct PortableMarker {
+    #[serde(default)]
+    portable: bool,
+}
+
+/// Resolves portable data and cache directories (`<exe_dir>/palex-data` and
+/// `<exe_dir>/palex-data/cache`) when `<exe_dir>/portable.json` exists and
+/// parses as JSON with `{"portable": true}`.
+pub fn resolve_portable_data_dir(exe_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let marker_path = exe_dir.join("portable.json");
+    let raw = fs::read_to_string(&marker_path).ok()?;
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let marker: PortableMarker = serde_json::from_str(trimmed).ok()?;
+    if !marker.portable {
+        return None;
+    }
+    let data_dir = exe_dir.join("palex-data");
+    let cache_dir = data_dir.join("cache");
+    Some((data_dir, cache_dir))
+}
+
 fn resolve_data_and_cache_dirs(app: &tauri::App) -> Result<(PathBuf, PathBuf), String> {
     if let Ok(raw) = std::env::var("PALEX_DATA_DIR") {
         let trimmed = raw.trim();
@@ -57,6 +79,13 @@ fn resolve_data_and_cache_dirs(app: &tauri::App) -> Result<(PathBuf, PathBuf), S
             let cache_dir = data_dir.join("cache");
             return Ok((data_dir, cache_dir));
         }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+        && let Some(portable_dirs) = resolve_portable_data_dir(exe_dir)
+    {
+        return Ok(portable_dirs);
     }
 
     let data_dir: PathBuf = app
@@ -90,7 +119,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     )?;
 
     let icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
-    let mut builder = TrayIconBuilder::with_id("palex-tray")
+    let builder = TrayIconBuilder::with_id("palex-tray")
         .icon(icon)
         .tooltip("Palex")
         .menu(&menu)
@@ -123,9 +152,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         });
 
     #[cfg(target_os = "macos")]
-    {
-        builder = builder.icon_as_template(true);
-    }
+    let builder = builder.icon_as_template(true);
 
     builder.build(app)?;
     Ok(())
@@ -148,6 +175,10 @@ pub fn run() {
 
             fs::create_dir_all(&data_dir)?;
             fs::create_dir_all(&cache_dir)?;
+            // Allow resolved data and cache directories in Tauri's asset protocol scope so
+            // Portable Mode (`portable.json`) and `PALEX_DATA_DIR` serve cached icons cleanly.
+            let _ = app.asset_protocol_scope().allow_directory(&data_dir, true);
+            let _ = app.asset_protocol_scope().allow_directory(&cache_dir, true);
 
             let settings_path = data_dir.join("settings.json");
             let needs_initial_save = match fs::read_to_string(&settings_path) {
@@ -282,8 +313,63 @@ pub fn run() {
             has_visible_windows,
             ..
         } if !has_visible_windows => {
-            show_palette_window(app_handle);
+            commands::show_palette_window(app_handle);
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_mode_returns_none_when_marker_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(resolve_portable_data_dir(dir.path()), None);
+    }
+
+    #[test]
+    fn portable_mode_returns_none_when_false_or_omitted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("portable.json"), r#"{"portable": false}"#)
+            .expect("write false marker");
+        assert_eq!(resolve_portable_data_dir(dir.path()), None);
+
+        fs::write(dir.path().join("portable.json"), r#"{}"#).expect("write empty object");
+        assert_eq!(resolve_portable_data_dir(dir.path()), None);
+    }
+
+    #[test]
+    fn portable_mode_resolves_sibling_data_and_cache_dirs_when_true() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("portable.json"), r#"{"portable":true}"#)
+            .expect("write true marker");
+        let resolved = resolve_portable_data_dir(dir.path()).expect("portable dirs");
+        assert_eq!(
+            resolved,
+            (
+                dir.path().join("palex-data"),
+                dir.path().join("palex-data").join("cache"),
+            )
+        );
+    }
+
+    #[test]
+    fn portable_mode_handles_malformed_json_and_utf8_bom() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("portable.json"), "{ not valid json")
+            .expect("write malformed json");
+        assert_eq!(resolve_portable_data_dir(dir.path()), None);
+
+        fs::write(dir.path().join("portable.json"), r#"{"portable": "yes"}"#)
+            .expect("write wrong type");
+        assert_eq!(resolve_portable_data_dir(dir.path()), None);
+
+        let bom_payload = "\u{feff}{\"portable\":true}\n";
+        fs::write(dir.path().join("portable.json"), bom_payload).expect("write bom marker");
+        let resolved = resolve_portable_data_dir(dir.path()).expect("bom portable dirs");
+        assert_eq!(resolved.0, dir.path().join("palex-data"));
+        assert_eq!(resolved.1, dir.path().join("palex-data").join("cache"));
+    }
 }

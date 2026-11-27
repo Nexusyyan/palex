@@ -1,11 +1,16 @@
 # Build outputs & caches
 target/
 dist/
+dist-release/
+release-artifacts/
+release-stage/
+src-tauri/gen/schemas/
 node_modules/
 .pnpm-store/
 
 # Portable mode & local runtime data
 palex-data/
+palex-relay-data/
 *.db
 *.db-shm
 *.db-wal

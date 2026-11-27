@@ -186,7 +186,12 @@ pub(crate) async fn run_discovery_loop(
                                 &cfg.group_fp,
                                 &cfg.device_id,
                             ) {
-                                let peer_tcp_addr = SocketAddr::new(src_addr.ip(), beacon.tcp_port);
+                                let peer_ip = if cfg.bind_addr.is_loopback() {
+                                    cfg.bind_addr
+                                } else {
+                                    src_addr.ip()
+                                };
+                                let peer_tcp_addr = SocketAddr::new(peer_ip, beacon.tcp_port);
                                 let _ = discovered_tx.send(DiscoveredPeer {
                                     device_id: beacon.device_id,
                                     platform: beacon.platform,
@@ -235,16 +240,24 @@ fn bind_multicast_socket(
 
     socket.set_multicast_ttl_v4(1)?;
     socket.set_multicast_loop_v4(true)?;
-    if iface.is_loopback() {
-        let _ = socket.set_multicast_if_v4(&iface);
-    }
-    // Gracefully tolerate multicast join failure on loopback-only or offline hosts while still
-    // returning a usable socket if possible; if join fails on non-loopback, try loopback fallback.
-    if socket.join_multicast_v4(&multicast_addr, &iface).is_err()
-        && !iface.is_loopback()
-    {
-        socket.join_multicast_v4(&multicast_addr, &Ipv4Addr::LOCALHOST)?;
-        let _ = socket.set_multicast_if_v4(&Ipv4Addr::LOCALHOST);
+
+    // Join multicast on the preferred interface first; fall back symmetrically so both
+    // loopback-only Unix hosts and Windows Winsock2 (which rejects 127.0.0.1 in IP_ADD_MEMBERSHIP)
+    // join cleanly with multicast loopback enabled.
+    if socket.join_multicast_v4(&multicast_addr, &iface).is_ok() {
+        if iface.is_loopback() {
+            let _ = socket.set_multicast_if_v4(&iface);
+        }
+    } else {
+        let fallback = if iface.is_loopback() {
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        socket.join_multicast_v4(&multicast_addr, &fallback)?;
+        if fallback.is_loopback() {
+            let _ = socket.set_multicast_if_v4(&fallback);
+        }
     }
 
     let std_udp: std::net::UdpSocket = socket.into();
