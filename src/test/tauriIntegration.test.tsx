@@ -594,4 +594,85 @@ describe("Tauri runtime integration", () => {
       expect(invokeMock).toHaveBeenCalledWith("refresh_extensions", {});
     });
   });
+
+  it("maps Rust color swatch palette icon to SwatchIcon and deduplicates Spotlight test output in Tauri runtime", async () => {
+    const user = userEvent.setup();
+    setTauriRuntime(true);
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings") {
+        return makeDefaultTauriSettings();
+      }
+      if (cmd === "get_sync_status") {
+        return makeDefaultTauriSyncStatus();
+      }
+      if (cmd === "search_palette") {
+        return {
+          items: [
+            {
+              id: "smart_eval:color:#CF4529",
+              providerId: "builtin.smart_eval",
+              title: "#CF4529",
+              subtitle: "rgb(207, 69, 41) | hsl(10, 67%, 49%)",
+              category: "calculator",
+              score: 1000,
+              matchIndices: [],
+              highlightCard: true,
+              badge: { label: "Color", tone: "peach" },
+              icon: { kind: "builtin", name: "palette", tone: "peach" },
+              preview: {
+                kind: "color_swatch",
+                hex: "#CF4529",
+                rgb: "rgb(207, 69, 41)",
+                hsl: "hsl(10, 67%, 49%)",
+              },
+            },
+          ],
+          totalCount: 1,
+          indexedAppCount: 5,
+          clipboardCount: 0,
+          queryId: 1,
+          activeScope: null,
+          pendingProviders: [],
+        };
+      }
+      if (cmd === "list_extensions") {
+        return [];
+      }
+      if (cmd === "test_file_search_backend") {
+        return {
+          ok: true,
+          backendName: "macOS Spotlight (mdfind)",
+          version: "Spotlight",
+          message: "macOS Spotlight (mdfind) ready (1 sample match(es))",
+          latencyMs: 9,
+        };
+      }
+      return undefined;
+    });
+
+    const { unmount } = render(<App />);
+    const colorOption = (await screen.findAllByRole("option"))[0];
+    const swatchTile = colorOption.querySelector('[data-icon="swatch"]');
+    expect(swatchTile).not.toBeNull();
+    expect(swatchTile!.querySelectorAll("circle")).toHaveLength(3);
+    unmount();
+
+    window.history.replaceState(null, "", "/?view=settings&section=extensions");
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Test Backend" }));
+
+    expect(
+      await screen.findByText("macOS Spotlight (mdfind) ready (1 sample match(es))"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("macOS Spotlight (mdfind) (Spotlight)"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        "macOS Spotlight (mdfind): macOS Spotlight (mdfind) ready (1 sample match(es))",
+      ),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("macOS Spotlight (mdfind)")).toBeInTheDocument();
+  });
 });

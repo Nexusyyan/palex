@@ -2,9 +2,16 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
+import {
+  formatFileSearchBadge,
+  formatFileSearchBanner,
+} from "../components/ExtensionsSettingsSection";
+import { PaletteDetailPane } from "../components/PaletteDetailPane";
 import { SegmentedControl } from "../components/SegmentedControl";
+import { I18nProvider } from "../lib/i18n";
 import zhCnMessages from "../locales/zh-CN.json";
 import { mockBackend } from "../lib/mockBackend";
+import type { DetailView } from "../types/ipc";
 
 describe("Palex Extensible Providers & Detail Pane UI", () => {
   it("activates Scoped Trigger Pill for file search (f ), displays FileMeta detail, and exits on Backspace or close chip", async () => {
@@ -69,11 +76,15 @@ describe("Palex Extensible Providers & Detail Pane UI", () => {
       expect(writeText).toHaveBeenCalledWith("724.50");
     });
 
-    // Color swatch detail pane with clickable HEX/RGB/HSL rows
+    // Color swatch detail pane with clickable HEX/RGB/HSL rows and SwatchIcon row tile
     await user.clear(input);
     await user.type(input, "#cf4529");
     const colorPane = await screen.findByLabelText("Color Swatch Preview");
     expect(within(colorPane).getByText("rgb(207, 69, 41)")).toBeInTheDocument();
+    const colorRow = screen.getAllByRole("option")[0];
+    const swatchIconWrap = colorRow.querySelector('[data-icon="swatch"]');
+    expect(swatchIconWrap).not.toBeNull();
+    expect(swatchIconWrap!.querySelectorAll("circle")).toHaveLength(3);
     await user.click(within(colorPane).getByRole("button", { name: /RGB/i }));
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith("rgb(207, 69, 41)");
@@ -417,5 +428,123 @@ describe("Palex Extensible Providers & Detail Pane UI", () => {
     );
     expect(thumb.style.width).toBe("90px");
     expect(thumb.style.transform).toBe("translateX(237px)");
+  });
+
+  it("renders neutral Ready pill before Quick Shell runs, sage Exit 0 on success, and rose Exit 1 on failure", () => {
+    const noop = () => undefined;
+    const renderTerminal = (detail: DetailView, locale: "en" | "zh-CN" = "en") =>
+      render(
+        <I18nProvider locale={locale}>
+          <PaletteDetailPane
+            item={null}
+            overrideDetail={detail}
+            onPinClip={noop}
+            onCopyClip={noop}
+            onDeleteClip={noop}
+            onExecuteAction={noop}
+            onCopyText={noop}
+            onCancelTask={noop}
+            onOpenInTerminal={noop}
+          />
+        </I18nProvider>,
+      );
+
+    // 1. Pre-execution state: !running && exitCode == null -> calm sand "Ready" pill (never rose "Exit 0")
+    const readyView = renderTerminal({
+      kind: "terminal_stream",
+      taskId: null,
+      command: "uname -a",
+      cwd: null,
+      stdout: "",
+      stderr: "",
+      running: false,
+      exitCode: null,
+      durationMs: null,
+    });
+    const readyBadge = readyView.getByText("Ready");
+    expect(readyBadge).toHaveClass("palex-tag", "palex-tag--sand");
+    expect(readyBadge).not.toHaveClass("palex-tag--rose");
+    expect(readyView.queryByText(/Exit 0/i)).not.toBeInTheDocument();
+    expect(readyView.getByText("Press Enter to run this command.")).toBeInTheDocument();
+    readyView.unmount();
+
+    // 1b. Pre-execution state localized in zh-CN
+    const readyZhView = renderTerminal(
+      {
+        kind: "terminal_stream",
+        taskId: null,
+        command: "uname -a",
+        cwd: null,
+        stdout: "",
+        stderr: "",
+        running: false,
+        exitCode: undefined,
+        durationMs: null,
+      },
+      "zh-CN",
+    );
+    const readyZhBadge = readyZhView.getByText(zhCnMessages.palette.detail.ready);
+    expect(readyZhBadge).toHaveClass("palex-tag", "palex-tag--sand");
+    expect(readyZhView.queryByText(/0/)).not.toBeInTheDocument();
+    readyZhView.unmount();
+
+    // 2. Success state: !running && exitCode === 0 -> sage "Exit 0" pill
+    const okView = renderTerminal({
+      kind: "terminal_stream",
+      taskId: "t-ok",
+      command: "uname -a",
+      cwd: "/Users/demo",
+      stdout: "Darwin arm64\n",
+      stderr: "",
+      running: false,
+      exitCode: 0,
+      durationMs: 17,
+    });
+    const okBadge = okView.getByText("Exit 0");
+    expect(okBadge).toHaveClass("palex-tag", "palex-tag--sage");
+    expect(okBadge).not.toHaveClass("palex-tag--rose");
+    expect(okView.getByText("17 ms")).toBeInTheDocument();
+    okView.unmount();
+
+    // 3. Failure state: !running && exitCode === 1 -> rose "Exit 1" pill
+    const errView = renderTerminal({
+      kind: "terminal_stream",
+      taskId: "t-err",
+      command: "false",
+      cwd: null,
+      stdout: "",
+      stderr: "command failed\n",
+      running: false,
+      exitCode: 1,
+      durationMs: 4,
+    });
+    const errBadge = errView.getByText("Exit 1");
+    expect(errBadge).toHaveClass("palex-tag", "palex-tag--rose");
+    expect(errBadge).not.toHaveClass("palex-tag--sage");
+    errView.unmount();
+  });
+
+  it("deduplicates File Search Test Backend badge version and banner prefix cleanly", () => {
+    const spotlight = {
+      ok: true,
+      backendName: "macOS Spotlight (mdfind)",
+      version: "Spotlight",
+      message: "macOS Spotlight (mdfind) ready (1 sample match(es))",
+      latencyMs: 12,
+    };
+    expect(formatFileSearchBadge(spotlight)).toBe("macOS Spotlight (mdfind)");
+    expect(formatFileSearchBanner(spotlight)).toBe(
+      "macOS Spotlight (mdfind) ready (1 sample match(es))",
+    );
+
+    const everything = {
+      ok: true,
+      backendName: "Everything IPC",
+      version: "v1.5 pipe",
+      message: "Connected in 3 ms",
+      latencyMs: 3,
+    };
+    expect(formatFileSearchBadge(everything)).toBe("Everything IPC (v1.5 pipe)");
+    expect(formatFileSearchBanner(everything)).toBe("Everything IPC: Connected in 3 ms");
   });
 });
