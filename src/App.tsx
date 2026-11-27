@@ -95,18 +95,27 @@ function createFallbackSettings(): AppSettings {
     denylistApps: [...DEFAULT_DENYLIST_APPS],
     launchAtLogin: false,
     syncEnabled: false,
+    syncMode: "relay",
     relayUrl: "",
     deviceId: "mac-local",
     autoCopyRemoteText: false,
     hasSyncToken: false,
+    lanPort: 48787,
+    lanDiscoveryEnabled: true,
+    lanPeers: [],
+    hasLanSecret: false,
   };
 }
 
 const DEFAULT_SYNC_STATUS: SyncStatusDto = {
+  mode: "relay",
   state: "disabled",
   latestSeq: 0,
   latencyMs: null,
   pendingCount: 0,
+  connectedPeers: 0,
+  listenPort: null,
+  peers: [],
   message: null,
 };
 

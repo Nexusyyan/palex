@@ -14,12 +14,26 @@ export type ResolvedTheme = "light" | "dark";
 
 export type LocaleCode = "en" | "zh-CN";
 
+export type SyncMode = "relay" | "lan_p2p";
+
+export type LanDiscoverySource = "multicast" | "manual";
+
 export type SyncStateKind =
   | "disabled"
   | "connecting"
   | "connected"
   | "reconnecting"
   | "auth_error";
+
+export interface LanPeerDto {
+  deviceId: string;
+  platform: OriginPlatform;
+  address: string;
+  connected: boolean;
+  latencyMs?: number | null;
+  lastSeenMs: number;
+  discoveredVia: LanDiscoverySource;
+}
 
 export type SettingsSectionId =
   | "general"
@@ -99,17 +113,26 @@ export interface AppSettings {
   denylistApps: string[];
   launchAtLogin: boolean;
   syncEnabled: boolean;
+  syncMode: SyncMode;
   relayUrl: string;
   deviceId: string;
   autoCopyRemoteText: boolean;
   hasSyncToken: boolean;
+  lanPort: number;
+  lanDiscoveryEnabled: boolean;
+  lanPeers: string[];
+  hasLanSecret: boolean;
 }
 
 export interface SyncStatusDto {
+  mode: SyncMode;
   state: SyncStateKind;
   latestSeq: number;
   latencyMs?: number | null;
   pendingCount: number;
+  connectedPeers: number;
+  listenPort?: number | null;
+  peers: LanPeerDto[];
   message?: string | null;
 }
 
@@ -119,6 +142,14 @@ export interface SaveSyncTokenParams {
 
 export interface SaveSyncTokenResponse {
   hasSyncToken: boolean;
+}
+
+export interface SaveLanSecretParams {
+  secret: string;
+}
+
+export interface SaveLanSecretResponse {
+  hasLanSecret: boolean;
 }
 
 export interface TestSyncConnectionParams {

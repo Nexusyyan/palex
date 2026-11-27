@@ -1,10 +1,13 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { NATIVE_LOCALE_LABELS, translate, useI18n } from "../lib/i18n";
 import {
+  clearLanSecret,
   clearSyncToken,
   clearUnpinnedClips,
+  getLanPeers,
   isTauriRuntime,
   refreshAppIndex,
+  saveLanSecret,
   saveSyncToken,
   testSyncConnection,
 } from "../lib/ipc";
@@ -12,9 +15,11 @@ import { DEFAULT_DENYLIST_APPS } from "../lib/mockBackend";
 import type {
   AppSettings,
   LocaleCode,
+  OriginPlatform,
   ResolvedTheme,
   SettingsSectionId,
   SyncConnectionTestDto,
+  SyncMode,
   SyncStatusDto,
   ThemeMode,
 } from "../types/ipc";
@@ -25,17 +30,81 @@ import {
   ClipboardIcon,
   CloseIcon,
   CloudSyncIcon,
+  CopyIcon,
+  EyeIcon,
+  EyeOffIcon,
   KeyIcon,
+  LanMeshIcon,
   MonitorIcon,
   MoonIcon,
   PalexLogoMark,
   RefreshIcon,
   ShieldIcon,
   SlidersIcon,
+  SparkleIcon,
   SunIcon,
   SwatchIcon,
 } from "./Icons";
 import { SegmentedControl } from "./SegmentedControl";
+
+const PAIRING_KEY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
+
+function generateLanPairingKey(): string {
+  const chars: string[] = [];
+  const totalChars = 12;
+  const maxValidByte = Math.floor(256 / PAIRING_KEY_ALPHABET.length) * PAIRING_KEY_ALPHABET.length;
+
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const buf = new Uint8Array(24);
+    while (chars.length < totalChars) {
+      crypto.getRandomValues(buf);
+      for (let i = 0; i < buf.length && chars.length < totalChars; i += 1) {
+        if (buf[i] < maxValidByte) {
+          chars.push(PAIRING_KEY_ALPHABET[buf[i] % PAIRING_KEY_ALPHABET.length]);
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i < totalChars; i += 1) {
+      const idx = Math.floor(Math.random() * PAIRING_KEY_ALPHABET.length);
+      chars.push(PAIRING_KEY_ALPHABET[idx]);
+    }
+  }
+
+  return `palex-${chars.slice(0, 4).join("")}-${chars.slice(4, 8).join("")}-${chars.slice(8, 12).join("")}`;
+}
+
+function isValidManualPeerAddress(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+
+  let portText = "";
+  if (trimmed.startsWith("[")) {
+    const match = /^\[([0-9a-fA-F:.%]+)\]:(\d{1,5})$/.exec(trimmed);
+    if (!match) return false;
+    portText = match[2];
+  } else {
+    const match = /^([a-zA-Z0-9._-]+):(\d{1,5})$/.exec(trimmed);
+    if (!match) return false;
+    portText = match[2];
+  }
+
+  const port = Number(portText);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function peerPlatformTagClass(platform: OriginPlatform): string {
+  switch (platform) {
+    case "macos":
+      return "palex-tag--sky";
+    case "windows":
+      return "palex-tag--lilac";
+    case "ios":
+      return "palex-tag--peach";
+    case "linux":
+      return "palex-tag--sand";
+  }
+}
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -85,6 +154,17 @@ export function SettingsView({
   const [testingConnection, setTestingConnection] = useState(false);
   const [connectionResult, setConnectionResult] = useState<SyncConnectionTestDto | null>(null);
 
+  const [lanSecretInput, setLanSecretInput] = useState("");
+  const [showLanSecretDraft, setShowLanSecretDraft] = useState(false);
+  const [lanSecretGeneratedHint, setLanSecretGeneratedHint] = useState(false);
+  const [lanSecretBusy, setLanSecretBusy] = useState(false);
+  const [lanSecretError, setLanSecretError] = useState<string | null>(null);
+  const [lanPortDraft, setLanPortDraft] = useState(String(settings.lanPort));
+  const [lanPortError, setLanPortError] = useState<string | null>(null);
+  const [manualPeerInput, setManualPeerInput] = useState("");
+  const [manualPeerError, setManualPeerError] = useState<string | null>(null);
+  const [refreshingPeers, setRefreshingPeers] = useState(false);
+
   useEffect(() => {
     setRelayUrlDraft(settings.relayUrl);
   }, [settings.relayUrl]);
@@ -92,6 +172,11 @@ export function SettingsView({
   useEffect(() => {
     setDeviceIdDraft(settings.deviceId);
   }, [settings.deviceId]);
+
+  useEffect(() => {
+    setLanPortDraft(String(settings.lanPort));
+    setLanPortError(null);
+  }, [settings.lanPort]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -141,18 +226,37 @@ export function SettingsView({
     },
   ];
 
+  const activeSyncMode: SyncMode = syncStatus.mode ?? settings.syncMode;
+  const lanPeersList = syncStatus.peers ?? [];
+
   const syncVisual = (() => {
     switch (syncStatus.state) {
       case "connected":
         return {
           label: t("sync.connected"),
+          titlebarLabel:
+            activeSyncMode === "lan_p2p"
+              ? syncStatus.connectedPeers === 1
+                ? t("sync.footerLanPeerOne")
+                : t("sync.footerLanPeers", { count: syncStatus.connectedPeers })
+              : t("sync.connected"),
           tagClass: "palex-tag--sage",
           tileClass: "palex-tile--sage",
           dotClass: "palex-status-dot palex-status-dot--connected",
         };
       case "connecting":
+        if (activeSyncMode === "lan_p2p") {
+          return {
+            label: t("sync.listening"),
+            titlebarLabel: t("sync.footerLanListening"),
+            tagClass: "palex-tag--sky",
+            tileClass: "palex-tile--sky",
+            dotClass: "palex-status-dot palex-status-dot--listening",
+          };
+        }
         return {
           label: t("sync.connecting"),
+          titlebarLabel: t("sync.connecting"),
           tagClass: "palex-tag--butter",
           tileClass: "palex-tile--butter",
           dotClass: "palex-status-dot palex-status-dot--warn",
@@ -160,6 +264,7 @@ export function SettingsView({
       case "reconnecting":
         return {
           label: t("sync.reconnecting"),
+          titlebarLabel: t("sync.reconnecting"),
           tagClass: "palex-tag--butter",
           tileClass: "palex-tile--butter",
           dotClass: "palex-status-dot palex-status-dot--warn",
@@ -167,6 +272,7 @@ export function SettingsView({
       case "auth_error":
         return {
           label: t("sync.authError"),
+          titlebarLabel: t("sync.authError"),
           tagClass: "palex-tag--rose",
           tileClass: "palex-tile--rose",
           dotClass: "palex-status-dot palex-status-dot--danger",
@@ -175,6 +281,7 @@ export function SettingsView({
       default:
         return {
           label: t("sync.localOnly"),
+          titlebarLabel: t("sync.localOnly"),
           tagClass: "palex-tag--gray",
           tileClass: "palex-tile--gray",
           dotClass: "palex-status-dot palex-status-dot--muted",
@@ -338,6 +445,167 @@ export function SettingsView({
     }
   };
 
+  const handleSyncModeChange = (nextMode: SyncMode) => {
+    if (nextMode === settings.syncMode) return;
+    setShowLanSecretDraft(false);
+    setLanSecretGeneratedHint(false);
+    void onUpdateSettings(
+      {
+        ...settings,
+        relayUrl: relayUrlDraft.trim(),
+        deviceId: deviceIdDraft.trim() || settings.deviceId,
+        syncMode: nextMode,
+      },
+      nextMode === "lan_p2p" ? t("toast.syncModeLan") : t("toast.syncModeRelay"),
+    );
+  };
+
+  const handleToggleLanDiscovery = () => {
+    void onUpdateSettings(
+      {
+        ...settings,
+        deviceId: deviceIdDraft.trim() || settings.deviceId,
+        lanDiscoveryEnabled: !settings.lanDiscoveryEnabled,
+      },
+      t("toast.settingsSaved"),
+    );
+  };
+
+  const handleLanPortSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    const parsed = Number(lanPortDraft.trim());
+    if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+      setLanPortError(t("settings.syncFields.lanPortInvalid"));
+      return;
+    }
+    setLanPortError(null);
+    if (parsed === settings.lanPort) return;
+    void onUpdateSettings(
+      {
+        ...settings,
+        deviceId: deviceIdDraft.trim() || settings.deviceId,
+        lanPort: parsed,
+      },
+      t("toast.settingsSaved"),
+    );
+  };
+
+  const handleAddManualPeer = (event: FormEvent) => {
+    event.preventDefault();
+    const cleaned = manualPeerInput.trim();
+    if (!isValidManualPeerAddress(cleaned)) {
+      setManualPeerError(t("settings.syncFields.lanManualPeersInvalid"));
+      return;
+    }
+    setManualPeerError(null);
+    if (
+      settings.lanPeers.some(
+        (existing) => existing.toLowerCase() === cleaned.toLowerCase(),
+      )
+    ) {
+      setManualPeerInput("");
+      return;
+    }
+    const nextPeers = [...settings.lanPeers, cleaned];
+    setManualPeerInput("");
+    void onUpdateSettings(
+      {
+        ...settings,
+        lanPeers: nextPeers,
+      },
+      t("toast.lanPeerAdded", { peer: cleaned }),
+    );
+  };
+
+  const handleRemoveManualPeer = (peerAddress: string) => {
+    const nextPeers = settings.lanPeers.filter((item) => item !== peerAddress);
+    void onUpdateSettings(
+      {
+        ...settings,
+        lanPeers: nextPeers,
+      },
+      t("toast.lanPeerRemoved", { peer: peerAddress }),
+    );
+  };
+
+  const handleGenerateLanSecret = () => {
+    const generated = generateLanPairingKey();
+    setLanSecretInput(generated);
+    setShowLanSecretDraft(true);
+    setLanSecretGeneratedHint(true);
+    setLanSecretError(null);
+    onNotify(t("toast.lanSecretGenerated"));
+  };
+
+  const handleCopyLanSecretDraft = async () => {
+    const candidate = lanSecretInput.trim();
+    if (!candidate) return;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(candidate);
+      } catch {
+        // Ignore clipboard permission errors in restricted contexts.
+      }
+    }
+    onNotify(t("toast.lanSecretCopied"));
+  };
+
+  const handleSaveLanSecret = async (event: FormEvent) => {
+    event.preventDefault();
+    const candidate = lanSecretInput.trim();
+    if (candidate.length < 8) {
+      setLanSecretError(t("settings.syncFields.lanSecretMinLengthError"));
+      return;
+    }
+    setLanSecretBusy(true);
+    setLanSecretError(null);
+    try {
+      await saveLanSecret({ secret: candidate });
+      setLanSecretInput("");
+      setShowLanSecretDraft(false);
+      setLanSecretGeneratedHint(false);
+      await onRefreshState();
+      onNotify(t("toast.lanSecretSaved"));
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message ? err.message : t("toast.lanSecretError");
+      setLanSecretError(msg);
+      onNotify(t("toast.lanSecretError"));
+    } finally {
+      setLanSecretBusy(false);
+    }
+  };
+
+  const handleClearLanSecret = async () => {
+    setLanSecretBusy(true);
+    setLanSecretError(null);
+    try {
+      await clearLanSecret();
+      setLanSecretInput("");
+      setShowLanSecretDraft(false);
+      setLanSecretGeneratedHint(false);
+      await onRefreshState();
+      onNotify(t("toast.lanSecretCleared"));
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message ? err.message : t("toast.lanSecretError");
+      setLanSecretError(msg);
+      onNotify(t("toast.lanSecretError"));
+    } finally {
+      setLanSecretBusy(false);
+    }
+  };
+
+  const handleRefreshLanPeers = async () => {
+    setRefreshingPeers(true);
+    try {
+      await getLanPeers();
+      await onRefreshState();
+    } finally {
+      setRefreshingPeers(false);
+    }
+  };
+
   const handleTestConnection = async () => {
     setTestingConnection(true);
     setConnectionResult(null);
@@ -397,9 +665,9 @@ export function SettingsView({
           <span className="palex-titlebar-title">{t("app.name")}</span>
           <span className="palex-titlebar-divider" aria-hidden="true" />
           <span className="palex-titlebar-section">{t("settings.title")}</span>
-          <span className={`palex-tag ${syncVisual.tagClass} palex-titlebar-status`}>
+          <span className={`palex-tag ${syncVisual.tagClass} palex-titlebar-status ui-tabular`}>
             <span className={syncVisual.dotClass} aria-hidden="true" />
-            <span>{syncVisual.label}</span>
+            <span>{syncVisual.titlebarLabel}</span>
           </span>
         </div>
 
@@ -726,14 +994,54 @@ export function SettingsView({
 
             {section === "sync" && (
               <>
+                <div className="palex-card palex-sync-mode-card">
+                  <div className="palex-card-row palex-sync-mode-row">
+                    <div className="palex-field-info">
+                      <span className="palex-field-title">
+                        {t("settings.syncFields.modeTitle")}
+                      </span>
+                      <span className="palex-field-desc">
+                        {settings.syncMode === "lan_p2p"
+                          ? t("settings.syncFields.modeLanDesc")
+                          : t("settings.syncFields.modeRelayDesc")}
+                      </span>
+                    </div>
+                    <div className="palex-field-control">
+                      <SegmentedControl<SyncMode>
+                        ariaLabel={t("settings.syncFields.modeTitle")}
+                        value={settings.syncMode}
+                        onChange={handleSyncModeChange}
+                        options={[
+                          {
+                            value: "relay",
+                            label: t("settings.syncFields.modeRelayLabel"),
+                            icon: <CloudSyncIcon size={13} />,
+                          },
+                          {
+                            value: "lan_p2p",
+                            label: t("settings.syncFields.modeLanLabel"),
+                            icon: <LanMeshIcon size={13} />,
+                          },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                </div>
+
                 <div className="palex-callout palex-sync-banner" role="status" aria-live="polite">
                   <span className={`palex-nav-tile ${syncVisual.tileClass}`}>
-                    <CloudSyncIcon size={15} />
+                    {activeSyncMode === "lan_p2p" ? (
+                      <LanMeshIcon size={15} />
+                    ) : (
+                      <CloudSyncIcon size={15} />
+                    )}
                   </span>
                   <div className="palex-callout-body">
                     <div className="palex-callout-head">
                       <span className="palex-field-title">
-                        {t("settings.syncFields.statusTitle")}
+                        {activeSyncMode === "lan_p2p"
+                          ? t("settings.syncFields.lanStatusTitle")
+                          : t("settings.syncFields.statusTitle")}
                       </span>
                       <span className={`palex-tag ${syncVisual.tagClass}`}>
                         <span className={syncVisual.dotClass} aria-hidden="true" />
@@ -742,40 +1050,85 @@ export function SettingsView({
                     </div>
                     <span className="palex-field-desc">
                       {syncStatus.message ||
-                        (syncStatus.state === "connected"
-                          ? t("settings.syncFields.statusConnectedNote")
-                          : syncStatus.state === "connecting"
-                            ? t("settings.syncFields.statusConnectingNote")
-                            : t("settings.syncFields.statusIdleNote"))}
+                        (activeSyncMode === "lan_p2p"
+                          ? syncStatus.state === "connected"
+                            ? t("settings.syncFields.lanStatusConnectedNote", {
+                                count: syncStatus.connectedPeers,
+                              })
+                            : syncStatus.state === "connecting"
+                              ? t("settings.syncFields.lanStatusListeningNote", {
+                                  port: syncStatus.listenPort ?? settings.lanPort,
+                                })
+                              : t("settings.syncFields.statusIdleNote")
+                          : syncStatus.state === "connected"
+                            ? t("settings.syncFields.statusConnectedNote")
+                            : syncStatus.state === "connecting"
+                              ? t("settings.syncFields.statusConnectingNote")
+                              : t("settings.syncFields.statusIdleNote"))}
                     </span>
-                    <div className="palex-sync-metrics">
-                      <span className="palex-sync-metric">
-                        <span className="palex-sync-metric-label">
-                          {t("settings.syncFields.cursorLabel")}
+                    {activeSyncMode === "lan_p2p" ? (
+                      <div className="palex-sync-metrics">
+                        <span className="palex-sync-metric">
+                          <span className="palex-sync-metric-label">
+                            {t("settings.syncFields.lanListenerLabel")}
+                          </span>
+                          <span className="palex-sync-metric-value ui-tabular">
+                            {typeof syncStatus.listenPort === "number"
+                              ? t("settings.syncFields.lanListeningPort", {
+                                  port: syncStatus.listenPort,
+                                })
+                              : t("settings.syncFields.lanStopped")}
+                          </span>
                         </span>
-                        <span className="palex-sync-metric-value ui-tabular">
-                          #{syncStatus.latestSeq}
+                        <span className="palex-sync-metric">
+                          <span className="palex-sync-metric-label">
+                            {t("settings.syncFields.lanPeersLabel")}
+                          </span>
+                          <span className="palex-sync-metric-value ui-tabular">
+                            {syncStatus.connectedPeers}
+                          </span>
                         </span>
-                      </span>
-                      <span className="palex-sync-metric">
-                        <span className="palex-sync-metric-label">
-                          {t("settings.syncFields.latencyLabel")}
+                        <span className="palex-sync-metric">
+                          <span className="palex-sync-metric-label">
+                            {t("settings.syncFields.latencyLabel")}
+                          </span>
+                          <span className="palex-sync-metric-value ui-tabular">
+                            {typeof syncStatus.latencyMs === "number"
+                              ? t("sync.latency", { ms: syncStatus.latencyMs })
+                              : "--"}
+                          </span>
                         </span>
-                        <span className="palex-sync-metric-value ui-tabular">
-                          {typeof syncStatus.latencyMs === "number"
-                            ? t("sync.latency", { ms: syncStatus.latencyMs })
-                            : "--"}
+                      </div>
+                    ) : (
+                      <div className="palex-sync-metrics">
+                        <span className="palex-sync-metric">
+                          <span className="palex-sync-metric-label">
+                            {t("settings.syncFields.cursorLabel")}
+                          </span>
+                          <span className="palex-sync-metric-value ui-tabular">
+                            #{syncStatus.latestSeq}
+                          </span>
                         </span>
-                      </span>
-                      <span className="palex-sync-metric">
-                        <span className="palex-sync-metric-label">
-                          {t("settings.syncFields.pendingLabel")}
+                        <span className="palex-sync-metric">
+                          <span className="palex-sync-metric-label">
+                            {t("settings.syncFields.latencyLabel")}
+                          </span>
+                          <span className="palex-sync-metric-value ui-tabular">
+                            {typeof syncStatus.latencyMs === "number"
+                              ? t("sync.latency", { ms: syncStatus.latencyMs })
+                              : "--"}
+                          </span>
                         </span>
-                        <span className="palex-sync-metric-value ui-tabular">
-                          {syncStatus.pendingCount}
+                        <span className="palex-sync-metric">
+                          <span className="palex-sync-metric-label">
+                            {t("settings.syncFields.pendingLabel")}
+                          </span>
+                          <span className="palex-sync-metric-value ui-tabular">
+                            {syncStatus.pendingCount}
+                          </span>
                         </span>
-                      </span>
-                    </div>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -832,40 +1185,6 @@ export function SettingsView({
 
                   <form className="palex-card-row palex-card-row--stacked" onSubmit={handleEndpointSubmit}>
                     <div className="palex-field-info">
-                      <label htmlFor="palex-relay-url" className="palex-field-title">
-                        {t("settings.syncFields.relayUrlTitle")}
-                      </label>
-                      <span className="palex-field-desc">
-                        {t("settings.syncFields.relayUrlDesc")}
-                      </span>
-                    </div>
-                    <div className="palex-sync-input-row">
-                      <input
-                        id="palex-relay-url"
-                        type="url"
-                        className="palex-input palex-input--mono"
-                        value={relayUrlDraft}
-                        onChange={(e) => setRelayUrlDraft(e.target.value)}
-                        onBlur={() => void commitSyncEndpoints(false)}
-                        placeholder={t("settings.syncFields.relayUrlPlaceholder")}
-                        autoComplete="off"
-                        spellCheck={false}
-                      />
-                      <button
-                        type="submit"
-                        className="palex-btn palex-btn--sm"
-                        disabled={
-                          relayUrlDraft.trim() === settings.relayUrl &&
-                          (deviceIdDraft.trim() || settings.deviceId) === settings.deviceId
-                        }
-                      >
-                        {t("settings.syncFields.saveEndpointButton")}
-                      </button>
-                    </div>
-                  </form>
-
-                  <form className="palex-card-row palex-card-row--stacked" onSubmit={handleEndpointSubmit}>
-                    <div className="palex-field-info">
                       <label htmlFor="palex-device-id" className="palex-field-title">
                         {t("settings.syncFields.deviceIdTitle")}
                       </label>
@@ -885,132 +1204,544 @@ export function SettingsView({
                         autoComplete="off"
                         spellCheck={false}
                       />
+                      <button
+                        type="submit"
+                        className="palex-btn palex-btn--sm"
+                        disabled={
+                          (deviceIdDraft.trim() || settings.deviceId) === settings.deviceId
+                        }
+                      >
+                        {t("settings.syncFields.saveEndpointButton")}
+                      </button>
                     </div>
                   </form>
                 </div>
 
-                <div className="palex-card">
-                  <div className="palex-card-row palex-card-row--stacked">
-                    <div className="palex-row-header-split">
+                {settings.syncMode === "relay" ? (
+                  <div className="palex-card">
+                    <form className="palex-card-row palex-card-row--stacked" onSubmit={handleEndpointSubmit}>
                       <div className="palex-field-info">
-                        <div className="palex-callout-head">
-                          <label htmlFor="palex-sync-token" className="palex-field-title">
-                            {t("settings.syncFields.tokenTitle")}
-                          </label>
-                          <span
-                            className={`palex-tag ${
-                              settings.hasSyncToken ? "palex-tag--sage" : "palex-tag--gray"
-                            }`}
-                          >
-                            <KeyIcon size={11} />
-                            <span>
-                              {settings.hasSyncToken
-                                ? t("settings.syncFields.tokenSaved")
-                                : t("settings.syncFields.tokenMissing")}
-                            </span>
-                          </span>
-                        </div>
+                        <label htmlFor="palex-relay-url" className="palex-field-title">
+                          {t("settings.syncFields.relayUrlTitle")}
+                        </label>
                         <span className="palex-field-desc">
-                          {t("settings.syncFields.tokenDesc")}
+                          {t("settings.syncFields.relayUrlDesc")}
                         </span>
                       </div>
-                    </div>
-
-                    <form className="palex-sync-token-form" onSubmit={(e) => void handleSaveToken(e)}>
-                      <input
-                        id="palex-sync-token"
-                        type="password"
-                        className="palex-input palex-input--mono"
-                        value={tokenInput}
-                        onChange={(e) => {
-                          setTokenInput(e.target.value);
-                          if (tokenError) setTokenError(null);
-                        }}
-                        placeholder={t("settings.syncFields.tokenPlaceholder")}
-                        aria-label={t("settings.syncFields.tokenTitle")}
-                        autoComplete="new-password"
-                        spellCheck={false}
-                      />
-                      <div className="palex-sync-token-actions">
+                      <div className="palex-sync-input-row">
+                        <input
+                          id="palex-relay-url"
+                          type="url"
+                          className="palex-input palex-input--mono"
+                          value={relayUrlDraft}
+                          onChange={(e) => setRelayUrlDraft(e.target.value)}
+                          onBlur={() => void commitSyncEndpoints(false)}
+                          placeholder={t("settings.syncFields.relayUrlPlaceholder")}
+                          autoComplete="off"
+                          spellCheck={false}
+                        />
                         <button
                           type="submit"
-                          className="palex-btn palex-btn--primary"
-                          disabled={tokenBusy || tokenInput.trim().length === 0}
+                          className="palex-btn palex-btn--sm"
+                          disabled={relayUrlDraft.trim() === settings.relayUrl}
                         >
-                          {t("settings.syncFields.saveTokenButton")}
-                        </button>
-                        <button
-                          type="button"
-                          className="palex-btn palex-btn--danger"
-                          disabled={tokenBusy || !settings.hasSyncToken}
-                          onClick={() => void handleClearToken()}
-                        >
-                          {t("settings.syncFields.clearTokenButton")}
+                          {t("settings.syncFields.saveEndpointButton")}
                         </button>
                       </div>
                     </form>
 
-                    {tokenError && (
-                      <div className="palex-sync-test-banner palex-sync-test-banner--err" role="alert">
-                        <AlertCircleIcon size={14} />
-                        <span>{tokenError}</span>
+                    <div className="palex-card-row palex-card-row--stacked">
+                      <div className="palex-row-header-split">
+                        <div className="palex-field-info">
+                          <div className="palex-callout-head">
+                            <label htmlFor="palex-sync-token" className="palex-field-title">
+                              {t("settings.syncFields.tokenTitle")}
+                            </label>
+                            <span
+                              className={`palex-tag ${
+                                settings.hasSyncToken ? "palex-tag--sage" : "palex-tag--gray"
+                              }`}
+                            >
+                              <KeyIcon size={11} />
+                              <span>
+                                {settings.hasSyncToken
+                                  ? t("settings.syncFields.tokenSaved")
+                                  : t("settings.syncFields.tokenMissing")}
+                              </span>
+                            </span>
+                          </div>
+                          <span className="palex-field-desc">
+                            {t("settings.syncFields.tokenDesc")}
+                          </span>
+                        </div>
                       </div>
-                    )}
-                  </div>
 
-                  <div className="palex-card-row palex-card-row--stacked">
-                    <div className="palex-row-header-split">
-                      <div className="palex-field-info">
-                        <span className="palex-field-title">
-                          {t("settings.syncFields.diagnosticsTitle")}
-                        </span>
-                        <span className="palex-field-desc">
-                          {t("settings.syncFields.diagnosticsDesc")}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        className="palex-btn palex-btn--sm"
-                        disabled={testingConnection}
-                        onClick={() => void handleTestConnection()}
-                      >
-                        <RefreshIcon size={13} />
-                        <span>
-                          {testingConnection
-                            ? t("settings.syncFields.testingButton")
-                            : t("settings.syncFields.testButton")}
-                        </span>
-                      </button>
+                      <form className="palex-sync-token-form" onSubmit={(e) => void handleSaveToken(e)}>
+                        <input
+                          id="palex-sync-token"
+                          type="password"
+                          className="palex-input palex-input--mono"
+                          value={tokenInput}
+                          onChange={(e) => {
+                            setTokenInput(e.target.value);
+                            if (tokenError) setTokenError(null);
+                          }}
+                          placeholder={t("settings.syncFields.tokenPlaceholder")}
+                          aria-label={t("settings.syncFields.tokenTitle")}
+                          autoComplete="new-password"
+                          spellCheck={false}
+                        />
+                        <div className="palex-sync-token-actions">
+                          <button
+                            type="submit"
+                            className="palex-btn palex-btn--primary"
+                            disabled={tokenBusy || tokenInput.trim().length === 0}
+                          >
+                            {t("settings.syncFields.saveTokenButton")}
+                          </button>
+                          <button
+                            type="button"
+                            className="palex-btn palex-btn--danger"
+                            disabled={tokenBusy || !settings.hasSyncToken}
+                            onClick={() => void handleClearToken()}
+                          >
+                            {t("settings.syncFields.clearTokenButton")}
+                          </button>
+                        </div>
+                      </form>
+
+                      {tokenError && (
+                        <div className="palex-sync-test-banner palex-sync-test-banner--err" role="alert">
+                          <AlertCircleIcon size={14} />
+                          <span>{tokenError}</span>
+                        </div>
+                      )}
                     </div>
 
-                    {connectionResult && (
-                      <div
-                        className={`palex-sync-test-banner ${
-                          connectionResult.ok
-                            ? "palex-sync-test-banner--ok"
-                            : "palex-sync-test-banner--err"
-                        }`}
-                        role="status"
-                        aria-live="polite"
-                      >
-                        {connectionResult.ok ? (
-                          <CheckIcon size={14} />
-                        ) : (
-                          <AlertCircleIcon size={14} />
-                        )}
-                        <span className="ui-tabular">
-                          {connectionResult.ok
-                            ? t("settings.syncFields.testConnected", {
-                                version: connectionResult.version ?? "0.1.0",
-                                latency: connectionResult.latencyMs ?? 0,
-                                devices: connectionResult.connectedDevices ?? 0,
-                              })
-                            : connectionResult.message}
-                        </span>
+                    <div className="palex-card-row palex-card-row--stacked">
+                      <div className="palex-row-header-split">
+                        <div className="palex-field-info">
+                          <span className="palex-field-title">
+                            {t("settings.syncFields.diagnosticsTitle")}
+                          </span>
+                          <span className="palex-field-desc">
+                            {t("settings.syncFields.diagnosticsDesc")}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="palex-btn palex-btn--sm"
+                          disabled={testingConnection}
+                          onClick={() => void handleTestConnection()}
+                        >
+                          <RefreshIcon size={13} />
+                          <span>
+                            {testingConnection
+                              ? t("settings.syncFields.testingButton")
+                              : t("settings.syncFields.testButton")}
+                          </span>
+                        </button>
                       </div>
-                    )}
+
+                      {connectionResult && (
+                        <div
+                          className={`palex-sync-test-banner ${
+                            connectionResult.ok
+                              ? "palex-sync-test-banner--ok"
+                              : "palex-sync-test-banner--err"
+                          }`}
+                          role="status"
+                          aria-live="polite"
+                        >
+                          {connectionResult.ok ? (
+                            <CheckIcon size={14} />
+                          ) : (
+                            <AlertCircleIcon size={14} />
+                          )}
+                          <span className="ui-tabular">
+                            {connectionResult.ok
+                              ? t("settings.syncFields.testConnected", {
+                                  version: connectionResult.version ?? "0.1.0",
+                                  latency: connectionResult.latencyMs ?? 0,
+                                  devices: connectionResult.connectedDevices ?? 0,
+                                })
+                              : connectionResult.message}
+                          </span>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <>
+                    <div className="palex-card">
+                      <div className="palex-card-row palex-card-row--stacked">
+                        <div className="palex-row-header-split">
+                          <div className="palex-field-info">
+                            <div className="palex-callout-head">
+                              <label htmlFor="palex-lan-secret" className="palex-field-title">
+                                {t("settings.syncFields.lanSecretTitle")}
+                              </label>
+                              <span
+                                className={`palex-tag ${
+                                  settings.hasLanSecret ? "palex-tag--sage" : "palex-tag--gray"
+                                }`}
+                              >
+                                <KeyIcon size={11} />
+                                <span>
+                                  {settings.hasLanSecret
+                                    ? t("settings.syncFields.tokenSaved")
+                                    : t("settings.syncFields.tokenMissing")}
+                                </span>
+                              </span>
+                            </div>
+                            <span className="palex-field-desc">
+                              {t("settings.syncFields.lanSecretDesc")}
+                            </span>
+                          </div>
+                        </div>
+
+                        <form
+                          className="palex-lan-secret-form"
+                          onSubmit={(e) => void handleSaveLanSecret(e)}
+                        >
+                          <div className="palex-secret-input-wrap">
+                            <input
+                              id="palex-lan-secret"
+                              type={showLanSecretDraft && lanSecretInput.length > 0 ? "text" : "password"}
+                              className="palex-input palex-input--mono"
+                              value={lanSecretInput}
+                              onChange={(e) => {
+                                const next = e.target.value;
+                                setLanSecretInput(next);
+                                if (!next) {
+                                  setShowLanSecretDraft(false);
+                                  setLanSecretGeneratedHint(false);
+                                }
+                                if (lanSecretError) setLanSecretError(null);
+                              }}
+                              placeholder={t("settings.syncFields.lanSecretPlaceholder")}
+                              aria-label={t("settings.syncFields.lanSecretTitle")}
+                              autoComplete="new-password"
+                              spellCheck={false}
+                            />
+                            {lanSecretInput.length > 0 && (
+                              <div className="palex-secret-draft-tools">
+                                <button
+                                  type="button"
+                                  className="palex-icon-btn"
+                                  aria-label={
+                                    showLanSecretDraft
+                                      ? t("settings.syncFields.lanSecretHideDraft")
+                                      : t("settings.syncFields.lanSecretShowDraft")
+                                  }
+                                  title={
+                                    showLanSecretDraft
+                                      ? t("settings.syncFields.lanSecretHideDraft")
+                                      : t("settings.syncFields.lanSecretShowDraft")
+                                  }
+                                  onClick={() => setShowLanSecretDraft((prev) => !prev)}
+                                >
+                                  {showLanSecretDraft ? (
+                                    <EyeOffIcon size={14} />
+                                  ) : (
+                                    <EyeIcon size={14} />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="palex-btn palex-btn--sm"
+                                  onClick={() => void handleCopyLanSecretDraft()}
+                                >
+                                  <CopyIcon size={12} />
+                                  <span>{t("settings.syncFields.lanSecretCopyDraft")}</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="palex-sync-secret-actions">
+                            <button
+                              type="button"
+                              className="palex-btn"
+                              disabled={lanSecretBusy}
+                              onClick={handleGenerateLanSecret}
+                            >
+                              <SparkleIcon size={13} />
+                              <span>{t("settings.syncFields.lanSecretGenerateButton")}</span>
+                            </button>
+                            <button
+                              type="submit"
+                              className="palex-btn palex-btn--primary"
+                              disabled={lanSecretBusy || lanSecretInput.trim().length < 8}
+                            >
+                              {t("settings.syncFields.lanSecretSaveButton")}
+                            </button>
+                            <button
+                              type="button"
+                              className="palex-btn palex-btn--danger"
+                              disabled={lanSecretBusy || !settings.hasLanSecret}
+                              onClick={() => void handleClearLanSecret()}
+                            >
+                              {t("settings.syncFields.lanSecretClearButton")}
+                            </button>
+                          </div>
+                        </form>
+
+                        {lanSecretGeneratedHint && lanSecretInput.length > 0 && (
+                          <div className="palex-sync-test-banner palex-sync-test-banner--info" role="status">
+                            <KeyIcon size={14} />
+                            <span>{t("settings.syncFields.lanSecretGeneratedHint")}</span>
+                          </div>
+                        )}
+
+                        {lanSecretError && (
+                          <div className="palex-sync-test-banner palex-sync-test-banner--err" role="alert">
+                            <AlertCircleIcon size={14} />
+                            <span>{lanSecretError}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="palex-card">
+                      <div className="palex-card-row">
+                        <div className="palex-field-info">
+                          <span className="palex-field-title">
+                            {t("settings.syncFields.lanDiscoveryTitle")}
+                          </span>
+                          <span className="palex-field-desc">
+                            {t("settings.syncFields.lanDiscoveryDesc")}
+                          </span>
+                        </div>
+                        <div className="palex-field-control">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={settings.lanDiscoveryEnabled}
+                            aria-label={t("settings.syncFields.lanDiscoveryTitle")}
+                            className="palex-switch-pill"
+                            onClick={handleToggleLanDiscovery}
+                          >
+                            <span className="palex-switch-track">
+                              <span className="palex-switch-knob" />
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <form className="palex-card-row palex-lan-port-row" onSubmit={handleLanPortSubmit}>
+                        <div className="palex-field-info">
+                          <label htmlFor="palex-lan-port" className="palex-field-title">
+                            {t("settings.syncFields.lanPortTitle")}
+                          </label>
+                          <span className="palex-field-desc">
+                            {t("settings.syncFields.lanPortDesc")}
+                          </span>
+                          {lanPortError && (
+                            <span className="palex-inline-error" role="alert">
+                              {lanPortError}
+                            </span>
+                          )}
+                        </div>
+                        <div className="palex-field-control palex-port-control">
+                          <input
+                            id="palex-lan-port"
+                            type="number"
+                            min={1024}
+                            max={65535}
+                            step={1}
+                            className="palex-input palex-input--mono palex-port-input ui-tabular"
+                            value={lanPortDraft}
+                            onChange={(e) => {
+                              setLanPortDraft(e.target.value);
+                              if (lanPortError) setLanPortError(null);
+                            }}
+                            aria-label={t("settings.syncFields.lanPortTitle")}
+                          />
+                          <button
+                            type="submit"
+                            className="palex-btn palex-btn--sm"
+                            disabled={lanPortDraft.trim() === String(settings.lanPort)}
+                          >
+                            {t("settings.syncFields.saveEndpointButton")}
+                          </button>
+                        </div>
+                      </form>
+
+                      <div className="palex-card-row palex-card-row--stacked">
+                        <div className="palex-field-info">
+                          <label htmlFor="palex-manual-peer" className="palex-field-title">
+                            {t("settings.syncFields.lanManualPeersTitle")}
+                          </label>
+                          <span className="palex-field-desc">
+                            {t("settings.syncFields.lanManualPeersDesc")}
+                          </span>
+                        </div>
+
+                        <form className="palex-denylist-form" onSubmit={handleAddManualPeer}>
+                          <input
+                            id="palex-manual-peer"
+                            type="text"
+                            className="palex-input palex-input--mono"
+                            value={manualPeerInput}
+                            onChange={(e) => {
+                              setManualPeerInput(e.target.value);
+                              if (manualPeerError) setManualPeerError(null);
+                            }}
+                            placeholder={t("settings.syncFields.lanManualPeersPlaceholder")}
+                            aria-label={t("settings.syncFields.lanManualPeersTitle")}
+                            autoComplete="off"
+                            spellCheck={false}
+                          />
+                          <button type="submit" className="palex-btn palex-btn--primary">
+                            {t("settings.syncFields.lanManualPeersAdd")}
+                          </button>
+                        </form>
+
+                        {manualPeerError && (
+                          <div className="palex-sync-test-banner palex-sync-test-banner--err" role="alert">
+                            <AlertCircleIcon size={14} />
+                            <span>{manualPeerError}</span>
+                          </div>
+                        )}
+
+                        {settings.lanPeers.length === 0 ? (
+                          <span className="palex-field-desc">
+                            {t("settings.syncFields.lanManualPeersEmpty")}
+                          </span>
+                        ) : (
+                          <div className="palex-denylist-chips">
+                            {settings.lanPeers.map((peerAddr) => (
+                              <span key={peerAddr} className="palex-peer-chip ui-tabular">
+                                <span>{peerAddr}</span>
+                                <button
+                                  type="button"
+                                  className="palex-chip-remove"
+                                  aria-label={t("settings.syncFields.lanManualPeersRemove", {
+                                    peer: peerAddr,
+                                  })}
+                                  onClick={() => handleRemoveManualPeer(peerAddr)}
+                                >
+                                  <CloseIcon size={12} />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="palex-card">
+                      <div className="palex-card-row palex-card-row--stacked">
+                        <div className="palex-row-header-split">
+                          <div className="palex-field-info">
+                            <div className="palex-callout-head">
+                              <span className="palex-field-title">
+                                {t("settings.syncFields.lanPeersSectionTitle")}
+                              </span>
+                              <span
+                                className={`palex-tag ui-tabular ${
+                                  syncStatus.connectedPeers > 0
+                                    ? "palex-tag--sage"
+                                    : "palex-tag--gray"
+                                }`}
+                              >
+                                {t("settings.syncFields.lanPeersCount", {
+                                  count: syncStatus.connectedPeers,
+                                })}
+                              </span>
+                            </div>
+                            <span className="palex-field-desc">
+                              {t("settings.syncFields.lanPeersSectionDesc")}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="palex-btn palex-btn--sm"
+                            disabled={refreshingPeers}
+                            onClick={() => void handleRefreshLanPeers()}
+                          >
+                            <RefreshIcon size={13} />
+                            <span>{t("settings.syncFields.lanPeersRefresh")}</span>
+                          </button>
+                        </div>
+
+                        {lanPeersList.length === 0 ? (
+                          <div className="palex-lan-empty" role="status">
+                            <span className="palex-nav-tile palex-tile--sky">
+                              <LanMeshIcon size={15} />
+                            </span>
+                            <span className="palex-lan-empty-text">
+                              {settings.syncEnabled && settings.hasLanSecret
+                                ? t("settings.syncFields.lanPeersEmptyListening", {
+                                    port: syncStatus.listenPort ?? settings.lanPort,
+                                  })
+                                : !settings.hasLanSecret
+                                  ? t("settings.syncFields.lanPeersEmptyNeedsKey")
+                                  : t("settings.syncFields.lanPeersEmptyDisabled", {
+                                      port: settings.lanPort,
+                                    })}
+                            </span>
+                          </div>
+                        ) : (
+                          <ul
+                            className="palex-lan-peer-list"
+                            aria-label={t("settings.syncFields.lanPeersSectionTitle")}
+                          >
+                            {lanPeersList.map((peer) => (
+                              <li
+                                key={`${peer.deviceId}-${peer.address}`}
+                                className="palex-lan-peer-row"
+                              >
+                                <div className="palex-lan-peer-main">
+                                  <div className="palex-lan-peer-head">
+                                    <span
+                                      className={`palex-status-dot ${
+                                        peer.connected
+                                          ? "palex-status-dot--connected"
+                                          : "palex-status-dot--muted"
+                                      }`}
+                                      aria-hidden="true"
+                                    />
+                                    <span className="palex-lan-peer-id">{peer.deviceId}</span>
+                                    <span
+                                      className={`palex-tag ${peerPlatformTagClass(peer.platform)}`}
+                                    >
+                                      {t(`palette.platforms.${peer.platform}`)}
+                                    </span>
+                                    <span
+                                      className={`palex-tag ${
+                                        peer.discoveredVia === "manual"
+                                          ? "palex-tag--butter"
+                                          : "palex-tag--teal"
+                                      }`}
+                                    >
+                                      {peer.discoveredVia === "manual"
+                                        ? t("settings.syncFields.lanPeerDiscoveryManual")
+                                        : t("settings.syncFields.lanPeerDiscoveryMulticast")}
+                                    </span>
+                                  </div>
+                                  <span className="palex-lan-peer-addr ui-tabular">
+                                    {peer.address}
+                                  </span>
+                                </div>
+                                <div className="palex-lan-peer-trail">
+                                  <span className="palex-lan-peer-rtt ui-tabular">
+                                    {peer.connected && typeof peer.latencyMs === "number"
+                                      ? t("sync.latency", { ms: peer.latencyMs })
+                                      : peer.connected
+                                        ? t("settings.syncFields.lanPeerConnected")
+                                        : t("settings.syncFields.lanPeerOffline")}
+                                  </span>
+                                </div>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
               </>
             )}
 
