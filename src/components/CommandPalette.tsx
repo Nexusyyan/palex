@@ -415,7 +415,7 @@ export function CommandPalette({
     const iconUrl = resolveIconSrc(item.iconPath);
     if (iconUrl && !brokenIcons[iconUrl]) {
       return (
-        <span className="palex-row-icon palex-tile--sky">
+        <span className="palex-row-icon palex-row-icon--native">
           <img
             src={iconUrl}
             alt=""
@@ -827,10 +827,12 @@ export function CommandPalette({
                 <kbd className="palex-kbd">Cmd+C</kbd>
                 <span>{t("palette.hints.copy")}</span>
               </span>
-              <span className="palex-hint">
-                <kbd className="palex-kbd">Cmd+P</kbd>
-                <span>{t("palette.hints.pin")}</span>
-              </span>
+              {selectedClip && (
+                <span className="palex-hint">
+                  <kbd className="palex-kbd">Cmd+P</kbd>
+                  <span>{t("palette.hints.pin")}</span>
+                </span>
+              )}
               <span className="palex-hint">
                 <kbd className="palex-kbd">Esc</kbd>
                 <span>{t("palette.hints.dismiss")}</span>

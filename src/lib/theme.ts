@@ -14,12 +14,48 @@ export function resolveTheme(mode: ThemeMode): ResolvedTheme {
   return mode;
 }
 
+let themeSwitchRaf1: number | null = null;
+let themeSwitchRaf2: number | null = null;
+
 export function applyDocumentTheme(mode: ThemeMode): ResolvedTheme {
   const resolved = resolveTheme(mode);
   if (typeof document !== "undefined") {
     const root = document.documentElement;
+    const prev = root.getAttribute("data-theme");
+    const changed = prev !== resolved;
+
+    if (changed) {
+      root.classList.add("palex-theme-switching");
+    }
+
     root.setAttribute("data-theme", resolved);
     root.classList.toggle("dark", resolved === "dark");
+
+    if (changed) {
+      // Force synchronous style/layout flush so macOS WKWebView never freezes
+      // CSS custom-property transitions at t=0 across Light/Dark swaps.
+      void root.offsetHeight;
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        if (themeSwitchRaf1 !== null) {
+          window.cancelAnimationFrame(themeSwitchRaf1);
+          themeSwitchRaf1 = null;
+        }
+        if (themeSwitchRaf2 !== null) {
+          window.cancelAnimationFrame(themeSwitchRaf2);
+          themeSwitchRaf2 = null;
+        }
+        // Keep transitions disabled across one complete composited frame before re-enabling.
+        themeSwitchRaf1 = window.requestAnimationFrame(() => {
+          themeSwitchRaf1 = null;
+          themeSwitchRaf2 = window.requestAnimationFrame(() => {
+            themeSwitchRaf2 = null;
+            root.classList.remove("palex-theme-switching");
+          });
+        });
+      } else {
+        root.classList.remove("palex-theme-switching");
+      }
+    }
   }
   return resolved;
 }

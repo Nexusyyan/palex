@@ -63,23 +63,48 @@ pub fn open_or_focus_settings(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
-    let window = WebviewWindowBuilder::new(
-        app,
-        SETTINGS_WINDOW_LABEL,
-        WebviewUrl::App("index.html?view=settings".into()),
-    )
-    .title("Palex Settings")
-    .inner_size(920.0, 640.0)
-    .min_inner_size(720.0, 520.0)
-    .decorations(false)
-    .transparent(true)
-    .shadow(true)
-    .resizable(true)
-    .center()
-    .visible(true)
-    .focused(true)
-    .build()
-    .map_err(|err| format!("failed to open settings window: {err}"))?;
+    let (theme_param, locale_param) = app
+        .try_state::<Arc<DesktopState>>()
+        .and_then(|state| state.get_settings().ok())
+        .map(|s| (s.theme.as_str(), s.locale.as_str()))
+        .unwrap_or(("light", "en"));
+
+    let url = format!("index.html?view=settings&theme={theme_param}&locale={locale_param}");
+    let init_script = format!(
+        "(function(){{\
+            var mode = '{theme_param}';\
+            var resolved = mode === 'system'\
+              ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')\
+              : mode;\
+            var apply = function(){{\
+              var root = document.documentElement;\
+              if (!root) return;\
+              root.setAttribute('data-theme', resolved);\
+              root.classList.toggle('dark', resolved === 'dark');\
+              root.classList.add('palex-runtime-tauri');\
+              root.dataset.runtime = 'tauri';\
+              root.dataset.view = 'settings';\
+              root.lang = '{locale_param}';\
+            }};\
+            apply();\
+            document.addEventListener('DOMContentLoaded', apply, {{ once: true }});\
+        }})();"
+    );
+
+    let window = WebviewWindowBuilder::new(app, SETTINGS_WINDOW_LABEL, WebviewUrl::App(url.into()))
+        .title("Palex Settings")
+        .inner_size(920.0, 640.0)
+        .min_inner_size(720.0, 520.0)
+        .decorations(false)
+        .transparent(true)
+        .shadow(true)
+        .resizable(true)
+        .center()
+        .visible(true)
+        .focused(true)
+        .initialization_script(&init_script)
+        .build()
+        .map_err(|err| format!("failed to open settings window: {err}"))?;
 
     let _ = window.set_focus();
     Ok(())
@@ -219,6 +244,7 @@ pub fn update_settings(
 
 #[tauri::command]
 pub fn open_settings_window(app: AppHandle) -> Result<(), String> {
+    hide_palette(&app);
     open_or_focus_settings(&app)
 }
 

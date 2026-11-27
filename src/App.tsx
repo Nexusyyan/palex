@@ -15,9 +15,10 @@ import { DEFAULT_DENYLIST_APPS, detectInitialLocale } from "./lib/mockBackend";
 import {
   applyDocumentLocale,
   applyDocumentTheme,
+  resolveTheme,
   subscribeSystemThemeChange,
 } from "./lib/theme";
-import type { AppSettings, ResolvedTheme } from "./types/ipc";
+import type { AppSettings, LocaleCode, ResolvedTheme, ThemeMode } from "./types/ipc";
 
 export type AppViewMode = "palette" | "settings";
 
@@ -32,15 +33,35 @@ function resolveInitialView(): AppViewMode {
   return "palette";
 }
 
+function resolveInitialThemeHint(): ThemeMode {
+  if (typeof window !== "undefined") {
+    const queryTheme = new URLSearchParams(window.location.search).get("theme");
+    if (queryTheme === "light" || queryTheme === "dark" || queryTheme === "system") {
+      return queryTheme;
+    }
+  }
+  return "light";
+}
+
+function resolveInitialLocaleHint(): LocaleCode {
+  if (typeof window !== "undefined") {
+    const queryLocale = new URLSearchParams(window.location.search).get("locale");
+    if (queryLocale === "en" || queryLocale === "zh-CN") {
+      return queryLocale;
+    }
+  }
+  return detectInitialLocale();
+}
+
 function createFallbackSettings(): AppSettings {
   return {
-    theme: "light",
-    locale: detectInitialLocale(),
-    hotkey: "CmdOrCtrl+Shift+Space",
+    theme: resolveInitialThemeHint(),
+    locale: resolveInitialLocaleHint(),
+    hotkey: "Alt+Space",
     maxClipboardItems: 500,
     clipboardRetentionDays: 30,
     denylistApps: [...DEFAULT_DENYLIST_APPS],
-    launchAtLogin: true,
+    launchAtLogin: false,
   };
 }
 
@@ -49,7 +70,9 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
     () => initialView ?? resolveInitialView(),
   );
   const [settings, setSettings] = useState<AppSettings>(createFallbackSettings);
-  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>("light");
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
+    resolveTheme(resolveInitialThemeHint()),
+  );
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -102,7 +125,7 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
     };
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const resolved = applyDocumentTheme(settings.theme);
     setResolvedTheme(resolved);
     if (settings.theme !== "system") return;
