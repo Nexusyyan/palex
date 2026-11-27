@@ -105,13 +105,15 @@ async fn put_blob(
 ) -> Result<Json<BlobUploadResponse>, ApiError> {
     validate_digest_param(&sha256)?;
 
+    let max_upload_bytes = MAX_BLOB_BYTES.min(state.config.max_blob_bytes);
+
     if let Some(raw_len) = headers.get(CONTENT_LENGTH)
         && let Ok(len_str) = raw_len.to_str()
         && let Ok(declared_len) = len_str.trim().parse::<u64>()
-        && declared_len > MAX_BLOB_BYTES
+        && declared_len > max_upload_bytes
     {
         return Err(ApiError::payload_too_large(format!(
-            "blob exceeds maximum allowed size of {MAX_BLOB_BYTES} bytes"
+            "blob exceeds maximum allowed size of {max_upload_bytes} bytes"
         )));
     }
 
@@ -143,12 +145,12 @@ async fn put_blob(
         })?;
         let next_total = total_bytes.checked_add(chunk.len() as u64).ok_or_else(|| {
             ApiError::payload_too_large(format!(
-                "blob exceeds maximum allowed size of {MAX_BLOB_BYTES} bytes"
+                "blob exceeds maximum allowed size of {max_upload_bytes} bytes"
             ))
         })?;
-        if next_total > MAX_BLOB_BYTES {
+        if next_total > max_upload_bytes {
             return Err(ApiError::payload_too_large(format!(
-                "blob exceeds maximum allowed size of {MAX_BLOB_BYTES} bytes"
+                "blob exceeds maximum allowed size of {max_upload_bytes} bytes"
             )));
         }
 

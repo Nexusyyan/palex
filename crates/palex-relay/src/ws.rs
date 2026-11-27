@@ -8,9 +8,10 @@ use axum::response::IntoResponse;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use palex_protocol::{ClientFrame, DevicePlatform, ServerFrame};
+use tokio::sync::mpsc;
 
-use crate::RelayState;
 use crate::storage::{DeleteOutcome, PushOutcome, now_unix_ms};
+use crate::{RelayState, wait_for_shutdown};
 
 /// Hard WebSocket frame/message memory cap (1 MiB, ample for oversized validation errors).
 const MAX_WS_MESSAGE_BYTES: usize = 1024 * 1024;
@@ -79,26 +80,24 @@ async fn handle_socket(state: Arc<RelayState>, socket: WebSocket) {
         return;
     }
 
-    let mut sent_up_to_seq = latest_seq;
+    let sync_batch_latest_seq = latest_seq;
 
     loop {
         tokio::select! {
             biased;
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    break;
-                }
+            () = wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                break;
             }
             maybe_frame = hub_rx.recv() => {
                 let Some(frame) = maybe_frame else {
+                    let _ = ws_tx.send(Message::Close(None)).await;
                     break;
                 };
-                if let ServerFrame::ItemEvent { ref item } = frame {
-                    if item.seq <= sent_up_to_seq {
-                        continue;
-                    }
-                    sent_up_to_seq = item.seq;
+                if let ServerFrame::ItemEvent { ref item } = frame
+                    && item.seq <= sync_batch_latest_seq
+                {
+                    continue;
                 }
                 if send_server_frame(&mut ws_tx, &frame).await.is_err() {
                     break;
@@ -112,7 +111,8 @@ async fn handle_socket(state: Arc<RelayState>, socket: WebSocket) {
                             conn_id,
                             text.as_str(),
                             &mut ws_tx,
-                            &mut sent_up_to_seq,
+                            &mut hub_rx,
+                            sync_batch_latest_seq,
                         ).await {
                             break;
                         }
@@ -166,11 +166,9 @@ async fn read_hello(
     loop {
         tokio::select! {
             biased;
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    return None;
-                }
+            () = wait_for_shutdown(shutdown_rx) => {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                return None;
             }
             () = &mut deadline => {
                 let _ = send_invalid_hello(ws_tx, "timed out waiting for hello frame").await;
@@ -242,7 +240,8 @@ async fn handle_client_text(
     conn_id: crate::hub::ConnId,
     text: &str,
     ws_tx: &mut SplitSink<WebSocket, Message>,
-    sent_up_to_seq: &mut u64,
+    hub_rx: &mut mpsc::Receiver<ServerFrame>,
+    sync_batch_latest_seq: u64,
 ) -> bool {
     let frame = match serde_json::from_str::<ClientFrame>(text) {
         Ok(frame) => frame,
@@ -286,13 +285,17 @@ async fn handle_client_text(
 
             let item_id = item.id.clone();
             let store = Arc::clone(&state.store);
-            let res =
-                tokio::task::spawn_blocking(move || store.push_item(item, now_unix_ms())).await;
+            let hub = Arc::clone(&state.hub);
+            let res = tokio::task::spawn_blocking(move || {
+                store.push_item_with_hook(item, now_unix_ms(), |stored| {
+                    hub.broadcast_except(conn_id, ServerFrame::ItemEvent { item: stored.clone() });
+                })
+            })
+            .await;
 
             match res {
                 Ok(Ok(PushOutcome::Stored { item: stored })) => {
                     let seq = stored.seq;
-                    *sent_up_to_seq = (*sent_up_to_seq).max(seq);
                     tracing::debug!(
                         item_id = %stored.id,
                         seq,
@@ -300,25 +303,25 @@ async fn handle_client_text(
                         byte_size = stored.byte_size,
                         "stored clip item"
                     );
-                    if send_server_frame(
+                    // Flush all earlier remote broadcasts before sending Ack(seq=k) so a client
+                    // persisting last_seq=k on Ack can never miss an earlier seq < k event.
+                    if !drain_hub_rx(hub_rx, sync_batch_latest_seq, ws_tx).await {
+                        return false;
+                    }
+                    send_server_frame(
                         ws_tx,
                         &ServerFrame::Ack {
-                            id: stored.id.clone(),
+                            id: stored.id,
                             seq,
                         },
                     )
                     .await
-                    .is_err()
-                    {
-                        return false;
-                    }
-                    state
-                        .hub
-                        .broadcast_except(conn_id, ServerFrame::ItemEvent { item: stored });
-                    true
+                    .is_ok()
                 }
                 Ok(Ok(PushOutcome::Idempotent { seq })) => {
-                    *sent_up_to_seq = (*sent_up_to_seq).max(seq);
+                    if !drain_hub_rx(hub_rx, sync_batch_latest_seq, ws_tx).await {
+                        return false;
+                    }
                     send_server_frame(ws_tx, &ServerFrame::Ack { id: item_id, seq })
                         .await
                         .is_ok()
@@ -347,40 +350,49 @@ async fn handle_client_text(
             }
 
             let store = Arc::clone(&state.store);
+            let hub = Arc::clone(&state.hub);
             let delete_id = id.clone();
-            let res =
-                tokio::task::spawn_blocking(move || store.delete_item(&delete_id, now_unix_ms()))
-                    .await;
+            let res = tokio::task::spawn_blocking(move || {
+                store.delete_item_with_hook(&delete_id, now_unix_ms(), |tombstone| {
+                    hub.broadcast_except(
+                        conn_id,
+                        ServerFrame::ItemEvent {
+                            item: tombstone.clone(),
+                        },
+                    );
+                })
+            })
+            .await;
 
             match res {
                 Ok(Ok(DeleteOutcome::Deleted { tombstone })) => {
                     let seq = tombstone.seq;
-                    *sent_up_to_seq = (*sent_up_to_seq).max(seq);
                     tracing::debug!(item_id = %tombstone.id, seq, "deleted clip item");
-                    if send_server_frame(
+                    if !drain_hub_rx(hub_rx, sync_batch_latest_seq, ws_tx).await {
+                        return false;
+                    }
+                    send_server_frame(
                         ws_tx,
                         &ServerFrame::Ack {
-                            id: tombstone.id.clone(),
+                            id: tombstone.id,
                             seq,
                         },
                     )
                     .await
-                    .is_err()
-                    {
-                        return false;
-                    }
-                    state
-                        .hub
-                        .broadcast_except(conn_id, ServerFrame::ItemEvent { item: tombstone });
-                    true
+                    .is_ok()
                 }
                 Ok(Ok(DeleteOutcome::AlreadyDeleted { seq })) => {
-                    *sent_up_to_seq = (*sent_up_to_seq).max(seq);
+                    if !drain_hub_rx(hub_rx, sync_batch_latest_seq, ws_tx).await {
+                        return false;
+                    }
                     send_server_frame(ws_tx, &ServerFrame::Ack { id, seq })
                         .await
                         .is_ok()
                 }
                 Ok(Ok(DeleteOutcome::NotFound { latest_seq })) => {
+                    if !drain_hub_rx(hub_rx, sync_batch_latest_seq, ws_tx).await {
+                        return false;
+                    }
                     send_server_frame(ws_tx, &ServerFrame::Ack { id, seq: latest_seq })
                         .await
                         .is_ok()
@@ -397,6 +409,33 @@ async fn handle_client_text(
                     tracing::error!(error = %err, "delete_item blocking worker panicked");
                     false
                 }
+            }
+        }
+    }
+}
+
+/// Drains all already-queued broadcasts from `hub_rx` onto `ws_tx` before emitting `Ack`.
+async fn drain_hub_rx(
+    hub_rx: &mut mpsc::Receiver<ServerFrame>,
+    sync_batch_latest_seq: u64,
+    ws_tx: &mut SplitSink<WebSocket, Message>,
+) -> bool {
+    loop {
+        match hub_rx.try_recv() {
+            Ok(frame) => {
+                if let ServerFrame::ItemEvent { ref item } = frame
+                    && item.seq <= sync_batch_latest_seq
+                {
+                    continue;
+                }
+                if send_server_frame(ws_tx, &frame).await.is_err() {
+                    return false;
+                }
+            }
+            Err(mpsc::error::TryRecvError::Empty) => return true,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                return false;
             }
         }
     }

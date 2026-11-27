@@ -26,9 +26,9 @@ impl fmt::Debug for TokenVerifier {
 impl TokenVerifier {
     /// Creates a verifier from the configured non-empty Bearer token.
     pub fn new(expected_token: &str) -> Result<Self, RelayError> {
-        if expected_token.trim().is_empty() {
+        if expected_token.is_empty() || expected_token.bytes().any(|b| b.is_ascii_whitespace()) {
             return Err(RelayError::Config(
-                "bearer token must not be empty".to_string(),
+                "bearer token must be non-empty and contain no ASCII whitespace".to_string(),
             ));
         }
         let digest: [u8; 32] = Sha256::digest(expected_token.as_bytes()).into();

@@ -224,7 +224,21 @@ impl RelayStore {
     }
 
     /// Persists a validated `ClipItem` with an authoritative monotonic `seq`.
-    pub fn push_item(&self, mut item: ClipItem, now_ms: i64) -> Result<PushOutcome, RelayError> {
+    pub fn push_item(&self, item: ClipItem, now_ms: i64) -> Result<PushOutcome, RelayError> {
+        self.push_item_with_hook(item, now_ms, |_| {})
+    }
+
+    /// Persists a validated `ClipItem` and invokes `on_committed` immediately after SQLite
+    /// commit while still holding the store serialization lock so broadcasts preserve `seq` order.
+    pub fn push_item_with_hook<F>(
+        &self,
+        mut item: ClipItem,
+        now_ms: i64,
+        on_committed: F,
+    ) -> Result<PushOutcome, RelayError>
+    where
+        F: FnOnce(&ClipItem),
+    {
         item.validate()?;
         if item.id.trim().is_empty() {
             return Err(RelayError::StorageInvariant(
@@ -243,15 +257,20 @@ impl RelayStore {
             )
             .optional()?;
 
-        if let Some((existing_seq, existing_sha256, existing_deleted)) = existing
-            && existing_deleted == 0
-            && !item.deleted
-            && existing_sha256 == item.sha256
-        {
-            tx.commit()?;
-            return Ok(PushOutcome::Idempotent {
-                seq: i64_to_u64(existing_seq, "clip_items.seq")?,
-            });
+        if let Some((existing_seq, existing_sha256, existing_deleted)) = existing {
+            // Tombstone dominance: a stale retry must never resurrect a deleted item.
+            if existing_deleted != 0 {
+                tx.commit()?;
+                return Ok(PushOutcome::Idempotent {
+                    seq: i64_to_u64(existing_seq, "clip_items.seq")?,
+                });
+            }
+            if !item.deleted && existing_sha256 == item.sha256 {
+                tx.commit()?;
+                return Ok(PushOutcome::Idempotent {
+                    seq: i64_to_u64(existing_seq, "clip_items.seq")?,
+                });
+            }
         }
 
         let new_seq = allocate_next_seq(&tx)?;
@@ -307,11 +326,26 @@ impl RelayStore {
         )?;
 
         tx.commit()?;
+        on_committed(&item);
         Ok(PushOutcome::Stored { item })
     }
 
     /// Marks an item deleted (tombstone), bumps its monotonic sequence, and GCs orphaned blobs.
     pub fn delete_item(&self, id: &str, now_ms: i64) -> Result<DeleteOutcome, RelayError> {
+        self.delete_item_with_hook(id, now_ms, |_| {})
+    }
+
+    /// Marks an item deleted and invokes `on_committed` immediately after SQLite commit while
+    /// still holding the store serialization lock so broadcasts and disk unlinks stay serialized.
+    pub fn delete_item_with_hook<F>(
+        &self,
+        id: &str,
+        now_ms: i64,
+        on_committed: F,
+    ) -> Result<DeleteOutcome, RelayError>
+    where
+        F: FnOnce(&ClipItem),
+    {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -382,11 +416,11 @@ impl RelayStore {
         }
 
         tx.commit()?;
-        drop(conn);
 
         if let Some(digest) = orphan_to_unlink {
             self.remove_blob_file_best_effort(&digest);
         }
+        on_committed(&item);
 
         Ok(DeleteOutcome::Deleted { tombstone: item })
     }
@@ -401,76 +435,105 @@ impl RelayStore {
         now_ms: i64,
     ) -> Result<BlobMeta, RelayError> {
         let final_path = self.blob_path(sha256)?;
-        fs::rename(tmp_path, &final_path)?;
-
         let byte_size_i64 = u64_to_i64(byte_size, "blobs.byte_size")?;
         let normalized_mime = normalize_mime(mime);
 
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        tx.execute(
-            "INSERT INTO blobs (sha256, byte_size, mime, created_at_ms, last_accessed_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?4)
-             ON CONFLICT(sha256) DO UPDATE SET
-                 byte_size = excluded.byte_size,
-                 mime = CASE
-                     WHEN excluded.mime != 'application/octet-stream' THEN excluded.mime
-                     ELSE blobs.mime
-                 END,
-                 last_accessed_at_ms = excluded.last_accessed_at_ms",
-            params![sha256, byte_size_i64, normalized_mime, now_ms],
-        )?;
+        let renamed_new_file = if final_path.is_file() {
+            let _ = fs::remove_file(tmp_path);
+            false
+        } else {
+            fs::rename(tmp_path, &final_path)?;
+            true
+        };
 
-        let meta = tx.query_row(
-            "SELECT sha256, byte_size, mime, created_at_ms, last_accessed_at_ms
-             FROM blobs
-             WHERE sha256 = ?1",
-            params![sha256],
-            row_to_blob_meta_rusqlite,
-        )??;
+        let tx_result: Result<(BlobMeta, Vec<String>), RelayError> = (|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let total_i64: i64 = tx.query_row(
-            "SELECT COALESCE(SUM(byte_size), 0) FROM blobs",
-            [],
-            |row| row.get(0),
-        )?;
-        let mut total_bytes = i64_to_u64(total_i64, "blobs.sum_byte_size")?;
+            tx.execute(
+                "INSERT INTO blobs (sha256, byte_size, mime, created_at_ms, last_accessed_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(sha256) DO UPDATE SET
+                     byte_size = excluded.byte_size,
+                     mime = CASE
+                         WHEN excluded.mime != 'application/octet-stream' THEN excluded.mime
+                         ELSE blobs.mime
+                     END,
+                     last_accessed_at_ms = excluded.last_accessed_at_ms",
+                params![sha256, byte_size_i64, normalized_mime, now_ms],
+            )?;
 
-        let mut evicted_digests = Vec::new();
-        if total_bytes > self.max_blob_bytes {
-            let candidates: Vec<(String, u64)> = {
-                let mut stmt = tx.prepare(
-                    "SELECT sha256, byte_size
-                     FROM blobs
-                     WHERE sha256 != ?1
-                     ORDER BY last_accessed_at_ms ASC, created_at_ms ASC, sha256 ASC",
-                )?;
-                let mut rows = stmt.query(params![sha256])?;
-                let mut list = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let digest: String = row.get(0)?;
-                    let size = i64_to_u64(row.get(1)?, "blobs.byte_size")?;
-                    list.push((digest, size));
+            let meta = tx.query_row(
+                "SELECT sha256, byte_size, mime, created_at_ms, last_accessed_at_ms
+                 FROM blobs
+                 WHERE sha256 = ?1",
+                params![sha256],
+                row_to_blob_meta_rusqlite,
+            )??;
+
+            let total_i64: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(byte_size), 0) FROM blobs",
+                [],
+                |row| row.get(0),
+            )?;
+            let mut total_bytes = i64_to_u64(total_i64, "blobs.sum_byte_size")?;
+
+            let mut evicted_digests = Vec::new();
+            if total_bytes > self.max_blob_bytes {
+                // Evict unreferenced blobs before actively referenced blobs, oldest LRU first.
+                let candidates: Vec<(String, u64)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT b.sha256, b.byte_size
+                         FROM blobs b
+                         WHERE b.sha256 != ?1
+                         ORDER BY
+                             EXISTS(
+                                 SELECT 1
+                                 FROM clip_items c
+                                 WHERE c.blob_sha256 = b.sha256
+                                   AND c.deleted = 0
+                             ) ASC,
+                             b.last_accessed_at_ms ASC,
+                             b.created_at_ms ASC,
+                             b.sha256 ASC",
+                    )?;
+                    let mut rows = stmt.query(params![sha256])?;
+                    let mut list = Vec::new();
+                    while let Some(row) = rows.next()? {
+                        let digest: String = row.get(0)?;
+                        let size = i64_to_u64(row.get(1)?, "blobs.byte_size")?;
+                        list.push((digest, size));
+                    }
+                    list
+                };
+
+                for (candidate_digest, candidate_size) in candidates {
+                    if total_bytes <= self.max_blob_bytes {
+                        break;
+                    }
+                    tx.execute(
+                        "DELETE FROM blobs WHERE sha256 = ?1",
+                        params![&candidate_digest],
+                    )?;
+                    total_bytes = total_bytes.saturating_sub(candidate_size);
+                    evicted_digests.push(candidate_digest);
                 }
-                list
-            };
-
-            for (candidate_digest, candidate_size) in candidates {
-                if total_bytes <= self.max_blob_bytes {
-                    break;
-                }
-                tx.execute(
-                    "DELETE FROM blobs WHERE sha256 = ?1",
-                    params![&candidate_digest],
-                )?;
-                total_bytes = total_bytes.saturating_sub(candidate_size);
-                evicted_digests.push(candidate_digest);
             }
-        }
 
-        tx.commit()?;
-        drop(conn);
+            tx.commit()?;
+            Ok((meta, evicted_digests))
+        })();
+
+        let (meta, evicted_digests) = match tx_result {
+            Ok(ok) => ok,
+            Err(err) => {
+                if renamed_new_file {
+                    let _ = fs::remove_file(&final_path);
+                }
+                return Err(err);
+            }
+        };
 
         for digest in evicted_digests {
             self.remove_blob_file_best_effort(&digest);
@@ -585,7 +648,6 @@ impl RelayStore {
         }
 
         tx.commit()?;
-        drop(conn);
 
         for digest in &orphan_digests {
             self.remove_blob_file_best_effort(digest);
@@ -864,5 +926,102 @@ mod tests {
         assert!(store.head_blob(&dc).expect("head c").is_some());
         assert!(store.head_blob(&db).expect("head b").is_none());
         assert!(!store.blob_path(&db).expect("path b").exists());
+    }
+
+    #[test]
+    fn stale_push_retry_does_not_resurrect_deleted_tombstone() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = RelayStore::open(dir.path(), 1024 * 1024, Duration::from_secs(3600))
+            .expect("open store");
+        let now = 1_700_000_000_000_i64;
+        let item = make_text_item("tomb-item", "sensitive", now + 60_000);
+
+        store.push_item(item.clone(), now).expect("push");
+        match store.delete_item("tomb-item", now + 10).expect("delete") {
+            DeleteOutcome::Deleted { tombstone } => assert_eq!(tombstone.seq, 2),
+            other => panic!("expected Deleted, got {other:?}"),
+        }
+
+        // Retrying the original active PushItem must remain idempotent and keep deleted=true.
+        assert_eq!(
+            store.push_item(item, now + 20).expect("retry push"),
+            PushOutcome::Idempotent { seq: 2 }
+        );
+        assert_eq!(store.latest_seq().expect("latest_seq"), 2);
+
+        let (batch, latest) = store.items_since(0, now + 30).expect("items_since");
+        assert_eq!(latest, 2);
+        assert_eq!(batch.len(), 1);
+        assert!(batch[0].deleted);
+        assert!(batch[0].inline_text.is_none());
+    }
+
+    #[test]
+    fn blob_lru_evicts_unreferenced_blobs_before_live_referenced_blobs() {
+        let dir = TempDir::new().expect("tempdir");
+        let store =
+            RelayStore::open(dir.path(), 100, Duration::from_secs(3600)).expect("open store");
+
+        let live_bytes = vec![b'L'; 40];
+        let orphan_bytes = vec![b'O'; 40];
+        let fresh_bytes = vec![b'F'; 40];
+        let d_live = sha256_hex(&live_bytes);
+        let d_orphan = sha256_hex(&orphan_bytes);
+        let d_fresh = sha256_hex(&fresh_bytes);
+
+        // Live blob is OLDER (ts=1000) than orphan blob (ts=2000), but referenced by an active item.
+        let tmp_live = store.next_temp_blob_path(&d_live).expect("tmp live");
+        fs::write(&tmp_live, &live_bytes).expect("write live");
+        store
+            .commit_blob(&d_live, &tmp_live, live_bytes.len() as u64, "image/webp", 1_000)
+            .expect("commit live");
+
+        let img_item = ClipItem {
+            id: "live-img".to_string(),
+            seq: 0,
+            origin_device_id: "mac-1".to_string(),
+            origin_platform: DevicePlatform::Macos,
+            created_at_ms: 1_000,
+            kind: ClipKind::Image,
+            mime: "image/webp".to_string(),
+            sha256: d_live.clone(),
+            byte_size: live_bytes.len() as u64,
+            inline_text: None,
+            thumb_webp_b64: None,
+            blob_sha256: Some(d_live.clone()),
+            ttl_expires_at_ms: 10_000,
+            deleted: false,
+        };
+        store.push_item(img_item, 1_000).expect("push live img");
+
+        let tmp_orphan = store.next_temp_blob_path(&d_orphan).expect("tmp orphan");
+        fs::write(&tmp_orphan, &orphan_bytes).expect("write orphan");
+        store
+            .commit_blob(
+                &d_orphan,
+                &tmp_orphan,
+                orphan_bytes.len() as u64,
+                "image/webp",
+                2_000,
+            )
+            .expect("commit orphan");
+
+        // Adding a 3rd 40-byte blob pushes total to 120 > 100 -> orphan must evict first.
+        let tmp_fresh = store.next_temp_blob_path(&d_fresh).expect("tmp fresh");
+        fs::write(&tmp_fresh, &fresh_bytes).expect("write fresh");
+        store
+            .commit_blob(
+                &d_fresh,
+                &tmp_fresh,
+                fresh_bytes.len() as u64,
+                "image/webp",
+                3_000,
+            )
+            .expect("commit fresh");
+
+        assert!(store.head_blob(&d_live).expect("head live").is_some());
+        assert!(store.head_blob(&d_fresh).expect("head fresh").is_some());
+        assert!(store.head_blob(&d_orphan).expect("head orphan").is_none());
+        assert!(!store.blob_path(&d_orphan).expect("path orphan").exists());
     }
 }

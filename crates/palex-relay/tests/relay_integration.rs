@@ -412,7 +412,7 @@ async fn ws_offline_cursor_catchup_tombstone_propagation_and_orphan_blob_gc() {
     );
     let _ = recv_server_frame(&mut ws_live).await;
 
-    send_client_frame(&mut ws_a, &ClientFrame::PushItem { item: image_item }).await;
+    send_client_frame(&mut ws_a, &ClientFrame::PushItem { item: image_item.clone() }).await;
     assert_eq!(
         recv_server_frame(&mut ws_a).await,
         ServerFrame::Ack {
@@ -485,6 +485,21 @@ async fn ws_offline_cursor_catchup_tombstone_propagation_and_orphan_blob_gc() {
             id: "unknown-id".to_string(),
             seq: 3,
         }
+    );
+
+    // Stale PushItem retry for deleted item-img must NOT resurrect the tombstone or broadcast.
+    send_client_frame(&mut ws_a, &ClientFrame::PushItem { item: image_item }).await;
+    assert_eq!(
+        recv_server_frame(&mut ws_a).await,
+        ServerFrame::Ack {
+            id: "item-img".to_string(),
+            seq: 3,
+        }
+    );
+    send_client_frame(&mut ws_live, &ClientFrame::Ping { ts_ms: 77_888 }).await;
+    assert_eq!(
+        recv_server_frame(&mut ws_live).await,
+        ServerFrame::Pong { ts_ms: 77_888 }
     );
 
     // Offline client reconnects with last_seq = 2 and receives the tombstone in SyncBatch!
@@ -651,6 +666,110 @@ fn binary_refuses_to_start_with_missing_or_placeholder_token() {
 }
 
 #[tokio::test]
+async fn ws_concurrent_pushes_deliver_all_events_in_strict_seq_order() {
+    let dir = TempDir::new().expect("tempdir");
+    let relay = start_test_relay(&dir).await;
+    let addr = relay.addr();
+
+    let (mut ws_a, _, _) = connect_and_hello(addr, "dev-a", DevicePlatform::Macos, 0).await;
+    let (mut ws_b, _, _) = connect_and_hello(addr, "dev-b", DevicePlatform::Windows, 0).await;
+    let (mut ws_obs, _, _) = connect_and_hello(addr, "observer", DevicePlatform::Linux, 0).await;
+
+    const PER_DEVICE: usize = 15;
+    let ttl = now_unix_ms() + 120_000;
+
+    let task_a = tokio::spawn(async move {
+        let mut acks = Vec::with_capacity(PER_DEVICE);
+        let mut events = Vec::with_capacity(PER_DEVICE);
+        let mut max_ack_seq = 0_u64;
+
+        for i in 0..PER_DEVICE {
+            let item = sample_text_item(&format!("a-{i}"), "dev-a", &format!("from-a-{i}"), ttl);
+            send_client_frame(&mut ws_a, &ClientFrame::PushItem { item }).await;
+        }
+
+        while acks.len() < PER_DEVICE || events.len() < PER_DEVICE {
+            match recv_server_frame(&mut ws_a).await {
+                ServerFrame::Ack { id, seq } => {
+                    max_ack_seq = max_ack_seq.max(seq);
+                    acks.push((id, seq));
+                }
+                ServerFrame::ItemEvent { item } => {
+                    assert_eq!(item.origin_device_id, "dev-b", "dev-a must never receive self-echo");
+                    assert!(
+                        item.seq > max_ack_seq,
+                        "received remote event seq {} after Ack seq {} on dev-a",
+                        item.seq,
+                        max_ack_seq
+                    );
+                    events.push((item.id, item.seq));
+                }
+                other => panic!("unexpected frame on dev-a: {other:?}"),
+            }
+        }
+        (acks, events)
+    });
+
+    let task_b = tokio::spawn(async move {
+        let mut acks = Vec::with_capacity(PER_DEVICE);
+        let mut events = Vec::with_capacity(PER_DEVICE);
+        let mut max_ack_seq = 0_u64;
+
+        for i in 0..PER_DEVICE {
+            let item = sample_text_item(&format!("b-{i}"), "dev-b", &format!("from-b-{i}"), ttl);
+            send_client_frame(&mut ws_b, &ClientFrame::PushItem { item }).await;
+        }
+
+        while acks.len() < PER_DEVICE || events.len() < PER_DEVICE {
+            match recv_server_frame(&mut ws_b).await {
+                ServerFrame::Ack { id, seq } => {
+                    max_ack_seq = max_ack_seq.max(seq);
+                    acks.push((id, seq));
+                }
+                ServerFrame::ItemEvent { item } => {
+                    assert_eq!(item.origin_device_id, "dev-a", "dev-b must never receive self-echo");
+                    assert!(
+                        item.seq > max_ack_seq,
+                        "received remote event seq {} after Ack seq {} on dev-b",
+                        item.seq,
+                        max_ack_seq
+                    );
+                    events.push((item.id, item.seq));
+                }
+                other => panic!("unexpected frame on dev-b: {other:?}"),
+            }
+        }
+        (acks, events)
+    });
+
+    let mut obs_seqs = Vec::with_capacity(PER_DEVICE * 2);
+    while obs_seqs.len() < PER_DEVICE * 2 {
+        match recv_server_frame(&mut ws_obs).await {
+            ServerFrame::ItemEvent { item } => obs_seqs.push(item.seq),
+            other => panic!("unexpected frame on observer: {other:?}"),
+        }
+    }
+
+    let (acks_a, events_a) = task_a.await.expect("task_a join");
+    let (acks_b, events_b) = task_b.await.expect("task_b join");
+
+    assert_eq!(acks_a.len(), PER_DEVICE);
+    assert_eq!(acks_b.len(), PER_DEVICE);
+    assert_eq!(events_a.len(), PER_DEVICE);
+    assert_eq!(events_b.len(), PER_DEVICE);
+
+    // Every broadcast delivered to observer must arrive in strict 1..=30 sequence order.
+    let expected_seqs: Vec<u64> = (1..=(PER_DEVICE * 2) as u64).collect();
+    assert_eq!(obs_seqs, expected_seqs);
+
+    // Events delivered to dev-a and dev-b must each be strictly monotonically increasing.
+    assert!(events_a.windows(2).all(|w| w[0].1 < w[1].1));
+    assert!(events_b.windows(2).all(|w| w[0].1 < w[1].1));
+
+    relay.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn blob_quota_lru_eviction_and_background_ttl_sweeper() {
     let dir = TempDir::new().expect("tempdir");
     let mut config = RelayConfig::for_testing(dir.path().to_path_buf(), TEST_TOKEN);
@@ -708,6 +827,20 @@ async fn blob_quota_lru_eviction_and_background_ttl_sweeper() {
         .await
         .expect("put c");
     assert_eq!(put_c.status(), StatusCode::OK);
+
+    // Single blob exceeding operator's configured max_blob_bytes (250) is rejected with 413.
+    let too_big_for_quota = vec![b'Z'; 251];
+    let d_too_big = sha256_hex(&too_big_for_quota);
+    let quota_err_resp = http
+        .put(http_url(addr, &format!("/v1/blobs/{d_too_big}")))
+        .bearer_auth(TEST_TOKEN)
+        .body(too_big_for_quota)
+        .send()
+        .await
+        .expect("put over quota cap");
+    assert_eq!(quota_err_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let quota_err: ErrorBody = quota_err_resp.json().await.expect("quota 413 json");
+    assert_eq!(quota_err.code, "payload_too_large");
 
     // B must be evicted while A and C remain present.
     assert_eq!(
