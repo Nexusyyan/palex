@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CommandPalette } from "./components/CommandPalette";
 import { CheckIcon } from "./components/Icons";
 import { SettingsView } from "./components/SettingsView";
@@ -116,14 +116,14 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
     applyDocumentLocale(settings.locale);
   }, [settings.locale]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (typeof document !== "undefined") {
-      document.documentElement.classList.toggle(
-        "palex-runtime-tauri",
-        isTauriRuntime(),
-      );
+      const tauri = isTauriRuntime();
+      document.documentElement.classList.toggle("palex-runtime-tauri", tauri);
+      document.documentElement.dataset.runtime = tauri ? "tauri" : "web";
+      document.documentElement.dataset.view = view;
     }
-  }, []);
+  }, [view]);
 
   const handleUpdateSettings = useCallback(
     async (next: AppSettings, toastMessage?: string) => {
