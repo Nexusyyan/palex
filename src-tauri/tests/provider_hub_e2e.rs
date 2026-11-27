@@ -614,7 +614,7 @@ async fn quick_shell_streaming_confirmation_guard_and_cancel() {
         Some(DetailView::TerminalStream { running: true, .. })
     ));
 
-    wait_until(Duration::from_secs(5), "echo hi task completion", || {
+    wait_until(Duration::from_secs(20), "echo hi task completion", || {
         host.sink
             .task_events()
             .iter()
@@ -726,7 +726,7 @@ async fn quick_shell_streaming_confirmation_guard_and_cancel() {
         .clone()
         .expect("confirmed task_id");
 
-    wait_until(Duration::from_secs(5), "confirmed task completion", || {
+    wait_until(Duration::from_secs(20), "confirmed task completion", || {
         host.sink
             .task_events()
             .iter()

@@ -208,8 +208,19 @@ fn build_shell_command(command: &str, cwd: Option<&str>) -> Command {
 
     #[cfg(windows)]
     let mut cmd = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut ps = Command::new("powershell.exe");
-        ps.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        ps.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "None",
+            "-OutputFormat",
+            "Text",
+            "-Command",
+            command,
+        ]);
+        ps.creation_flags(CREATE_NO_WINDOW);
         ps
     };
 

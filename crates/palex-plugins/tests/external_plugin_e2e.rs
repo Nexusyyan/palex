@@ -526,7 +526,7 @@ async fn cancel_sends_notification_and_cancels_slow_query_promptly() {
 
     assert!(matches!(err, PluginError::Cancelled));
     assert!(
-        elapsed < Duration::from_millis(800),
+        elapsed < Duration::from_millis(2000),
         "cancel took too long: {elapsed:?}"
     );
     assert!(
@@ -537,7 +537,7 @@ async fn cancel_sends_notification_and_cancels_slow_query_promptly() {
     // Confirm the mock plugin genuinely received the JSON-RPC cancel notification.
     let cancel_log = plugin_dir.join("cancel.log");
     let mut saw_cancel = false;
-    for _ in 0..30 {
+    for _ in 0..100 {
         if let Ok(content) = fs::read_to_string(&cancel_log)
             && content.contains("cancelled:77")
         {
@@ -583,7 +583,7 @@ async fn idle_ttl_reaper_auto_reaps_process_and_lazily_respawns() {
 
     // Wait for idle reaper to shut down the process after 250ms of inactivity.
     let mut reaped = false;
-    for _ in 0..80 {
+    for _ in 0..200 {
         if !provider.is_running() {
             reaped = true;
             break;

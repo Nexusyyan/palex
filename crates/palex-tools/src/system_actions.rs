@@ -152,7 +152,19 @@ impl SystemActionRunner for OsSystemActionRunner {
                 $next=if($cur -eq 0){1}else{0}; \
                 Set-ItemProperty -Path $p -Name AppsUseLightTheme -Value $next -Type DWord; \
                 Set-ItemProperty -Path $p -Name SystemUsesLightTheme -Value $next -Type DWord";
-            run_os_cmd("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script])
+            run_os_cmd(
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-InputFormat",
+                    "None",
+                    "-OutputFormat",
+                    "Text",
+                    "-Command",
+                    script,
+                ],
+            )
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -181,11 +193,18 @@ impl SystemActionRunner for OsSystemActionRunner {
 }
 
 fn run_os_cmd(program: &str, args: &[&str]) -> Result<(), String> {
-    let status = std::process::Command::new(program)
-        .args(args)
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = cmd
         .status()
         .map_err(|e| format!("failed to launch `{program}`: {e}"))?;
     if status.success() {
