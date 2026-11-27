@@ -13,6 +13,7 @@ use palex_relay::{BlobUploadResponse, ErrorBody, HealthResponse, RelayConfig, Ru
 use reqwest::{Client, StatusCode};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -32,6 +33,31 @@ fn http_url(addr: SocketAddr, path: &str) -> String {
 
 fn ws_url(addr: SocketAddr) -> String {
     format!("ws://{addr}/v1/ws")
+}
+
+/// Sends a raw HTTP/1.1 request over TCP (with `Connection: close`) and returns `(status, body)`.
+/// Ignores write errors caused by an early server rejection (such as `413 Payload Too Large`).
+async fn send_raw_http(addr: SocketAddr, request: &[u8]) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect raw tcp");
+    let _ = stream.write_all(request).await;
+    let _ = stream.flush().await;
+
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
+        .await
+        .expect("read raw http response timeout");
+
+    let raw = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed HTTP response: {raw:?}"));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("missing status line in HTTP response: {head:?}"));
+    (status, body.to_string())
 }
 
 async fn start_test_relay(dir: &TempDir) -> RunningRelay {
@@ -622,19 +648,23 @@ async fn blob_roundtrip_digest_mismatch_path_traversal_and_20_mib_cap() {
         assert_eq!(err.code, "invalid_digest", "path={bad}");
     }
 
-    // Exceeding MAX_BLOB_BYTES (20 MiB + 1 byte) returns 413 Payload Too Large.
-    let oversized_len = usize::try_from(MAX_BLOB_BYTES).expect("fits usize") + 1;
-    let oversized_body = vec![0x55_u8; oversized_len];
-    let oversized_digest = sha256_hex(&oversized_body);
-    let oversized_resp = http
-        .put(http_url(addr, &format!("/v1/blobs/{oversized_digest}")))
-        .bearer_auth(TEST_TOKEN)
-        .body(oversized_body)
-        .send()
-        .await
-        .expect("oversized put");
-    assert_eq!(oversized_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    let oversized_err: ErrorBody = oversized_resp.json().await.expect("413 json");
+    // Exceeding MAX_BLOB_BYTES (20 MiB + 1 byte) via Content-Length fast-rejects with 413
+    // deterministically without racing a 20 MiB client body write against an early TCP close.
+    let oversized_len = MAX_BLOB_BYTES + 1;
+    let valid_digest = "a".repeat(64);
+    let raw_req = format!(
+        "PUT /v1/blobs/{valid_digest} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Authorization: Bearer {TEST_TOKEN}\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Content-Length: {oversized_len}\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+    let (oversized_status, oversized_body) = send_raw_http(addr, raw_req.as_bytes()).await;
+    assert_eq!(oversized_status, StatusCode::PAYLOAD_TOO_LARGE.as_u16());
+    let oversized_err: ErrorBody =
+        serde_json::from_str(&oversized_body).expect("413 json body");
     assert_eq!(oversized_err.code, "payload_too_large");
 
     // Verify failed uploads left no stray `.tmp-*` files on disk.
@@ -828,19 +858,50 @@ async fn blob_quota_lru_eviction_and_background_ttl_sweeper() {
         .expect("put c");
     assert_eq!(put_c.status(), StatusCode::OK);
 
-    // Single blob exceeding operator's configured max_blob_bytes (250) is rejected with 413.
+    // Single blob exceeding operator's configured max_blob_bytes (250) via Content-Length -> 413.
     let too_big_for_quota = vec![b'Z'; 251];
     let d_too_big = sha256_hex(&too_big_for_quota);
-    let quota_err_resp = http
-        .put(http_url(addr, &format!("/v1/blobs/{d_too_big}")))
-        .bearer_auth(TEST_TOKEN)
-        .body(too_big_for_quota)
-        .send()
-        .await
-        .expect("put over quota cap");
-    assert_eq!(quota_err_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    let quota_err: ErrorBody = quota_err_resp.json().await.expect("quota 413 json");
+    let quota_len_req = format!(
+        "PUT /v1/blobs/{d_too_big} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Authorization: Bearer {TEST_TOKEN}\r\n\
+         Content-Length: 251\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+    let (quota_status, quota_body) = send_raw_http(addr, quota_len_req.as_bytes()).await;
+    assert_eq!(quota_status, StatusCode::PAYLOAD_TOO_LARGE.as_u16());
+    let quota_err: ErrorBody = serde_json::from_str(&quota_body).expect("quota 413 json");
     assert_eq!(quota_err.code, "payload_too_large");
+
+    // Streaming cap path (Transfer-Encoding: chunked with NO Content-Length) exceeding 250 bytes -> 413
+    // and leaves zero stray `.tmp-*` files on disk.
+    let chunk1 = "a".repeat(150);
+    let chunk2 = "b".repeat(150);
+    let chunked_req = format!(
+        "PUT /v1/blobs/{d_too_big} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Authorization: Bearer {TEST_TOKEN}\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {:x}\r\n{chunk1}\r\n\
+         {:x}\r\n{chunk2}\r\n\
+         0\r\n\r\n",
+        chunk1.len(),
+        chunk2.len()
+    );
+    let (chunked_status, chunked_body) = send_raw_http(addr, chunked_req.as_bytes()).await;
+    assert_eq!(chunked_status, StatusCode::PAYLOAD_TOO_LARGE.as_u16());
+    let chunked_err: ErrorBody = serde_json::from_str(&chunked_body).expect("chunked 413 json");
+    assert_eq!(chunked_err.code, "payload_too_large");
+
+    let stray_tmps: Vec<_> = std::fs::read_dir(dir.path().join("blobs"))
+        .expect("read blobs dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+        .collect();
+    assert!(stray_tmps.is_empty(), "found stray temp files after chunked 413: {stray_tmps:?}");
 
     // B must be evicted while A and C remain present.
     assert_eq!(
