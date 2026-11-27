@@ -1,0 +1,282 @@
+import type { SVGProps } from "react";
+
+type IconProps = SVGProps<SVGSVGElement> & { size?: number };
+
+function BaseSvg({ size = 16, children, ...props }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      {children}
+    </svg>
+  );
+}
+
+export function PalexLogoMark({ size = 16, ...props }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      {...props}
+    >
+      <path
+        d="M7 5.5h6.2a4.6 4.6 0 0 1 0 9.2H9.6v3.8a1.3 1.3 0 0 1-2.6 0V6.8A1.3 1.3 0 0 1 8.3 5.5H7Zm2.6 2.5v4.2h3.5a2.1 2.1 0 0 0 0-4.2H9.6Z"
+        fill="currentColor"
+      />
+      <circle cx="17.8" cy="17.6" r="1.9" fill="currentColor" opacity="0.88" />
+    </svg>
+  );
+}
+
+export function SearchIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <circle cx="11" cy="11" r="7" />
+      <path d="m20 20-3.8-3.8" />
+    </BaseSvg>
+  );
+}
+
+export function CloseIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M18 6 6 18" />
+      <path d="m6 6 12 12" />
+    </BaseSvg>
+  );
+}
+
+export function PinIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="m12 17 0 5" />
+      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1 1 1 0 0 0 0-2H8a1 1 0 0 0 0 2 1 1 0 0 1 1 1v4.76Z" />
+    </BaseSvg>
+  );
+}
+
+export function PinFilledIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="m12 17 0 5" />
+      <path
+        d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1 1 1 0 0 0 0-2H8a1 1 0 0 0 0 2 1 1 0 0 1 1 1v4.76Z"
+        fill="currentColor"
+      />
+    </BaseSvg>
+  );
+}
+
+export function CopyIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <rect width="12" height="12" x="9" y="9" rx="2.5" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </BaseSvg>
+  );
+}
+
+export function TrashIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M3 6h18" />
+      <path d="M8 6V4a1.5 1.5 0 0 1 1.5-1.5h5A1.5 1.5 0 0 1 16 4v2" />
+      <path d="M19 6v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+      <path d="M10 11v6" />
+      <path d="M14 11v6" />
+    </BaseSvg>
+  );
+}
+
+export function SunIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2.5v2" />
+      <path d="M12 19.5v2" />
+      <path d="m5.3 5.3 1.4 1.4" />
+      <path d="m17.3 17.3 1.4 1.4" />
+      <path d="M2.5 12h2" />
+      <path d="M19.5 12h2" />
+      <path d="m5.3 18.7 1.4-1.4" />
+      <path d="m17.3 6.7 1.4-1.4" />
+    </BaseSvg>
+  );
+}
+
+export function MoonIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7Z" />
+    </BaseSvg>
+  );
+}
+
+export function MonitorIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <rect width="18" height="12" x="3" y="4" rx="2.5" />
+      <path d="M8 20h8" />
+      <path d="M12 16v4" />
+    </BaseSvg>
+  );
+}
+
+export function SettingsIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08A1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+    </BaseSvg>
+  );
+}
+
+export function ArrowLeftIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="m15 18-6-6 6-6" />
+    </BaseSvg>
+  );
+}
+
+export function AppWindowIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <rect width="18" height="16" x="3" y="4" rx="3" />
+      <path d="M3 9h18" />
+      <path d="M7.5 6.5h.01" />
+      <path d="M10.5 6.5h.01" />
+    </BaseSvg>
+  );
+}
+
+export function TerminalIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="m5 8 5 4-5 4" />
+      <path d="M12 16h7" />
+    </BaseSvg>
+  );
+}
+
+export function EqualsIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M5 9.5h14" />
+      <path d="M5 14.5h14" />
+    </BaseSvg>
+  );
+}
+
+export function FileTextIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z" />
+      <path d="M14 3v5h5" />
+      <path d="M9 13h6" />
+      <path d="M9 17h4" />
+    </BaseSvg>
+  );
+}
+
+export function ImageIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <rect width="18" height="16" x="3" y="4" rx="2.5" />
+      <circle cx="8.5" cy="9.5" r="1.5" />
+      <path d="m21 15-4.5-4.5a1.5 1.5 0 0 0-2.1 0L7 18" />
+    </BaseSvg>
+  );
+}
+
+export function FileIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z" />
+      <path d="M14 3v5h5" />
+    </BaseSvg>
+  );
+}
+
+export function ShieldIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M12 3 5 6v6c0 4.6 3 7.8 7 9 4-1.2 7-4.4 7-9V6l-7-3Z" />
+      <path d="m9.5 12.2 1.8 1.8 3.6-3.8" />
+    </BaseSvg>
+  );
+}
+
+export function SlidersIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M4 7h16" />
+      <path d="M4 17h16" />
+      <circle cx="9" cy="7" r="2.2" fill="currentColor" stroke="none" />
+      <circle cx="15" cy="17" r="2.2" fill="currentColor" stroke="none" />
+    </BaseSvg>
+  );
+}
+
+export function ClipboardIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <rect width="8" height="4" x="8" y="2.5" rx="1.2" />
+      <path d="M16 4.5h2a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2h2" />
+      <path d="M8.5 11.5h7" />
+      <path d="M8.5 15.5h5" />
+    </BaseSvg>
+  );
+}
+
+export function SwatchIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M12 3a9 9 0 0 0 0 18h1.5a2.5 2.5 0 0 0 0-5H12a1.5 1.5 0 0 1 0-3h4a5 5 0 0 0 5-5 5 5 0 0 0-5-5h-4Z" />
+      <circle cx="7.5" cy="10.5" r="1" fill="currentColor" stroke="none" />
+      <circle cx="10.5" cy="7.5" r="1" fill="currentColor" stroke="none" />
+      <circle cx="14.5" cy="7.5" r="1" fill="currentColor" stroke="none" />
+    </BaseSvg>
+  );
+}
+
+export function RefreshIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M20 6v5h-5" />
+      <path d="M4 18v-5h5" />
+      <path d="M18.4 10A7 7 0 0 0 6.3 7.3L4 9.5" />
+      <path d="M5.6 14a7 7 0 0 0 12.1 2.7L20 14.5" />
+    </BaseSvg>
+  );
+}
+
+export function CheckIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="m5 12.5 4.2 4.2L19 7" />
+    </BaseSvg>
+  );
+}
+
+export function AlertCircleIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 8v4.5" />
+      <path d="M12 16h.01" />
+    </BaseSvg>
+  );
+}

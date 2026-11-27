@@ -5,13 +5,92 @@
   },
   "palette": {
     "searchPlaceholder": "Search apps, commands, or clipboard history...",
+    "searchAriaLabel": "Search apps, commands, or clipboard history",
+    "clearSearch": "Clear search",
+    "tabsLabel": "Filter results by category",
+    "resultsLabel": "Search results",
     "tabs": {
       "all": "All",
       "apps": "Apps",
       "clipboard": "Clipboard",
       "pinned": "Pinned"
     },
+    "categories": {
+      "app": "App",
+      "command": "Command",
+      "clipboard": "Clipboard",
+      "calculator": "Calc",
+      "text": "Text",
+      "image": "Image",
+      "fileRef": "File",
+      "pinned": "Pinned"
+    },
+    "platforms": {
+      "macos": "macOS",
+      "windows": "Windows",
+      "ios": "iOS",
+      "linux": "Linux"
+    },
+    "commands": {
+      "settings": {
+        "title": "Open Settings",
+        "subtitle": "Configure theme, language, retention, and privacy denylist"
+      },
+      "refreshApps": {
+        "title": "Refresh Application Index",
+        "subtitle": "Rescan installed desktop applications and icons"
+      },
+      "clearClipboard": {
+        "title": "Clear Unpinned Clipboard History",
+        "subtitle": "Remove unpinned items while keeping pinned clips"
+      },
+      "toggleTheme": {
+        "title": "Toggle Light / Dark Theme",
+        "subtitle": "Switch between warm paper light and espresso charcoal dark"
+      },
+      "quit": {
+        "title": "Quit Palex",
+        "subtitle": "Exit the local launcher and clipboard agent"
+      }
+    },
+    "calculator": {
+      "badge": "Result",
+      "copyHint": "Press Enter to copy value"
+    },
+    "actions": {
+      "pin": "Pin",
+      "unpin": "Unpin",
+      "copy": "Copy",
+      "copyPlain": "Copy plain",
+      "delete": "Delete",
+      "openSettings": "Settings",
+      "toggleTheme": "Switch theme",
+      "retry": "Retry"
+    },
+    "preview": {
+      "title": "Clipboard Preview",
+      "size": "Size",
+      "dimensions": "Dimensions",
+      "source": "Source",
+      "origin": "Origin",
+      "captured": "Captured",
+      "digest": "SHA-256",
+      "imageAlt": "Clipboard image preview",
+      "unknownSource": "System"
+    },
+    "status": {
+      "localReady": "Local ready",
+      "counts": "{apps} apps / {clips} clips"
+    },
+    "loading": "Searching workspace...",
+    "errorTitle": "Unable to load results",
+    "errorFallback": "The local search service did not respond.",
     "empty": "No matching items",
+    "emptySearchHint": "Try a shorter keyword, an app name, or a calculation like 48 * 12.",
+    "emptyClipboard": "Clipboard history is empty",
+    "emptyClipboardHint": "Copy text or an image on this device to see it appear here.",
+    "emptyPinned": "No pinned clips yet",
+    "emptyPinnedHint": "Press Cmd+P or click Pin on any clipboard item to keep it handy.",
     "hints": {
       "open": "Open / Paste",
       "copy": "Copy",
@@ -19,22 +98,100 @@
       "dismiss": "Dismiss"
     }
   },
+  "time": {
+    "justNow": "Just now",
+    "minutesAgo": "{n}m ago",
+    "hoursAgo": "{n}h ago",
+    "daysAgo": "{n}d ago"
+  },
+  "toast": {
+    "copied": "Copied to clipboard",
+    "copiedValue": "Copied {value}",
+    "launched": "Opened {name}",
+    "pinned": "Pinned clip",
+    "unpinned": "Unpinned clip",
+    "deleted": "Removed clipboard item",
+    "clearedUnpinned": "Cleared {count} unpinned items",
+    "nothingToClear": "No unpinned items to clear",
+    "refreshedApps": "Indexed {count} applications",
+    "themeSwitchedLight": "Switched to Light theme",
+    "themeSwitchedDark": "Switched to Dark theme",
+    "settingsSaved": "Preferences saved",
+    "denylistRestored": "Restored default privacy denylist",
+    "denylistAdded": "Added {app} to privacy denylist",
+    "denylistRemoved": "Removed {app} from privacy denylist",
+    "paletteHidden": "Palette dismissed (preview mode)",
+    "quitRequested": "Quit command sent"
+  },
   "sync": {
     "connected": "Synced",
+    "localOnly": "Local only",
     "offline": "Offline",
     "reconnecting": "Reconnecting..."
   },
   "settings": {
     "title": "Settings",
+    "backToPalette": "Back to Palette",
+    "sidebarLabel": "Settings sections",
     "general": "General",
     "clipboard": "Clipboard",
+    "privacy": "Privacy",
     "sync": "Sync & Relay",
     "appearance": "Appearance",
     "language": "Language",
+    "languageEnglish": "English",
+    "languageChinese": "Simplified Chinese",
     "theme": {
       "light": "Light",
       "dark": "Dark",
       "system": "System"
+    },
+    "sections": {
+      "generalDesc": "Global activation shortcut, startup preference, and local application index.",
+      "clipboardDesc": "Control how many recent text and thumbnail entries Palex keeps on disk.",
+      "privacyDesc": "Keep secrets, password managers, and concealed OS pasteboard items out of history.",
+      "appearanceDesc": "Personalize Warm Paper Studio light and dark surfaces and interface language."
+    },
+    "generalFields": {
+      "hotkeyTitle": "Global Command Shortcut",
+      "hotkeyDesc": "Press this shortcut from any workspace to summon the command palette.",
+      "launchTitle": "Launch at Login",
+      "launchDesc": "Start the lightweight local agent automatically when you sign in.",
+      "indexTitle": "Application Index",
+      "indexDesc": "Refresh discovered desktop bundles and 64px cached icons.",
+      "refreshButton": "Refresh Index",
+      "indexedSummary": "{count} apps indexed"
+    },
+    "clipboardFields": {
+      "maxItemsTitle": "Maximum Clipboard Items",
+      "maxItemsDesc": "Unpinned history trims oldest entries first; pinned items always stay.",
+      "maxItemsUnit": "{count} items",
+      "retentionTitle": "Retention Window",
+      "retentionDesc": "Automatically prune unpinned clipboard entries older than this limit.",
+      "retentionUnit": "{days} days",
+      "cleanupTitle": "Clear Unpinned History",
+      "cleanupDesc": "Remove all unpinned text and image entries immediately.",
+      "cleanupButton": "Clear Unpinned"
+    },
+    "privacyFields": {
+      "osGuardTitle": "OS Privacy Pasteboard Guard",
+      "osGuardDesc": "Always active. Honors macOS ConcealedType / TransientType and Windows CanIncludeInClipboardHistory markers before storing any entry.",
+      "osGuardStatus": "Protected",
+      "denylistTitle": "Ignored Applications",
+      "denylistDesc": "Clipboard updates copied from these applications are never recorded or synced.",
+      "denylistPlaceholder": "Add application name (e.g. KeePassXC)...",
+      "denylistAdd": "Add App",
+      "denylistEmpty": "No applications in denylist.",
+      "denylistRemove": "Remove {app}",
+      "restoreDefaults": "Restore Defaults"
+    },
+    "appearanceFields": {
+      "themeTitle": "Color Theme",
+      "themeDesc": "Switch seamlessly between Warm Paper Light, Espresso Charcoal Dark, or follow OS appearance.",
+      "languageTitle": "Interface Language",
+      "languageDesc": "Applies immediately to both the command palette and settings workspace.",
+      "previewTitle": "Surface Palette Preview",
+      "previewDesc": "Calibrated warm surfaces and pastel category tags locked to Notion / Arc Warm."
     }
   }
 }
