@@ -243,6 +243,7 @@ export function CommandPalette({
   const [items, setItems] = useState<PaletteResultItem[]>([]);
   const [indexedAppCount, setIndexedAppCount] = useState(0);
   const [clipboardCount, setClipboardCount] = useState(0);
+  const [globalPinnedCount, setGlobalPinnedCount] = useState<number | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -290,6 +291,21 @@ export function CommandPalette({
         setItems(res.items);
         setIndexedAppCount(res.indexedAppCount);
         setClipboardCount(res.clipboardCount);
+        const isUnfilteredClipQuery =
+          query.trim().length === 0 && !lockedScope && !res.activeScope;
+        if (
+          isUnfilteredClipQuery &&
+          (tab === "all" || tab === "clipboard" || tab === "pinned")
+        ) {
+          const exactPinned = res.items.reduce(
+            (acc, item) =>
+              item.category === "clipboard" && item.clip?.pinned ? acc + 1 : acc,
+            0,
+          );
+          setGlobalPinnedCount(exactPinned);
+        } else if (res.clipboardCount === 0) {
+          setGlobalPinnedCount(0);
+        }
         setResponseScope(res.activeScope ?? null);
         setPendingProviders(res.pendingProviders ?? []);
         setSelectedIndex((prev) => {
@@ -444,15 +460,6 @@ export function CommandPalette({
       : null;
 
   const displayedScope = lockedScope ?? responseScope;
-
-  const pinnedCount = useMemo(
-    () =>
-      items.reduce(
-        (acc, item) => (item.category === "clipboard" && item.clip?.pinned ? acc + 1 : acc),
-        0,
-      ),
-    [items],
-  );
 
   const handleCopyTextDirect = useCallback(
     async (text: string, toastMessage?: string) => {
@@ -670,6 +677,16 @@ export function CommandPalette({
     async (clipId: string) => {
       try {
         const res = await togglePinClip({ id: clipId });
+        if (
+          query.trim().length > 0 ||
+          lockedScope !== null ||
+          responseScope !== null ||
+          tab === "apps"
+        ) {
+          setGlobalPinnedCount((prev) =>
+            prev === null ? null : Math.max(0, prev + (res.pinned ? 1 : -1)),
+          );
+        }
         onNotify(res.pinned ? t("toast.pinned") : t("toast.unpinned"));
         setRefreshTick((tick) => tick + 1);
       } catch (err) {
@@ -680,14 +697,28 @@ export function CommandPalette({
         );
       }
     },
-    [onNotify, t],
+    [lockedScope, onNotify, query, responseScope, t, tab],
   );
 
   const handleDeleteClip = useCallback(
     async (clipId: string) => {
       try {
+        const wasPinned = Boolean(
+          items.find((entry) => entry.clip?.id === clipId)?.clip?.pinned,
+        );
         const res = await deleteClip({ id: clipId });
         if (res.deleted) {
+          if (
+            wasPinned &&
+            (query.trim().length > 0 ||
+              lockedScope !== null ||
+              responseScope !== null ||
+              tab === "apps")
+          ) {
+            setGlobalPinnedCount((prev) =>
+              prev === null ? null : Math.max(0, prev - 1),
+            );
+          }
           onNotify(t("toast.deleted"));
           setRefreshTick((tick) => tick + 1);
         }
@@ -699,7 +730,7 @@ export function CommandPalette({
         );
       }
     },
-    [onNotify, t],
+    [items, lockedScope, onNotify, query, responseScope, t, tab],
   );
 
   const handleCopyClip = useCallback(
@@ -1101,8 +1132,8 @@ export function CommandPalette({
   const tabCountFor = (tabId: PaletteTab): number | null => {
     if (tabId === "apps") return indexedAppCount;
     if (tabId === "clipboard") return clipboardCount;
-    if (tabId === "pinned" && (tab === "pinned" || tab === "all" || tab === "clipboard")) {
-      return pinnedCount;
+    if (tabId === "pinned") {
+      return globalPinnedCount;
     }
     return null;
   };
@@ -1514,12 +1545,14 @@ export function CommandPalette({
                   </span>
                 )}
             </button>
-            <span className="palex-footer-counts ui-tabular">
-              {t("palette.status.counts", {
-                apps: indexedAppCount,
-                clips: clipboardCount,
-              })}
-            </span>
+            {!(secondaryAction && !selectedClip) && (
+              <span className="palex-footer-counts ui-tabular">
+                {t("palette.status.counts", {
+                  apps: indexedAppCount,
+                  clips: clipboardCount,
+                })}
+              </span>
+            )}
           </div>
 
           <div className="palex-footer-right">
@@ -1529,9 +1562,12 @@ export function CommandPalette({
                 <span>{t("palette.hints.open")}</span>
               </span>
               {secondaryAction && !selectedClip && (
-                <span className="palex-hint">
+                <span
+                  className="palex-hint palex-hint--secondary"
+                  title={secondaryAction.label}
+                >
                   <kbd className="palex-kbd">Shift+Enter</kbd>
-                  <span>{secondaryAction.label}</span>
+                  <span className="palex-hint-label">{secondaryAction.label}</span>
                 </span>
               )}
               <span className="palex-hint">
@@ -1544,10 +1580,12 @@ export function CommandPalette({
                   <span>{t("palette.hints.pin")}</span>
                 </span>
               )}
-              <span className="palex-hint">
-                <kbd className="palex-kbd">Esc</kbd>
-                <span>{t("palette.hints.dismiss")}</span>
-              </span>
+              {!(secondaryAction && !selectedClip) && (
+                <span className="palex-hint">
+                  <kbd className="palex-kbd">Esc</kbd>
+                  <span>{t("palette.hints.dismiss")}</span>
+                </span>
+              )}
             </div>
 
             <div className="palex-footer-controls">

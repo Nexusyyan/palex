@@ -329,6 +329,7 @@ html.palex-theme-switching *::after {
   display: inline-grid;
   grid-auto-flow: column;
   grid-auto-columns: 1fr;
+  max-width: 100%;
   padding: 3px;
   border-radius: 11px;
   background-color: var(--ui-bg-inset);
@@ -345,12 +346,12 @@ html.palex-theme-switching *::after {
   position: absolute;
   top: 3px;
   bottom: 3px;
-  left: 3px;
+  left: 0;
   border-radius: 8px;
   background-color: var(--ui-bg-surface);
   box-shadow: var(--ui-shadow-card);
   border: 1px solid var(--ui-border-subtle);
-  transition: transform 260ms var(--notion-spring);
+  transition: transform 260ms var(--notion-spring), width 260ms var(--notion-spring);
   pointer-events: none;
   z-index: 0;
 }
@@ -358,7 +359,7 @@ html.palex-theme-switching *::after {
 .palex-segmented--compact .palex-segmented-thumb {
   top: 2px;
   bottom: 2px;
-  left: 2px;
+  left: 0;
   border-radius: 7px;
 }
 
@@ -377,6 +378,12 @@ html.palex-theme-switching *::after {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--ui-text-secondary);
+  white-space: nowrap;
+}
+
+.palex-segmented-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -1186,6 +1193,9 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   min-height: 92px;
   font-size: 11px;
   line-height: 1.5;
+  white-space: pre;
+  word-break: normal;
+  overflow-x: auto;
 }
 
 .palex-detail-term-stderr {
@@ -1195,6 +1205,7 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
 
 .palex-detail-term-empty {
   color: var(--ui-text-muted);
+  white-space: normal;
 }
 
 /* Footer Strip */
@@ -1204,11 +1215,14 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   justify-content: space-between;
   gap: 8px;
   min-height: 34px;
+  min-width: 0;
+  max-width: 100%;
   padding: 0 11px;
   background-color: var(--ui-bg-chrome);
   border-top: 1px solid var(--ui-border-subtle);
   font-size: 12px;
   color: var(--ui-text-secondary);
+  overflow: hidden;
 }
 
 .palex-footer-left {
@@ -1216,7 +1230,7 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  flex-shrink: 0;
+  flex: 0 1 auto;
 }
 
 .palex-footer-sync-btn {
@@ -1303,19 +1317,29 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
 .palex-footer-counts {
   color: var(--ui-text-muted);
   white-space: nowrap;
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .palex-footer-right {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
-  flex-shrink: 0;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .palex-hints {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .palex-hint {
@@ -1324,6 +1348,19 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   gap: 4px;
   font-size: 11px;
   color: var(--ui-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.palex-hint--secondary {
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+}
+
+.palex-hint-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -1338,6 +1375,7 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  flex-shrink: 0;
 }
 
 /* Empty, Loading, and Error States */
@@ -1735,6 +1773,7 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   flex: 1;
   min-width: 0;
   height: 36px;
+  min-height: 36px;
   padding: 0 12px;
   border-radius: var(--ui-radius-md);
   border: 1px solid var(--ui-border-control);
@@ -1743,6 +1782,12 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   font-size: 13px;
   color: var(--ui-text-primary);
   caret-color: var(--ui-accent);
+}
+
+.palex-field-info > .palex-input,
+.palex-plugin-field--stacked > .palex-input {
+  flex: 0 0 auto;
+  width: 100%;
 }
 
 .palex-input::placeholder {
@@ -1760,6 +1805,18 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.palex-row-header-split > .palex-field-info,
+.palex-row-header-split > .palex-field-desc,
+.palex-row-header-split > .palex-ext-card-head {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.palex-row-header-split > .palex-btn,
+.palex-row-header-split > .palex-switch-pill {
+  flex-shrink: 0;
 }
 
 .palex-sync-metrics {
@@ -2286,7 +2343,33 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   .palex-sync-input-row .palex-input,
   .palex-sync-token-form .palex-input {
     flex: 0 0 auto;
+    width: 100%;
     min-height: 36px;
+  }
+
+  .palex-row-header-split {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .palex-row-header-split > .palex-field-info,
+  .palex-row-header-split > .palex-field-desc,
+  .palex-row-header-split > .palex-ext-card-head {
+    flex: 0 0 auto;
+  }
+
+  .palex-row-header-split > .palex-btn,
+  .palex-row-header-split > .palex-switch-pill {
+    align-self: flex-start;
+  }
+
+  .palex-segmented-option {
+    padding: 0 9px;
+    font-size: 12px;
+  }
+
+  .palex-segmented--compact .palex-segmented-option {
+    padding: 0 8px;
   }
 
   .palex-sync-token-actions {
@@ -2342,6 +2425,15 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   .palex-plugin-field {
     flex-direction: column;
     align-items: flex-start;
+  }
+
+  .palex-plugin-field--stacked {
+    align-items: stretch;
+  }
+
+  .palex-plugin-field > .palex-input {
+    flex: 0 0 auto;
+    width: 100%;
   }
 
   .palex-confirm-bar {
