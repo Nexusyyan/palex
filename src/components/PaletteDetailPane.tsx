@@ -338,6 +338,7 @@ export function PaletteDetailPane({
   const combinedOutput = [resolvedDetail.stdout, resolvedDetail.stderr]
     .filter((chunk) => chunk.length > 0)
     .join("\n");
+  const isReadyToRun = !resolvedDetail.running && resolvedDetail.exitCode == null;
   const isSuccessExit = !resolvedDetail.running && resolvedDetail.exitCode === 0;
 
   return (
@@ -349,13 +350,17 @@ export function PaletteDetailPane({
               <span className="palex-status-dot palex-status-dot--warn" aria-hidden="true" />
               <span>{t("palette.detail.running")}</span>
             </span>
+          ) : isReadyToRun ? (
+            <span className="palex-tag palex-tag--sand">
+              {t("palette.detail.ready")}
+            </span>
           ) : (
             <span
               className={`palex-tag ui-tabular ${
                 isSuccessExit ? "palex-tag--sage" : "palex-tag--rose"
               }`}
             >
-              {t("palette.detail.exitCode", { code: resolvedDetail.exitCode ?? 0 })}
+              {t("palette.detail.exitCode", { code: resolvedDetail.exitCode! })}
             </span>
           )}
           {typeof resolvedDetail.durationMs === "number" && (
@@ -383,7 +388,9 @@ export function PaletteDetailPane({
             <span className="palex-detail-term-empty">
               {resolvedDetail.running
                 ? t("palette.detail.waitingOutput")
-                : t("palette.detail.noOutput")}
+                : isReadyToRun
+                  ? t("palette.detail.readyHint")
+                  : t("palette.detail.noOutput")}
             </span>
           )}
         </div>
