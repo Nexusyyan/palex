@@ -119,6 +119,40 @@ impl IconCache {
         self.cache_app_icon(app).ok().flatten()
     }
 
+    /// Extracts and caches a bounded 64px PNG icon for a file extension (e.g. `"rs"`, `".pdf"`).
+    ///
+    /// On Windows, uses `SHGetFileInfoW` with `SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES`
+    /// and `FILE_ATTRIBUTE_NORMAL` so bulk file search results never probe individual paths on disk,
+    /// storing at most one PNG per extension under `ext_<clean_ext>.png`.
+    /// On non-Windows platforms, returns `Ok(None)` cleanly.
+    pub fn cache_file_extension_icon(&self, ext: &str) -> Result<Option<PathBuf>, CoreError> {
+        let Some(clean_ext) = sanitize_file_extension(ext) else {
+            return Ok(None);
+        };
+
+        #[cfg(target_os = "windows")]
+        {
+            let edge_px = self.config.effective_edge_px();
+            let cache_key = extension_icon_cache_key(&clean_ext);
+            let cached_path = self.config.cache_dir.join(format!("{cache_key}.png"));
+
+            if cached_path.is_file() {
+                touch_mtime(&cached_path);
+                return Ok(Some(cached_path));
+            }
+
+            let rgba = extract_windows_extension_icon(&clean_ext)?;
+            self.write_bounded_png(&cached_path, rgba, edge_px)?;
+            Ok(Some(cached_path))
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = clean_ext;
+            Ok(None)
+        }
+    }
+
     /// Caches raw RGBA pixel data under a deterministic content-keyed filename, resizing
     /// to fit within `max_edge_px` before saving as PNG.
     pub fn cache_rgba_icon(
@@ -367,10 +401,65 @@ fn decode_source_icon(source_path: &Path, target_edge_px: u32) -> Result<RgbaIma
     }
 }
 
+fn sanitize_file_extension(ext: &str) -> Option<String> {
+    let trimmed = ext.trim().trim_start_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn extension_icon_cache_key(clean_ext: &str) -> String {
+    format!("ext_{clean_ext}")
+}
+
 #[cfg(target_os = "windows")]
 fn extract_windows_shell_icon(source_path: &Path) -> Result<RgbaImage, CoreError> {
-    use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{SHGFI_ICON, SHGFI_LARGEICON};
+
+    let path_w: Vec<u16> = source_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    extract_windows_shell_icon_with_flags(
+        &path_w,
+        0,
+        SHGFI_ICON | SHGFI_LARGEICON,
+        &source_path.display().to_string(),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn extract_windows_extension_icon(clean_ext: &str) -> Result<RgbaImage, CoreError> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+    use windows_sys::Win32::UI::Shell::{SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES};
+
+    let pseudo_name = format!("palex_icon.{clean_ext}\0");
+    let target_w: Vec<u16> = pseudo_name.encode_utf16().collect();
+
+    extract_windows_shell_icon_with_flags(
+        &target_w,
+        FILE_ATTRIBUTE_NORMAL,
+        SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        &format!(".{clean_ext}"),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn extract_windows_shell_icon_with_flags(
+    target_w: &[u16],
+    file_attributes: u32,
+    flags: u32,
+    label: &str,
+) -> Result<RgbaImage, CoreError> {
+    use std::mem::{size_of, zeroed};
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
@@ -381,9 +470,7 @@ fn extract_windows_shell_icon(source_path: &Path) -> Result<RgbaImage, CoreError
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
     };
-    use windows_sys::Win32::UI::Shell::{
-        SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
-    };
+    use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGetFileInfoW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DestroyIcon, GetIconInfo, HICON, ICONINFO,
     };
@@ -561,29 +648,22 @@ fn extract_windows_shell_icon(source_path: &Path) -> Result<RgbaImage, CoreError
 
     let _com_guard = ComGuard::init_sta()?;
 
-    let path_w: Vec<u16> = source_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
     // SAFETY: `SHFILEINFOW` is a plain Win32 C struct valid when zero-initialized.
     let mut shfi: SHFILEINFOW = unsafe { zeroed() };
-    // SAFETY: `path_w` is NUL-terminated UTF-16 and `shfi` has exact `SHFILEINFOW` size.
+    // SAFETY: `target_w` is NUL-terminated UTF-16 and `shfi` has exact `SHFILEINFOW` size.
     let sh_ok = unsafe {
         SHGetFileInfoW(
-            path_w.as_ptr(),
-            0,
+            target_w.as_ptr(),
+            file_attributes,
             &mut shfi,
             size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
+            flags,
         )
     };
     let icon_guard = IconGuard(shfi.hIcon);
     if sh_ok == 0 || icon_guard.0.is_null() {
         return Err(CoreError::Icon(format!(
-            "SHGetFileInfoW returned no icon for {}",
-            source_path.display()
+            "SHGetFileInfoW returned no icon for {label}"
         )));
     }
 
@@ -594,10 +674,7 @@ fn extract_windows_shell_icon(source_path: &Path) -> Result<RgbaImage, CoreError
     let color_guard = BitmapGuard(icon_info.hbmColor);
     let mask_guard = BitmapGuard(icon_info.hbmMask);
     if info_ok == 0 {
-        return Err(CoreError::Icon(format!(
-            "GetIconInfo failed for {}",
-            source_path.display()
-        )));
+        return Err(CoreError::Icon(format!("GetIconInfo failed for {label}")));
     }
 
     let dc_guard = ScreenDcGuard::acquire()?;
@@ -915,5 +992,60 @@ mod tests {
             bgra_dib_to_rgba(&[0u8; 8], Some(&[0u8; 4]), 2, 1),
             Err(CoreError::Icon(_))
         ));
+    }
+
+    #[test]
+    fn sanitizes_file_extension_and_builds_cache_key() {
+        assert_eq!(sanitize_file_extension(".PDF"), Some("pdf".to_string()));
+        assert_eq!(sanitize_file_extension("  rs  "), Some("rs".to_string()));
+        assert_eq!(sanitize_file_extension("...tar"), Some("tar".to_string()));
+        assert_eq!(extension_icon_cache_key("pdf"), "ext_pdf");
+
+        for invalid in ["", "   ", ".", "../etc", "a/b", "a\\b", "rs;rm", "x".repeat(40).as_str()] {
+            assert_eq!(
+                sanitize_file_extension(invalid),
+                None,
+                "expected '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_file_extension_icon_handles_invalid_and_platform_behavior() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = IconCache::new(IconCacheConfig::new(tmp.path().join("icons")))
+            .expect("init icon cache");
+
+        assert_eq!(
+            cache
+                .cache_file_extension_icon("../bad")
+                .expect("invalid ext returns None"),
+            None
+        );
+        assert_eq!(
+            cache
+                .cache_file_extension_icon("")
+                .expect("empty ext returns None"),
+            None
+        );
+
+        let res = cache
+            .cache_file_extension_icon(".txt")
+            .expect("valid ext should succeed");
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(res, None);
+
+        #[cfg(target_os = "windows")]
+        {
+            let cached = res.expect("windows should cache .txt shell icon");
+            assert!(cached.is_file());
+            assert_eq!(
+                cached.file_name().and_then(|s| s.to_str()),
+                Some("ext_txt.png")
+            );
+            let decoded = image::open(&cached).expect("open cached ext png");
+            assert!(decoded.width() <= MAX_ICON_EDGE_PX);
+            assert!(decoded.height() <= MAX_ICON_EDGE_PX);
+        }
     }
 }
