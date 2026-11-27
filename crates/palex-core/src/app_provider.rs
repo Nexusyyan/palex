@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "windows"))]
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
@@ -10,8 +11,12 @@ use sha2::{Digest, Sha256};
 
 use crate::CoreError;
 
-/// Maximum directory recursion depth when scanning application roots.
+/// Maximum directory recursion depth when scanning macOS application roots.
 pub const MAX_APP_SCAN_DEPTH: usize = 2;
+
+/// Maximum directory recursion depth when scanning Windows Start Menu roots
+/// (allows `Programs/Vendor/Sub/App.lnk`).
+pub const MAX_WINDOWS_SCAN_DEPTH: usize = 3;
 
 /// Discovered desktop application metadata indexed by the launcher.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,7 +92,7 @@ pub fn discover_installed_apps() -> Vec<AppEntry> {
 /// Scans the provided directories for applications using the active platform's conventions.
 ///
 /// - On macOS: discovers `.app` bundles (depth `<= 2`) and parses `Contents/Info.plist`.
-/// - On Windows: discovers `.lnk` / `.exe` Start Menu entries (depth `<= 2`).
+/// - On Windows: discovers `.lnk` / `.exe` Start Menu entries (depth `<= 3`).
 /// - On other platforms: discovers `.desktop` or `.app` entries cleanly (depth `<= 2`).
 pub fn scan_app_directories(dirs: &[PathBuf]) -> Vec<AppEntry> {
     #[cfg(target_os = "macos")]
@@ -342,8 +347,38 @@ fn short_path_hash(path: &Path) -> String {
     out
 }
 
-#[cfg(target_os = "windows")]
-fn scan_windows_app_entries(dirs: &[PathBuf]) -> Vec<AppEntry> {
+/// Returns `true` when a Windows Start Menu shortcut stem looks like an
+/// uninstaller or installer helper that should be omitted from launcher results.
+pub fn is_windows_uninstaller_name(stem: &str) -> bool {
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Match Simplified Chinese "uninstall" using pure 7-bit ASCII escapes.
+    if trimmed.contains("\u{5378}\u{8F7D}") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("uninstall")
+        || lower.starts_with("uninst")
+        || lower.starts_with("unins0")
+        || lower.starts_with("remove ")
+        || lower.ends_with(" uninstall")
+        || lower.contains(" uninstall ")
+        || lower == "setup"
+        || lower.starts_with("setup ")
+        || lower.ends_with(" setup")
+        || lower.ends_with("-setup")
+        || lower.ends_with("_setup")
+}
+
+/// Scans `dirs` for Windows Start Menu `.lnk` and `.exe` entries up to
+/// [`MAX_WINDOWS_SCAN_DEPTH`], skipping noisy uninstaller shortcuts, capturing
+/// nested folder names as search keywords, and attaching `icon_source` for
+/// Win32 shell icon extraction.
+///
+/// Exposed unconditionally so mock Start Menu tests run identically across all platforms.
+pub fn scan_windows_app_entries(dirs: &[PathBuf]) -> Vec<AppEntry> {
     let mut apps = Vec::new();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut seen_names: HashSet<String> = HashSet::new();
@@ -356,6 +391,7 @@ fn scan_windows_app_entries(dirs: &[PathBuf]) -> Vec<AppEntry> {
         walk_windows_dir(
             root,
             0,
+            &[],
             &mut seen_dirs,
             &mut seen_paths,
             &mut seen_names,
@@ -372,10 +408,10 @@ fn scan_windows_app_entries(dirs: &[PathBuf]) -> Vec<AppEntry> {
     apps
 }
 
-#[cfg(target_os = "windows")]
 fn walk_windows_dir(
     dir: &Path,
     depth: usize,
+    folder_keywords: &[String],
     seen_dirs: &mut HashSet<PathBuf>,
     seen_paths: &mut HashSet<PathBuf>,
     seen_names: &mut HashSet<String>,
@@ -399,10 +435,19 @@ fn walk_windows_dir(
             continue;
         };
         if meta.is_dir() {
-            if depth + 1 < MAX_APP_SCAN_DEPTH {
+            if depth + 1 < MAX_WINDOWS_SCAN_DEPTH {
+                let mut next_keywords = folder_keywords.to_vec();
+                if let Some(folder_name) = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().trim().to_string())
+                    .filter(|n| !n.is_empty())
+                {
+                    next_keywords.push(folder_name);
+                }
                 walk_windows_dir(
                     &path,
                     depth + 1,
+                    &next_keywords,
                     seen_dirs,
                     seen_paths,
                     seen_names,
@@ -425,17 +470,27 @@ fn walk_windows_dir(
         let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().trim().to_string()) else {
             continue;
         };
-        if stem.is_empty() || !seen_names.insert(stem.to_lowercase()) {
+        if stem.is_empty() || is_windows_uninstaller_name(&stem) {
             continue;
         }
+        if !seen_names.insert(stem.to_lowercase()) {
+            continue;
+        }
+        let mut keywords = Vec::new();
+        if depth > 0 {
+            for folder in folder_keywords {
+                push_unique_keyword(&mut keywords, &stem, folder);
+            }
+        }
         let id = format!("app:win:{}", short_path_hash(&path));
+        let icon_source = Some(path.clone());
         out.push(AppEntry {
             id,
             name: stem,
             bundle_id: None,
             path,
-            icon_source: None,
-            keywords: Vec::new(),
+            icon_source,
+            keywords,
         });
     }
 }
@@ -518,15 +573,7 @@ pub fn launch_application(path: &Path) -> Result<(), CoreError> {
 
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| CoreError::Launch(format!("failed to spawn shell start: {err}")))?;
-        Ok(())
+        launch_windows_shell_execute(path)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -545,6 +592,66 @@ pub fn launch_application(path: &Path) -> Result<(), CoreError> {
             });
         Ok(())
     }
+}
+
+#[cfg(target_os = "windows")]
+fn launch_windows_shell_execute(path: &Path) -> Result<(), CoreError> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    struct ComGuard(bool);
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Balances the matching `CoInitializeEx` call on this thread.
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    // SAFETY: Best-effort STA COM initialization recommended before `ShellExecuteW`
+    // for Shell extension handlers; only uninitializes on `S_OK` or `S_FALSE`.
+    let hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    let _com_guard = ComGuard(hr == S_OK || hr == S_FALSE);
+
+    let open_w: Vec<u16> = "open\0".encode_utf16().collect();
+    let path_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `open_w` and `path_w` are valid NUL-terminated UTF-16 buffers that
+    // remain alive for the duration of `ShellExecuteW`.
+    let result = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            open_w.as_ptr(),
+            path_w.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+
+    let code = result as isize;
+    if code <= 32 {
+        return Err(CoreError::Launch(format!(
+            "ShellExecuteW failed for {} with error code {code}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -682,5 +789,129 @@ mod tests {
         let missing = Path::new("/nonexistent/palex-test-missing-app.app");
         let err = launch_application(missing).expect_err("missing path should fail");
         assert!(matches!(err, CoreError::InvalidPath(_)));
+    }
+
+    #[test]
+    fn windows_uninstaller_filter_identifies_noisy_shortcuts() {
+        for noisy in [
+            "Uninstall",
+            "Uninstall Visual Studio Code",
+            "uninst",
+            "unins000",
+            "Remove Python 3.12",
+            "Firefox Uninstall",
+            "MyApp Uninstall Helper",
+            "Setup",
+            "Setup Wizard",
+            "Git Setup",
+            "App-Setup",
+            "app_setup",
+            "\u{5378}\u{8F7D}\u{5FAE}\u{4FE1}",
+        ] {
+            assert!(
+                is_windows_uninstaller_name(noisy),
+                "expected '{noisy}' to be filtered as uninstaller/setup"
+            );
+        }
+
+        for legitimate in [
+            "",
+            "   ",
+            "Visual Studio Code",
+            "Windows Terminal",
+            "Remote Desktop Connection",
+            "Unity Hub",
+            "Unison",
+            "7-Zip File Manager",
+            "Notepad++",
+        ] {
+            assert!(
+                !is_windows_uninstaller_name(legitimate),
+                "expected '{legitimate}' to remain indexed"
+            );
+        }
+    }
+
+    #[test]
+    fn scans_windows_start_menu_with_folders_keywords_icon_source_and_filtering() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let common_programs = tmp.path().join("ProgramData").join("Programs");
+        let user_programs = tmp.path().join("AppData").join("Programs");
+
+        let vendor_dir = common_programs.join("Visual Studio");
+        let nested_sub = vendor_dir.join("Tools");
+        let too_deep = nested_sub.join("TooDeep");
+        let obsidian_dir = user_programs.join("Obsidian");
+        fs::create_dir_all(&too_deep).expect("create common start menu dirs");
+        fs::create_dir_all(&obsidian_dir).expect("create user start menu dirs");
+
+        // Depth 0: top-level shortcut.
+        let notepad = common_programs.join("Notepad.lnk");
+        fs::write(&notepad, b"mock-lnk").expect("write notepad");
+
+        // Depth 1: Programs/Visual Studio/Code.lnk -> discovered with "Visual Studio" keyword.
+        let vscode = vendor_dir.join("Visual Studio Code.lnk");
+        fs::write(&vscode, b"mock-lnk").expect("write vscode");
+
+        // Depth 2: Programs/Visual Studio/Tools/DevPrompt.exe -> discovered with folder keywords.
+        let dev_prompt = nested_sub.join("Developer Command Prompt.exe");
+        fs::write(&dev_prompt, b"mock-exe").expect("write dev prompt");
+
+        // Depth 3: Programs/Visual Studio/Tools/TooDeep/Hidden.lnk -> skipped (cap <= 3).
+        fs::write(too_deep.join("HiddenDeep.lnk"), b"mock-lnk").expect("write deep");
+
+        // Noisy uninstallers & non-shortcut files -> skipped.
+        fs::write(vendor_dir.join("Uninstall Visual Studio.lnk"), b"mock").expect("uninst");
+        fs::write(common_programs.join("unins000.exe"), b"mock").expect("unins000");
+        fs::write(common_programs.join("Remove Old Tool.lnk"), b"mock").expect("remove");
+        fs::write(common_programs.join("Git Setup.lnk"), b"mock").expect("setup");
+        fs::write(
+            common_programs.join("\u{5378}\u{8F7D}\u{5FAE}\u{4FE1}.lnk"),
+            b"mock",
+        )
+        .expect("zh uninstall");
+        fs::write(common_programs.join("desktop.ini"), b"ini").expect("desktop.ini");
+
+        // Duplicate name in second Start Menu root -> deduplicated deterministically.
+        fs::write(user_programs.join("Visual Studio Code.lnk"), b"dup").expect("dup vscode");
+
+        // Folder name identical to app stem -> should not duplicate keyword.
+        let obsidian = obsidian_dir.join("Obsidian.lnk");
+        fs::write(&obsidian, b"mock-lnk").expect("write obsidian");
+
+        let discovered = scan_windows_app_entries(&[common_programs, user_programs]);
+        let names: Vec<&str> = discovered.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Developer Command Prompt",
+                "Notepad",
+                "Obsidian",
+                "Visual Studio Code",
+            ]
+        );
+
+        let dev_entry = &discovered[0];
+        assert_eq!(dev_entry.icon_source.as_deref(), Some(dev_prompt.as_path()));
+        assert!(dev_entry.keywords.iter().any(|k| k == "Visual Studio"));
+        assert!(dev_entry.keywords.iter().any(|k| k == "Tools"));
+
+        let notepad_entry = &discovered[1];
+        assert_eq!(notepad_entry.icon_source.as_deref(), Some(notepad.as_path()));
+        assert!(notepad_entry.keywords.is_empty());
+
+        let obsidian_entry = &discovered[2];
+        assert_eq!(
+            obsidian_entry.icon_source.as_deref(),
+            Some(obsidian.as_path())
+        );
+        assert!(
+            obsidian_entry.keywords.is_empty(),
+            "folder matching app name should not duplicate keyword"
+        );
+
+        let vscode_entry = &discovered[3];
+        assert_eq!(vscode_entry.icon_source.as_deref(), Some(vscode.as_path()));
+        assert_eq!(vscode_entry.keywords, vec!["Visual Studio".to_string()]);
     }
 }

@@ -13,8 +13,10 @@ pub mod icon_cache;
 use serde::{Deserialize, Serialize};
 
 pub use app_provider::{
-    AppEntry, MAX_APP_SCAN_DEPTH, default_app_directories, discover_installed_apps,
-    launch_application, parse_macos_app_bundle, scan_app_directories, scan_macos_app_bundles,
+    AppEntry, MAX_APP_SCAN_DEPTH, MAX_WINDOWS_SCAN_DEPTH, default_app_directories,
+    discover_installed_apps, is_windows_uninstaller_name, launch_application,
+    parse_macos_app_bundle, scan_app_directories, scan_macos_app_bundles,
+    scan_windows_app_entries,
 };
 pub use calculator::{CalcResult, evaluate_expression, format_number};
 pub use command_provider::{
@@ -27,7 +29,7 @@ pub use frecency::{FrecencyEntry, FrecencyStore, MAX_FRECENCY_BOOST};
 pub use fuzzy::{MAX_FUZZY_SCORE, fuzzy_score_text};
 pub use icon_cache::{
     DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_CACHE_ENTRIES, IconCache, IconCacheConfig,
-    IconCacheStats, MAX_ICON_EDGE_PX,
+    IconCacheStats, MAX_ICON_EDGE_PX, bgra_dib_to_rgba,
 };
 
 /// Category of an entry displayed in the command palette.
