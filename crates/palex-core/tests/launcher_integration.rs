@@ -10,6 +10,7 @@ use palex_core::{
     CMD_CLEAR_CLIPBOARD, CMD_QUIT, CMD_REFRESH_APPS, CMD_SETTINGS, CMD_TOGGLE_THEME, CoreError,
     FrecencyStore, IconCache, IconCacheConfig, LauncherEngine, MAX_ICON_EDGE_PX, ResultCategory,
     SearchFilter, evaluate_expression, fuzzy_score_text, scan_macos_app_bundles,
+    scan_windows_app_entries,
 };
 
 fn build_multi_res_icns(path: &Path) {
@@ -237,4 +238,43 @@ fn calculator_and_clipboard_fuzzy_helper_cover_edge_cases() {
     let calc = engine.search("1 + 1", SearchFilter::All, 1);
     assert_eq!(calc.len(), 1);
     assert_eq!(calc[0].category, ResultCategory::Calculator);
+}
+
+#[test]
+fn windows_start_menu_entries_rank_by_folder_keyword_and_cache_ico_icons() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let programs = tmp.path().join("Programs");
+    let vs_dir = programs.join("Visual Studio");
+    fs::create_dir_all(&vs_dir).expect("create start menu folder");
+
+    fs::write(vs_dir.join("Blend.lnk"), b"mock-lnk").expect("write blend");
+    fs::write(vs_dir.join("Uninstall Blend.lnk"), b"mock-lnk").expect("write uninstall");
+
+    let discovered = scan_windows_app_entries(&[programs]);
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].name, "Blend");
+    assert!(discovered[0].icon_source.is_some());
+
+    let mut engine = LauncherEngine::with_app_dirs(Vec::new(), None, FrecencyStore::new_in_memory());
+    engine.set_apps(discovered);
+
+    let hits = engine.search_at("visual studio", SearchFilter::Apps, 5, 1_780_000_000_000);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].title, "Blend");
+
+    // End-to-end .ico caching into 64px PNG cache.
+    let ico_path = tmp.path().join("App.ico");
+    let ico_img = RgbaImage::from_pixel(96, 96, Rgba([60, 120, 200, 255]));
+    ico_img
+        .save_with_format(&ico_path, ImageFormat::Ico)
+        .expect("save ico");
+
+    let cache =
+        IconCache::new(IconCacheConfig::new(tmp.path().join("ico-cache"))).expect("init cache");
+    let cached = cache
+        .cache_icon_from_path(&ico_path)
+        .expect("cache ico icon");
+    let decoded = image::open(&cached).expect("open cached png");
+    assert_eq!(decoded.width(), MAX_ICON_EDGE_PX);
+    assert_eq!(decoded.height(), MAX_ICON_EDGE_PX);
 }

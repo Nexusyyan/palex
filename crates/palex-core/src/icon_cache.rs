@@ -1,4 +1,5 @@
-//! Bounded 64px PNG disk icon cache with pure-Rust `.icns` extraction.
+//! Bounded 64px PNG disk icon cache with pure-Rust `.icns`/`.ico` decoding
+//! and Win32 shell icon extraction for `.lnk`/`.exe` targets.
 //!
 //! Never retains uncompressed RGBA bitmaps in RAM: decoded icon buffers are
 //! downscaled to `<= 64px` per edge, written atomically as PNG files on disk,
@@ -81,8 +82,8 @@ impl IconCache {
         self.config.effective_edge_px()
     }
 
-    /// Extracts and caches an icon from `source_path` (`.icns` or `.png`), returning
-    /// the path to the bounded PNG file on disk.
+    /// Extracts and caches an icon from `source_path` (`.icns`, `.ico`, `.png`,
+    /// or Windows `.lnk`/`.exe`), returning the path to the bounded PNG file on disk.
     pub fn cache_icon_from_path(&self, source_path: &Path) -> Result<PathBuf, CoreError> {
         if !source_path.is_file() {
             return Err(CoreError::InvalidPath(format!(
@@ -286,18 +287,355 @@ struct CachedFileEntry {
     modified: SystemTime,
 }
 
+/// Converts a 32-bit top-down BGRA DIB pixel buffer into an [`RgbaImage`].
+///
+/// Swaps the blue and red channels. When every pixel in `bgra` has alpha `0`
+/// (legacy 24-bit/mask Windows icons without an alpha channel), applies
+/// `mask_bgra` if supplied (`(B | G | R) == 0` -> opaque `255`, non-zero ->
+/// transparent `0`), or falls back to opaque `255` when no mask is provided so
+/// legacy icons never render completely invisible.
+pub fn bgra_dib_to_rgba(
+    bgra: &[u8],
+    mask_bgra: Option<&[u8]>,
+    width: u32,
+    height: u32,
+) -> Result<RgbaImage, CoreError> {
+    if width == 0 || height == 0 {
+        return Err(CoreError::Icon(
+            "icon dimensions must be non-zero".to_string(),
+        ));
+    }
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| CoreError::Icon("icon dimensions overflow buffer length".to_string()))?;
+
+    if bgra.len() != expected_len {
+        return Err(CoreError::Icon(format!(
+            "BGRA buffer length mismatch: expected {expected_len}, got {}",
+            bgra.len()
+        )));
+    }
+    if let Some(mask) = mask_bgra
+        && mask.len() != expected_len
+    {
+        return Err(CoreError::Icon(format!(
+            "mask buffer length mismatch: expected {expected_len}, got {}",
+            mask.len()
+        )));
+    }
+
+    let (bgra_pixels, _) = bgra.as_chunks::<4>();
+    let all_alpha_zero = bgra_pixels.iter().all(|px| px[3] == 0);
+    let mut rgba = Vec::with_capacity(expected_len);
+
+    if !all_alpha_zero {
+        for &[b, g, r, a] in bgra_pixels {
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    } else if let Some(mask) = mask_bgra {
+        let (mask_pixels, _) = mask.as_chunks::<4>();
+        for (&[b, g, r, _], &[mb, mg, mr, _]) in bgra_pixels.iter().zip(mask_pixels.iter()) {
+            let alpha = if (mb | mg | mr) == 0 { 255 } else { 0 };
+            rgba.extend_from_slice(&[r, g, b, alpha]);
+        }
+    } else {
+        for &[b, g, r, _] in bgra_pixels {
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+
+    RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| CoreError::Icon("failed to construct RGBA image from DIB".to_string()))
+}
+
 fn decode_source_icon(source_path: &Path, target_edge_px: u32) -> Result<RgbaImage, CoreError> {
-    let is_icns = source_path
+    let ext = source_path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("icns"));
+        .map(str::to_ascii_lowercase);
 
-    if is_icns {
-        decode_icns_best_fit(source_path, target_edge_px)
+    match ext.as_deref() {
+        Some("icns") => decode_icns_best_fit(source_path, target_edge_px),
+        #[cfg(target_os = "windows")]
+        Some("lnk" | "exe") => extract_windows_shell_icon(source_path),
+        _ => {
+            let img = image::open(source_path)
+                .map_err(|err| CoreError::Icon(format!("failed to decode image icon: {err}")))?;
+            Ok(img.to_rgba8())
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn extract_windows_shell_icon(source_path: &Path) -> Result<RgbaImage, CoreError> {
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
+        GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
+    };
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, GetIconInfo, HICON, ICONINFO,
+    };
+
+    const MAX_WIN_ICON_DIM: u32 = 4096;
+
+    struct ComGuard {
+        should_uninit: bool,
+    }
+
+    impl ComGuard {
+        fn init_sta() -> Result<Self, CoreError> {
+            // SAFETY: Initializes COM STA on the current thread; `CoUninitialize` is
+            // called in `Drop` strictly when `S_OK` or `S_FALSE` is returned, never on
+            // `RPC_E_CHANGED_MODE`.
+            let hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+            if hr == S_OK || hr == S_FALSE {
+                Ok(Self {
+                    should_uninit: true,
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self {
+                    should_uninit: false,
+                })
+            } else {
+                Err(CoreError::Icon(format!(
+                    "CoInitializeEx failed with HRESULT 0x{:08x}",
+                    hr as u32
+                )))
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                // SAFETY: Balances the matching `CoInitializeEx` call on this thread.
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    struct IconGuard(HICON);
+
+    impl Drop for IconGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Releases the HICON returned by `SHGetFileInfoW`.
+                unsafe {
+                    DestroyIcon(self.0);
+                }
+            }
+        }
+    }
+
+    struct BitmapGuard(HBITMAP);
+
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Deletes the owned HBITMAP returned by `GetIconInfo`.
+                unsafe {
+                    DeleteObject(self.0 as HGDIOBJ);
+                }
+            }
+        }
+    }
+
+    struct ScreenDcGuard(HDC);
+
+    impl ScreenDcGuard {
+        fn acquire() -> Result<Self, CoreError> {
+            // SAFETY: Null HWND obtains the screen device context for `GetDIBits`.
+            let hdc = unsafe { GetDC(ptr::null_mut()) };
+            if hdc.is_null() {
+                return Err(CoreError::Icon(
+                    "GetDC(NULL) returned null screen DC".to_string(),
+                ));
+            }
+            Ok(Self(hdc))
+        }
+    }
+
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Releases the screen DC acquired via `GetDC(NULL)`.
+                unsafe {
+                    ReleaseDC(ptr::null_mut(), self.0);
+                }
+            }
+        }
+    }
+
+    fn query_bitmap_dimensions(hbm: HBITMAP) -> Result<(u32, u32), CoreError> {
+        // SAFETY: `BITMAP` is a plain Win32 C struct valid when zero-initialized.
+        let mut bmp: BITMAP = unsafe { zeroed() };
+        // SAFETY: `hbm` is a live HBITMAP owned by `BitmapGuard` and `bmp` has exact `BITMAP` size.
+        let written = unsafe {
+            GetObjectW(
+                hbm as HGDIOBJ,
+                size_of::<BITMAP>() as i32,
+                (&mut bmp as *mut BITMAP).cast(),
+            )
+        };
+        if written == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+            return Err(CoreError::Icon(
+                "GetObjectW failed to query icon bitmap dimensions".to_string(),
+            ));
+        }
+        let width = bmp.bmWidth as u32;
+        let height = bmp.bmHeight as u32;
+        if width > MAX_WIN_ICON_DIM || height > MAX_WIN_ICON_DIM {
+            return Err(CoreError::Icon(format!(
+                "icon bitmap dimensions exceed limit: {width}x{height}"
+            )));
+        }
+        Ok((width, height))
+    }
+
+    fn read_dib_bgra(
+        hdc: HDC,
+        hbm: HBITMAP,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, CoreError> {
+        let width_i32 = i32::try_from(width)
+            .map_err(|_| CoreError::Icon("icon width exceeds i32 range".to_string()))?;
+        let height_i32 = i32::try_from(height)
+            .map_err(|_| CoreError::Icon("icon height exceeds i32 range".to_string()))?;
+        let buf_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| CoreError::Icon("icon DIB buffer size overflow".to_string()))?;
+
+        // SAFETY: `BITMAPINFO` is a plain Win32 C struct valid when zero-initialized.
+        let mut bmi: BITMAPINFO = unsafe { zeroed() };
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width_i32,
+            biHeight: -height_i32,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+
+        let mut pixels = vec![0u8; buf_len];
+        // SAFETY: `hdc` is a live screen DC, `hbm` is not selected into `hdc`,
+        // `pixels` holds `width * height * 4` bytes matching the 32-bit `bmiHeader`.
+        let scanlines = unsafe {
+            GetDIBits(
+                hdc,
+                hbm,
+                0,
+                height,
+                pixels.as_mut_ptr().cast(),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if scanlines == 0 {
+            return Err(CoreError::Icon(
+                "GetDIBits failed to copy icon pixels".to_string(),
+            ));
+        }
+        Ok(pixels)
+    }
+
+    let _com_guard = ComGuard::init_sta()?;
+
+    let path_w: Vec<u16> = source_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `SHFILEINFOW` is a plain Win32 C struct valid when zero-initialized.
+    let mut shfi: SHFILEINFOW = unsafe { zeroed() };
+    // SAFETY: `path_w` is NUL-terminated UTF-16 and `shfi` has exact `SHFILEINFOW` size.
+    let sh_ok = unsafe {
+        SHGetFileInfoW(
+            path_w.as_ptr(),
+            0,
+            &mut shfi,
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    let icon_guard = IconGuard(shfi.hIcon);
+    if sh_ok == 0 || icon_guard.0.is_null() {
+        return Err(CoreError::Icon(format!(
+            "SHGetFileInfoW returned no icon for {}",
+            source_path.display()
+        )));
+    }
+
+    // SAFETY: `ICONINFO` is a plain Win32 C struct valid when zero-initialized.
+    let mut icon_info: ICONINFO = unsafe { zeroed() };
+    // SAFETY: `icon_guard.0` is a valid HICON owned for the duration of this scope.
+    let info_ok = unsafe { GetIconInfo(icon_guard.0, &mut icon_info) };
+    let color_guard = BitmapGuard(icon_info.hbmColor);
+    let mask_guard = BitmapGuard(icon_info.hbmMask);
+    if info_ok == 0 {
+        return Err(CoreError::Icon(format!(
+            "GetIconInfo failed for {}",
+            source_path.display()
+        )));
+    }
+
+    let dc_guard = ScreenDcGuard::acquire()?;
+
+    if !color_guard.0.is_null() {
+        let (width, height) = query_bitmap_dimensions(color_guard.0)?;
+        let bgra = read_dib_bgra(dc_guard.0, color_guard.0, width, height)?;
+
+        let all_alpha_zero = bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0);
+        let mask_bgra = if all_alpha_zero && !mask_guard.0.is_null() {
+            match query_bitmap_dimensions(mask_guard.0) {
+                Ok((mw, mh)) if mw == width && mh == height => {
+                    read_dib_bgra(dc_guard.0, mask_guard.0, width, height).ok()
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        bgra_dib_to_rgba(&bgra, mask_bgra.as_deref(), width, height)
+    } else if !mask_guard.0.is_null() {
+        // Pure monochrome icon: `hbmMask` stores AND mask in top half and XOR bitmap in bottom half.
+        let (width, total_height) = query_bitmap_dimensions(mask_guard.0)?;
+        if total_height < 2 || total_height % 2 != 0 {
+            return Err(CoreError::Icon(
+                "monochrome icon mask has invalid height".to_string(),
+            ));
+        }
+        let height = total_height / 2;
+        let combined = read_dib_bgra(dc_guard.0, mask_guard.0, width, total_height)?;
+        let half_len = combined.len() / 2;
+        let (and_mask, xor_color) = combined.split_at(half_len);
+        bgra_dib_to_rgba(xor_color, Some(and_mask), width, height)
     } else {
-        let img = image::open(source_path)
-            .map_err(|err| CoreError::Icon(format!("failed to decode image icon: {err}")))?;
-        Ok(img.to_rgba8())
+        Err(CoreError::Icon(
+            "GetIconInfo returned neither color nor mask bitmap".to_string(),
+        ))
     }
 }
 
@@ -495,5 +833,87 @@ mod tests {
         assert!(evicted >= 1);
         let after = tight_cache.stats().expect("stats after");
         assert!(after.total_bytes <= stats.total_bytes / 2);
+    }
+
+    #[test]
+    fn decodes_ico_and_downscales_to_64px_png_cache() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ico_path = tmp.path().join("Sample.ico");
+        let src = RgbaImage::from_pixel(128, 128, image::Rgba([217, 119, 87, 255]));
+        DynamicImage::ImageRgba8(src)
+            .save_with_format(&ico_path, ImageFormat::Ico)
+            .expect("write test ico");
+
+        let cache = IconCache::new(IconCacheConfig::new(tmp.path().join("icons")))
+            .expect("init icon cache");
+
+        let cached_first = cache
+            .cache_icon_from_path(&ico_path)
+            .expect("cache 128px ico");
+        assert!(cached_first.is_file());
+
+        let decoded = image::open(&cached_first).expect("open cached png");
+        assert_eq!(decoded.width(), MAX_ICON_EDGE_PX);
+        assert_eq!(decoded.height(), MAX_ICON_EDGE_PX);
+        assert_eq!(
+            decoded.to_rgba8().get_pixel(32, 32),
+            &image::Rgba([217, 119, 87, 255])
+        );
+
+        let cached_second = cache.cache_icon_from_path(&ico_path).expect("ico cache hit");
+        assert_eq!(cached_first, cached_second);
+    }
+
+    #[test]
+    fn bgra_dib_to_rgba_preserves_alpha_and_swaps_channels() {
+        // 2x1 BGRA with real alpha values: [B, G, R, A] -> [R, G, B, A].
+        let bgra = [
+            87u8, 119, 217, 200, // pixel (0,0): R=217, G=119, B=87, A=200
+            10, 20, 30, 0, // pixel (1,0): transparent
+        ];
+        // Mask must be ignored when BGRA already carries non-zero alpha.
+        let mask = [255u8, 255, 255, 0, 0, 0, 0, 0];
+
+        let img = bgra_dib_to_rgba(&bgra, Some(&mask), 2, 1).expect("convert BGRA");
+        assert_eq!(img.get_pixel(0, 0), &image::Rgba([217, 119, 87, 200]));
+        assert_eq!(img.get_pixel(1, 0), &image::Rgba([30, 20, 10, 0]));
+    }
+
+    #[test]
+    fn bgra_dib_to_rgba_applies_mask_when_all_alpha_zero() {
+        // Legacy 24-bit Windows icon DIB: every alpha byte is 0.
+        let bgra = [
+            87u8, 119, 217, 0, // foreground (mask 0 -> opaque 255)
+            50, 60, 70, 0, // background (mask != 0 -> transparent 0)
+        ];
+        let mask = [
+            0u8, 0, 0, 0, // mask 0 => opaque
+            255, 255, 255, 0, // mask != 0 => transparent
+        ];
+
+        let img = bgra_dib_to_rgba(&bgra, Some(&mask), 2, 1).expect("convert masked BGRA");
+        assert_eq!(img.get_pixel(0, 0), &image::Rgba([217, 119, 87, 255]));
+        assert_eq!(img.get_pixel(1, 0), &image::Rgba([70, 60, 50, 0]));
+
+        // Without a mask, legacy all-zero-alpha icon falls back to opaque 255.
+        let opaque = bgra_dib_to_rgba(&bgra, None, 2, 1).expect("convert unmasked BGRA");
+        assert_eq!(opaque.get_pixel(0, 0), &image::Rgba([217, 119, 87, 255]));
+        assert_eq!(opaque.get_pixel(1, 0), &image::Rgba([70, 60, 50, 255]));
+    }
+
+    #[test]
+    fn bgra_dib_to_rgba_rejects_invalid_buffers() {
+        assert!(matches!(
+            bgra_dib_to_rgba(&[], None, 0, 1),
+            Err(CoreError::Icon(_))
+        ));
+        assert!(matches!(
+            bgra_dib_to_rgba(&[0u8; 4], None, 2, 1),
+            Err(CoreError::Icon(_))
+        ));
+        assert!(matches!(
+            bgra_dib_to_rgba(&[0u8; 8], Some(&[0u8; 4]), 2, 1),
+            Err(CoreError::Icon(_))
+        ));
     }
 }
