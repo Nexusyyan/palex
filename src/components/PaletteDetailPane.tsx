@@ -290,6 +290,12 @@ export function PaletteDetailPane({
   }
 
   if (resolvedDetail.kind === "rich_text") {
+    const canApplyCommand = Boolean(
+      item && item.actions?.some((action) => action.id === "apply"),
+    );
+    const canConfigure = Boolean(
+      item && item.actions?.some((action) => action.id === "open_settings"),
+    );
     return (
       <aside className="palex-preview-pane" aria-label={t("palette.detail.richTextTitle")}>
         <div className="palex-preview-header">
@@ -322,14 +328,44 @@ export function PaletteDetailPane({
         </div>
 
         <div className="palex-preview-actions">
-          <button
-            type="button"
-            className="palex-btn palex-btn--sm palex-btn--primary"
-            onClick={() => onCopyText(resolvedDetail.body, t("toast.copied"))}
-          >
-            <CopyIcon size={13} />
-            <span>{t("palette.actions.copy")}</span>
-          </button>
+          {canApplyCommand && item ? (
+            <>
+              <button
+                type="button"
+                className="palex-btn palex-btn--sm palex-btn--primary"
+                onClick={() => onExecuteAction(item, "apply")}
+              >
+                <span>{t("palette.detail.useCommand")}</span>
+              </button>
+              {canConfigure && (
+                <button
+                  type="button"
+                  className="palex-btn palex-btn--sm"
+                  onClick={() => onExecuteAction(item, "open_settings")}
+                >
+                  <span>{t("palette.detail.configure")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="palex-icon-btn"
+                aria-label={t("palette.actions.copy")}
+                title={t("palette.actions.copy")}
+                onClick={() => onExecuteAction(item, "copy")}
+              >
+                <CopyIcon size={14} />
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="palex-btn palex-btn--sm palex-btn--primary"
+              onClick={() => onCopyText(resolvedDetail.body, t("toast.copied"))}
+            >
+              <CopyIcon size={13} />
+              <span>{t("palette.actions.copy")}</span>
+            </button>
+          )}
         </div>
       </aside>
     );

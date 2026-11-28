@@ -48,6 +48,7 @@ pub enum PaletteTab {
     Apps,
     Clipboard,
     Pinned,
+    Commands,
 }
 
 /// Palette result item category matching `src/types/ipc.ts`.
@@ -164,6 +165,8 @@ pub struct PaletteSearchResponse {
     pub total_count: usize,
     pub indexed_app_count: usize,
     pub clipboard_count: usize,
+    #[serde(default)]
+    pub command_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -521,7 +524,7 @@ impl DesktopState {
                 match tab {
                     PaletteTab::All => engine.search(trimmed, SearchFilter::All, usize::MAX),
                     PaletteTab::Apps => engine.search(trimmed, SearchFilter::Apps, usize::MAX),
-                    PaletteTab::Clipboard | PaletteTab::Pinned => Vec::new(),
+                    PaletteTab::Clipboard | PaletteTab::Pinned | PaletteTab::Commands => Vec::new(),
                 }
             };
             (count, entries)
@@ -585,7 +588,7 @@ impl DesktopState {
                         PaletteTab::Clipboard | PaletteTab::Pinned => {
                             900_u32.saturating_sub(idx as u32)
                         }
-                        PaletteTab::Apps => 0,
+                        PaletteTab::Apps | PaletteTab::Commands => 0,
                     };
                     results.push(map_clip_entry(clip, score, Vec::new()));
                 } else if let Some((score, match_indices)) = score_clip_entry(trimmed, &clip) {
@@ -613,6 +616,7 @@ impl DesktopState {
             total_count,
             indexed_app_count,
             clipboard_count,
+            command_count: provider_batch.command_count,
             query_id: Some(provider_batch.query_id),
             active_scope: provider_batch.active_scope,
             pending_providers: provider_batch.pending_providers,

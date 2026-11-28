@@ -13,7 +13,8 @@
       "all": "All",
       "apps": "Apps",
       "clipboard": "Clipboard",
-      "pinned": "Pinned"
+      "pinned": "Pinned",
+      "commands": "Commands"
     },
     "categories": {
       "app": "App",
@@ -116,7 +117,93 @@
       "noOutput": "(no output)",
       "stop": "Stop",
       "copyOutput": "Copy Output",
-      "openInTerminal": "Terminal"
+      "openInTerminal": "Terminal",
+      "useCommand": "Use Command",
+      "configure": "Configure"
+    },
+    "shortcuts": {
+      "labels": {
+        "trigger": "Trigger",
+        "aliases": "Aliases",
+        "examples": "Examples"
+      },
+      "sources": {
+        "builtin": "Built-in",
+        "dev": "Dev Utils",
+        "system": "System",
+        "quicklink": "Quicklink",
+        "plugin": "Plugin"
+      },
+      "fileSearch": {
+        "title": "File Search",
+        "subtitle": "Type {trigger} <name> or file <name> to search local files",
+        "note": "Searches local files via Everything IPC (Windows) or Spotlight (macOS) with zero RAM index."
+      },
+      "translator": {
+        "title": "Translator",
+        "subtitle": "Type {trigger} <text> or fy <text> (supports ->ja, en:fr)",
+        "note": "Privacy-first prefix-only translation with 7-day local SQLite cache."
+      },
+      "shell": {
+        "title": "Quick Shell",
+        "subtitle": "Type {trigger} <command> or $ <command> and press Enter to run",
+        "note": "Runs on submit only with bounded inline streaming output and destructive command guards."
+      },
+      "ssh": {
+        "title": "SSH Hosts",
+        "subtitle": "Type ssh <host> to connect saved ~/.ssh/config hosts",
+        "note": "Lazily parses ~/.ssh/config and opens the selected host in your external terminal."
+      },
+      "smartEvalCurrency": {
+        "title": "Currency Converter",
+        "subtitle": "Try 3600 TRY, 100 AUD, $49.99, or 500 jpy for live FX rates",
+        "note": "Converts 36+ currencies offline-first with 12h live rate cache. Supports ISO-4217 codes, symbols, and common localized currency names."
+      },
+      "smartEvalTools": {
+        "title": "Units, Color, Radix & Time",
+        "subtitle": "Try 512 mb to gib, #cf4529, 0xff, now, or 48 * 12",
+        "note": "Instant offline unit conversions (data, length, weight, temp, CSS), color swatch previews, radix bases, and timestamps."
+      },
+      "devUuid": {
+        "title": "UUID Generator",
+        "subtitle": "Type uuid to generate random UUID v4 and time-ordered UUID v7",
+        "note": "100% offline UUID v4 and v7 generator. Press Enter to copy."
+      },
+      "devPassword": {
+        "title": "Password Generator",
+        "subtitle": "Type pw [length] for a concealed CSPRNG password (not saved to history)",
+        "note": "Generates a cryptographically secure password and copies it concealed so it never enters clipboard history."
+      },
+      "devBase64": {
+        "title": "Base64 Encode / Decode",
+        "subtitle": "Type b64 [text] (defaults to latest clipboard text when omitted)",
+        "note": "100% offline Base64 encoder and decoder. Automatically reads your latest clipboard text when no argument is given."
+      },
+      "devUrl": {
+        "title": "URL Encode / Decode",
+        "subtitle": "Type url [text] (defaults to latest clipboard text when omitted)",
+        "note": "100% offline percent-encoding utility. Automatically reads your latest clipboard text when no argument is given."
+      },
+      "devJwt": {
+        "title": "JWT Inspector (Offline)",
+        "subtitle": "Type jwt [token] to decode JWT header, payload, and exp offline",
+        "note": "Decodes JWT header, claims, and expiration completely offline without any network request."
+      },
+      "devSha256": {
+        "title": "SHA-256 Hash",
+        "subtitle": "Type sha256 [text] to compute SHA-256 hex digest offline",
+        "note": "Computes lowercase SHA-256 hex digests offline (falls back to latest clipboard text when omitted)."
+      },
+      "devJson": {
+        "title": "JSON Format & Minify",
+        "subtitle": "Type json [payload] to pretty-print or minify JSON offline",
+        "note": "Validates, pretty-prints, or minifies JSON offline (falls back to latest clipboard text when omitted)."
+      },
+      "systemActions": {
+        "title": "System Actions",
+        "subtitle": "Type lock, sleep, trash, dark, lan ip, or restart",
+        "note": "Built-in OS actions triggered by ambient keywords in the All tab (Empty Trash requires confirmation)."
+      }
     },
     "status": {
       "localReady": "Local ready",
@@ -131,6 +218,8 @@
     "emptyClipboardHint": "Copy text or an image on this device to see it appear here.",
     "emptyPinned": "No pinned clips yet",
     "emptyPinnedHint": "Press {{shortcut}} or click Pin on any clipboard item to keep it handy.",
+    "emptyCommands": "No extension commands enabled",
+    "emptyCommandsHint": "Enable built-in providers, quicklinks, or external plugins in Settings -> Extensions.",
     "hints": {
       "open": "Open",
       "copy": "Copy",

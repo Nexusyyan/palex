@@ -337,6 +337,18 @@ export async function subscribeTrayOpened(
   return () => {};
 }
 
+export async function subscribePaletteOpened(
+  handler: () => void,
+): Promise<() => void> {
+  if (isTauriRuntime()) {
+    const unlisten = await listen("palex://palette-opened", () => {
+      handler();
+    });
+    return unlisten;
+  }
+  return () => {};
+}
+
 export async function subscribeClipboardUpdated(
   handler: () => void,
 ): Promise<() => void> {

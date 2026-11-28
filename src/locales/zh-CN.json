@@ -13,7 +13,8 @@
       "all": "全部",
       "apps": "应用",
       "clipboard": "剪贴板",
-      "pinned": "已置顶"
+      "pinned": "已置顶",
+      "commands": "快捷指令"
     },
     "categories": {
       "app": "应用",
@@ -116,7 +117,93 @@
       "noOutput": "（无输出）",
       "stop": "停止",
       "copyOutput": "复制输出",
-      "openInTerminal": "外部终端"
+      "openInTerminal": "外部终端",
+      "useCommand": "使用此指令",
+      "configure": "配置"
+    },
+    "shortcuts": {
+      "labels": {
+        "trigger": "触发前缀",
+        "aliases": "可用别名",
+        "examples": "常用示例"
+      },
+      "sources": {
+        "builtin": "内置扩展",
+        "dev": "开发工具",
+        "system": "系统动作",
+        "quicklink": "网页直达",
+        "plugin": "外部插件"
+      },
+      "fileSearch": {
+        "title": "本地文件搜索",
+        "subtitle": "输入 {trigger} 关键词 或 file 关键词 搜索本地文件",
+        "note": "通过 Windows Everything IPC 或 macOS Spotlight 实时检索本地文件，零常驻内存索引。"
+      },
+      "translator": {
+        "title": "双模式翻译",
+        "subtitle": "输入 {trigger} 文本 或 fy 文本（支持 ->ja、en:fr 指定语种）",
+        "note": "隐私优先，仅在显式前缀下触发翻译，结果本地 SQLite 缓存 7 天。"
+      },
+      "shell": {
+        "title": "快捷终端",
+        "subtitle": "输入 {trigger} 命令 或 $ 命令 并按回车执行，支持流式输出",
+        "note": "仅在回车提交时运行，支持面板内流式输出与高危命令二次确认保护。"
+      },
+      "ssh": {
+        "title": "SSH 主机连接",
+        "subtitle": "输入 ssh 主机名 快速连接 ~/.ssh/config 中的服务器",
+        "note": "按需解析 ~/.ssh/config 主机列表，一键在外部终端建立连接或复制命令。"
+      },
+      "smartEvalCurrency": {
+        "title": "实时汇率换算",
+        "subtitle": "支持 3600 TRY、3600里拉、100澳币、$49.99、500 jpy",
+        "note": "内置 36+ 币种离线基准汇率与 12 小时实时缓存，支持 ISO 4217 标准代码、货币符号及常用中文名（如里拉/土耳其里拉、澳元/澳币、美元/美金、日元/日币等）。"
+      },
+      "smartEvalTools": {
+        "title": "单位、色板、进制与时间",
+        "subtitle": "支持 512 mb to gib、#cf4529、0xff、now、48 * 12",
+        "note": "纯离线即时单位换算（存储/长度/重量/温度/CSS）、色板预览、进制转换与时间戳。"
+      },
+      "devUuid": {
+        "title": "UUID 生成器",
+        "subtitle": "输入 uuid 离线生成随机 UUID v4 与时间有序 UUID v7",
+        "note": "纯离线生成 UUID v4 与时间有序 UUID v7，按回车直接复制。"
+      },
+      "devPassword": {
+        "title": "安全密码生成",
+        "subtitle": "输入 pw [长度] 生成强随机密码（复制时自动跳过剪贴板历史）",
+        "note": "使用系统 CSPRNG 生成强随机密码，复制时自动触发隐私抑制，绝不写入剪贴板历史。"
+      },
+      "devBase64": {
+        "title": "Base64 编解码",
+        "subtitle": "输入 b64 [文本] 离线编解码（留空自动读取最新剪贴板）",
+        "note": "纯离线 Base64 编码与解码，未输入参数时自动对最新一条剪贴板文本生效。"
+      },
+      "devUrl": {
+        "title": "URL 编解码",
+        "subtitle": "输入 url [文本] 离线 URL 编解码（留空自动读取最新剪贴板）",
+        "note": "纯离线 URL 百分号编解码，未输入参数时自动读取最新剪贴板文本。"
+      },
+      "devJwt": {
+        "title": "JWT 离线解析",
+        "subtitle": "输入 jwt [令牌] 离线查看 Header、Payload 与过期状态",
+        "note": "完全离线解析 JWT 头部、载荷与过期时间，绝不发起任何网络请求。"
+      },
+      "devSha256": {
+        "title": "SHA-256 哈希摘要",
+        "subtitle": "输入 sha256 [文本] 离线计算十六进制哈希值",
+        "note": "纯离线计算小写 SHA-256 摘要，留空自动对最新剪贴板文本计算。"
+      },
+      "devJson": {
+        "title": "JSON 格式化 / 压缩",
+        "subtitle": "输入 json [内容] 离线美化缩进或单行压缩 JSON",
+        "note": "纯离线校验、美化缩进或单行压缩 JSON，留空自动读取最新剪贴板文本。"
+      },
+      "systemActions": {
+        "title": "系统快捷动作",
+        "subtitle": "输入 lock、sleep、trash、dark、lan ip、restart",
+        "note": "在「全部」页输入关键词即可触发系统动作（清空回收站/废纸篓带二次确认）。"
+      }
     },
     "status": {
       "localReady": "本地就绪",
@@ -131,6 +218,8 @@
     "emptyClipboardHint": "复制任意文本或图片后，记录会自动显示在这里。",
     "emptyPinned": "暂无已置顶记录",
     "emptyPinnedHint": "按 {{shortcut}} 或点击剪贴板条目上的置顶按钮即可固定常用内容。",
+    "emptyCommands": "暂无已启用的快捷指令",
+    "emptyCommandsHint": "可在「设置 → 扩展与插件」中启用内置扩展、网页快捷搜索或外部插件。",
     "hints": {
       "open": "打开",
       "copy": "复制",

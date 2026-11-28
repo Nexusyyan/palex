@@ -760,4 +760,49 @@ describe("Tauri runtime integration", () => {
     await user.click(screen.getByRole("button", { name: "Quit Palex" }));
     expect(invokeMock).toHaveBeenCalledWith("quit_app", {});
   });
+
+  it("hides the palette window on global Escape even when search input is blurred and refocuses on palex://palette-opened", async () => {
+    setTauriRuntime(true);
+    window.history.replaceState(null, "", "/");
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings") {
+        return makeDefaultTauriSettings();
+      }
+      if (cmd === "get_sync_status") {
+        return makeDefaultTauriSyncStatus();
+      }
+      if (cmd === "search_palette") {
+        return {
+          items: [],
+          totalCount: 0,
+          indexedAppCount: 2,
+          clipboardCount: 0,
+          commandCount: 15,
+        };
+      }
+      return undefined;
+    });
+
+    render(<App />);
+    const input = (await screen.findByRole("combobox")) as HTMLInputElement;
+
+    // Blur focus away from the search input (simulating click on empty state or drag region).
+    input.blur();
+    expect(document.activeElement).not.toBe(input);
+
+    // Pressing Escape on window must still hide the palette without requiring clicking the input first.
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("hide_palette_window", {});
+    });
+
+    // Backend palex://palette-opened event restores focus directly to the search input.
+    const openedHandler = listenHandlers.get("palex://palette-opened");
+    expect(openedHandler).toBeDefined();
+    act(() => {
+      openedHandler?.({ payload: null });
+    });
+    expect(document.activeElement).toBe(input);
+  });
 });

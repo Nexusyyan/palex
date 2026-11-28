@@ -133,6 +133,75 @@ pub fn normalize_currency_code(raw: &str) -> Option<&'static str> {
         "\u{00A5}" => return Some("JPY"),
         "\u{20A9}" => return Some("KRW"),
         "\u{20B9}" => return Some("INR"),
+        "\u{20BA}" => return Some("TRY"),
+        "\u{20BD}" => return Some("RUB"),
+        "\u{0E3F}" => return Some("THB"),
+        "\u{20B1}" => return Some("PHP"),
+        "\u{20AA}" => return Some("ILS"),
+        "\u{20AB}" => return Some("VND"),
+        // Common Simplified Chinese currency names for all 36 baseline currencies (pure 7-bit ASCII escapes).
+        "\u{7F8E}\u{5143}" | "\u{7F8E}\u{91D1}" | "\u{7F8E}\u{5200}" => return Some("USD"),
+        "\u{4EBA}\u{6C11}\u{5E01}" | "\u{5143}" | "\u{5757}" => return Some("CNY"),
+        "\u{6B27}\u{5143}" | "\u{6B27}\u{5E01}" => return Some("EUR"),
+        "\u{82F1}\u{9551}" | "\u{9551}" => return Some("GBP"),
+        "\u{65E5}\u{5143}" | "\u{65E5}\u{5E01}" | "\u{65E5}\u{5706}" => return Some("JPY"),
+        "\u{6E2F}\u{5E01}" | "\u{6E2F}\u{5143}" => return Some("HKD"),
+        "\u{53F0}\u{5E01}" | "\u{65B0}\u{53F0}\u{5E01}" => return Some("TWD"),
+        "\u{97E9}\u{5143}" | "\u{97E9}\u{5E01}" => return Some("KRW"),
+        "\u{6FB3}\u{5143}" | "\u{6FB3}\u{5E01}" | "\u{6FB3}\u{5927}\u{5229}\u{4E9A}\u{5143}" => {
+            return Some("AUD");
+        }
+        "\u{52A0}\u{5143}" | "\u{52A0}\u{5E01}" | "\u{52A0}\u{62FF}\u{5927}\u{5143}" => {
+            return Some("CAD");
+        }
+        "\u{65B0}\u{5143}"
+        | "\u{65B0}\u{5E01}"
+        | "\u{65B0}\u{52A0}\u{5761}\u{5143}"
+        | "\u{5761}\u{5E01}" => return Some("SGD"),
+        "\u{745E}\u{90CE}" | "\u{745E}\u{58EB}\u{6CD5}\u{90CE}" | "\u{6CD5}\u{90CE}" => {
+            return Some("CHF");
+        }
+        "\u{7EBD}\u{5143}" | "\u{7EBD}\u{5E01}" | "\u{65B0}\u{897F}\u{5170}\u{5143}" => {
+            return Some("NZD");
+        }
+        "\u{745E}\u{5178}\u{514B}\u{6717}" => return Some("SEK"),
+        "\u{632A}\u{5A01}\u{514B}\u{6717}" => return Some("NOK"),
+        "\u{4E39}\u{9EA6}\u{514B}\u{6717}" => return Some("DKK"),
+        "\u{5362}\u{6BD4}" | "\u{5370}\u{5EA6}\u{5362}\u{6BD4}" => return Some("INR"),
+        "\u{9A6C}\u{5E01}"
+        | "\u{6797}\u{5409}\u{7279}"
+        | "\u{4EE4}\u{5409}"
+        | "\u{9A6C}\u{6765}\u{897F}\u{4E9A}\u{6797}\u{5409}\u{7279}" => return Some("MYR"),
+        "\u{6CF0}\u{94E2}" | "\u{94E2}" => return Some("THB"),
+        "\u{8D8A}\u{5357}\u{76FE}" => return Some("VND"),
+        "\u{5370}\u{5C3C}\u{76FE}" | "\u{5370}\u{5C3C}\u{5362}\u{6BD4}" => return Some("IDR"),
+        "\u{83F2}\u{5F8B}\u{5BBE}\u{6BD4}\u{7D22}" | "\u{83F2}\u{6BD4}\u{7D22}" => {
+            return Some("PHP");
+        }
+        "\u{96F7}\u{4E9A}\u{5C14}" | "\u{5DF4}\u{897F}\u{96F7}\u{4E9A}\u{5C14}" => {
+            return Some("BRL");
+        }
+        "\u{58A8}\u{897F}\u{54E5}\u{6BD4}\u{7D22}" => return Some("MXN"),
+        "\u{5170}\u{7279}" | "\u{5357}\u{975E}\u{5170}\u{7279}" => return Some("ZAR"),
+        "\u{91CC}\u{62C9}" | "\u{571F}\u{8033}\u{5176}\u{91CC}\u{62C9}" => return Some("TRY"),
+        "\u{5179}\u{7F57}\u{63D0}" | "\u{6CE2}\u{5170}\u{5179}\u{7F57}\u{63D0}" => {
+            return Some("PLN");
+        }
+        "\u{6377}\u{514B}\u{514B}\u{6717}" => return Some("CZK"),
+        "\u{798F}\u{6797}" | "\u{5308}\u{7259}\u{5229}\u{798F}\u{6797}" => return Some("HUF"),
+        "\u{8C22}\u{514B}\u{5C14}"
+        | "\u{4EE5}\u{8272}\u{5217}\u{8C22}\u{514B}\u{5C14}"
+        | "\u{4EE5}\u{8272}\u{5217}\u{65B0}\u{8C22}\u{514B}\u{5C14}" => return Some("ILS"),
+        "\u{8FEA}\u{62C9}\u{59C6}" | "\u{963F}\u{8054}\u{914B}\u{8FEA}\u{62C9}\u{59C6}" => {
+            return Some("AED");
+        }
+        "\u{91CC}\u{4E9A}\u{5C14}" | "\u{6C99}\u{7279}\u{91CC}\u{4E9A}\u{5C14}" => {
+            return Some("SAR");
+        }
+        "\u{5362}\u{5E03}" | "\u{4FC4}\u{7F57}\u{65AF}\u{5362}\u{5E03}" => return Some("RUB"),
+        "\u{963F}\u{6839}\u{5EF7}\u{6BD4}\u{7D22}" => return Some("ARS"),
+        "\u{667A}\u{5229}\u{6BD4}\u{7D22}" => return Some("CLP"),
+        "\u{54E5}\u{4F26}\u{6BD4}\u{4E9A}\u{6BD4}\u{7D22}" => return Some("COP"),
         _ => {}
     }
 
@@ -154,13 +223,13 @@ pub fn normalize_currency_code(raw: &str) -> Option<&'static str> {
         "SEK" => Some("SEK"),
         "NOK" => Some("NOK"),
         "DKK" => Some("DKK"),
-        "INR" => Some("INR"),
+        "INR" | "RUPEE" | "RUPEES" => Some("INR"),
         "MYR" => Some("MYR"),
-        "THB" => Some("THB"),
+        "THB" | "BAHT" => Some("THB"),
         "VND" => Some("VND"),
         "IDR" => Some("IDR"),
         "PHP" => Some("PHP"),
-        "BRL" => Some("BRL"),
+        "BRL" | "R$" => Some("BRL"),
         "MXN" => Some("MXN"),
         "ZAR" => Some("ZAR"),
         "TRY" => Some("TRY"),
@@ -170,7 +239,7 @@ pub fn normalize_currency_code(raw: &str) -> Option<&'static str> {
         "ILS" => Some("ILS"),
         "AED" => Some("AED"),
         "SAR" => Some("SAR"),
-        "RUB" => Some("RUB"),
+        "RUB" | "RUBLE" | "RUBLES" => Some("RUB"),
         "ARS" => Some("ARS"),
         "CLP" => Some("CLP"),
         "COP" => Some("COP"),
@@ -247,7 +316,7 @@ fn resolve_target_after(
 fn is_conversion_sep(token: &str) -> bool {
     matches!(
         token.to_ascii_lowercase().as_str(),
-        "to" | "in" | "as" | "->" | "=" | "=>"
+        "to" | "in" | "as" | "->" | "=" | "=>" | "\u{8F6C}" | "\u{6362}" | "\u{5151}"
     )
 }
 
@@ -293,8 +362,9 @@ fn tokenize_currency_input(input: &str) -> Vec<String> {
 
 fn split_prefixed_symbol(token: &str) -> Option<(&str, &str)> {
     for prefix in [
-        "US$", "HK$", "NT$", "AU$", "CA$", "SG$", "NZ$", "A$", "C$", "S$", "$", "\u{20AC}",
-        "\u{00A3}", "\u{00A5}", "\u{20A9}", "\u{20B9}",
+        "US$", "HK$", "NT$", "AU$", "CA$", "SG$", "NZ$", "A$", "C$", "S$", "R$", "$",
+        "\u{20AC}", "\u{00A3}", "\u{00A5}", "\u{20A9}", "\u{20B9}", "\u{20BA}", "\u{20BD}",
+        "\u{0E3F}", "\u{20B1}", "\u{20AA}", "\u{20AB}",
     ] {
         if let Some(head) = token.get(..prefix.len())
             && head.eq_ignore_ascii_case(prefix)
@@ -318,7 +388,8 @@ fn push_split_num_alpha(token: &str, out: &mut Vec<String>) {
         out.push(token.to_string());
         return;
     }
-    // Split attached trailing alpha currency code like "100usd" or "49.99eur".
+    // Split attached trailing currency code, symbol, or localized name
+    // such as "100usd", "3600\u{20BA}", "3600\u{91CC}\u{62C9}", or "100\u{6FB3}\u{5E01}\u{8F6C}\u{4EBA}\u{6C11}\u{5E01}".
     let bytes = token.as_bytes();
     let mut num_end = 0usize;
     let mut saw_digit = false;
@@ -337,13 +408,42 @@ fn push_split_num_alpha(token: &str, out: &mut Vec<String>) {
     if saw_digit && num_end < token.len() {
         let num_part = &token[..num_end];
         let rest_part = &token[num_end..];
-        if rest_part.chars().all(|c| c.is_ascii_alphabetic()) {
+        if rest_part.chars().all(|c| c.is_ascii_alphabetic())
+            || normalize_currency_code(rest_part).is_some()
+        {
             out.push(num_part.to_string());
             out.push(rest_part.to_string());
             return;
         }
+        if let Some((from_part, sep, to_part)) = split_inline_localized_conversion(rest_part) {
+            out.push(num_part.to_string());
+            out.push(from_part.to_string());
+            out.push(sep.to_string());
+            out.push(to_part.to_string());
+            return;
+        }
+    }
+    if let Some((from_part, sep, to_part)) = split_inline_localized_conversion(token) {
+        out.push(from_part.to_string());
+        out.push(sep.to_string());
+        out.push(to_part.to_string());
+        return;
     }
     out.push(token.to_string());
+}
+
+fn split_inline_localized_conversion(segment: &str) -> Option<(&str, &str, &str)> {
+    for sep in ["\u{8F6C}", "\u{6362}", "\u{5151}"] {
+        if let Some((left, right)) = segment.split_once(sep)
+            && !left.is_empty()
+            && !right.is_empty()
+            && normalize_currency_code(left).is_some()
+            && normalize_currency_code(right).is_some()
+        {
+            return Some((left, sep, right));
+        }
+    }
+    None
 }
 
 /// Converts `query` using a USD-based rate table, returning `(converted_amount, unit_rate)`.
@@ -676,6 +776,104 @@ mod tests {
         );
         assert_eq!(parse_currency_query("100", "CNY"), None);
         assert_eq!(parse_currency_query("hello world", "CNY"), None);
+    }
+
+    #[test]
+    fn parses_turkish_lira_and_localized_currency_aliases() {
+        let expected_try = Some(CurrencyQuery {
+            amount: 3600.0,
+            from: "TRY".to_string(),
+            to: "CNY".to_string(),
+        });
+        assert_eq!(parse_currency_query("3600 TRY", "CNY"), expected_try);
+        assert_eq!(parse_currency_query("\u{20BA}3600", "CNY"), expected_try);
+        assert_eq!(parse_currency_query("3600\u{20BA}", "CNY"), expected_try);
+        assert_eq!(
+            parse_currency_query("3600\u{91CC}\u{62C9}", "CNY"),
+            expected_try
+        );
+        assert_eq!(
+            parse_currency_query("3600 \u{571F}\u{8033}\u{5176}\u{91CC}\u{62C9}", "CNY"),
+            expected_try
+        );
+        assert_eq!(
+            parse_currency_query(
+                "3600 \u{91CC}\u{62C9} \u{8F6C} \u{4EBA}\u{6C11}\u{5E01}",
+                "USD"
+            ),
+            expected_try
+        );
+        assert_eq!(
+            parse_currency_query(
+                "3600\u{91CC}\u{62C9}\u{8F6C}\u{4EBA}\u{6C11}\u{5E01}",
+                "USD"
+            ),
+            expected_try
+        );
+        // Non-standard country codes (e.g. TUR) must not masquerade as ISO-4217 currency codes.
+        assert_eq!(parse_currency_query("3600 TUR", "CNY"), None);
+        assert_eq!(parse_currency_query("3600 TL", "CNY"), None);
+
+        // Verify common Simplified Chinese currency names across major & regional currencies.
+        let localized_cases: &[(&str, &str)] = &[
+            ("100\u{7F8E}\u{5143}", "USD"),
+            ("100\u{6B27}\u{5143}", "EUR"),
+            ("100\u{82F1}\u{9551}", "GBP"),
+            ("500\u{65E5}\u{5143}", "JPY"),
+            ("500\u{65E5}\u{5E01}", "JPY"),
+            ("100\u{6E2F}\u{5E01}", "HKD"),
+            ("100\u{53F0}\u{5E01}", "TWD"),
+            ("1000\u{97E9}\u{5E01}", "KRW"),
+            ("100\u{6FB3}\u{5143}", "AUD"),
+            ("100\u{6FB3}\u{5E01}", "AUD"),
+            ("100\u{52A0}\u{5E01}", "CAD"),
+            ("100\u{65B0}\u{5E01}", "SGD"),
+            ("100\u{745E}\u{90CE}", "CHF"),
+            ("100\u{7EBD}\u{5E01}", "NZD"),
+            ("100\u{745E}\u{5178}\u{514B}\u{6717}", "SEK"),
+            ("100\u{632A}\u{5A01}\u{514B}\u{6717}", "NOK"),
+            ("100\u{4E39}\u{9EA6}\u{514B}\u{6717}", "DKK"),
+            ("100\u{5370}\u{5EA6}\u{5362}\u{6BD4}", "INR"),
+            ("100\u{9A6C}\u{5E01}", "MYR"),
+            ("100\u{6797}\u{5409}\u{7279}", "MYR"),
+            ("100\u{6CF0}\u{94E2}", "THB"),
+            ("10000\u{8D8A}\u{5357}\u{76FE}", "VND"),
+            ("10000\u{5370}\u{5C3C}\u{76FE}", "IDR"),
+            ("100\u{83F2}\u{5F8B}\u{5BBE}\u{6BD4}\u{7D22}", "PHP"),
+            ("100\u{5DF4}\u{897F}\u{96F7}\u{4E9A}\u{5C14}", "BRL"),
+            ("100\u{58A8}\u{897F}\u{54E5}\u{6BD4}\u{7D22}", "MXN"),
+            ("100\u{5357}\u{975E}\u{5170}\u{7279}", "ZAR"),
+            ("100\u{6CE2}\u{5170}\u{5179}\u{7F57}\u{63D0}", "PLN"),
+            ("100\u{6377}\u{514B}\u{514B}\u{6717}", "CZK"),
+            ("100\u{5308}\u{7259}\u{5229}\u{798F}\u{6797}", "HUF"),
+            ("100\u{8C22}\u{514B}\u{5C14}", "ILS"),
+            ("100\u{8FEA}\u{62C9}\u{59C6}", "AED"),
+            ("100\u{6C99}\u{7279}\u{91CC}\u{4E9A}\u{5C14}", "SAR"),
+            ("100\u{5362}\u{5E03}", "RUB"),
+            ("100\u{963F}\u{6839}\u{5EF7}\u{6BD4}\u{7D22}", "ARS"),
+            ("100\u{667A}\u{5229}\u{6BD4}\u{7D22}", "CLP"),
+            ("100\u{54E5}\u{4F26}\u{6BD4}\u{4E9A}\u{6BD4}\u{7D22}", "COP"),
+        ];
+        for (input, expected_from) in localized_cases {
+            let parsed = parse_currency_query(input, "CNY")
+                .unwrap_or_else(|| panic!("expected localized currency query to parse: {input}"));
+            assert_eq!(parsed.from, *expected_from, "wrong currency for {input}");
+            assert_eq!(parsed.to, "CNY");
+        }
+        assert_eq!(
+            parse_currency_query("100\u{6FB3}\u{5E01}\u{8F6C}\u{4EBA}\u{6C11}\u{5E01}", "USD"),
+            Some(CurrencyQuery {
+                amount: 100.0,
+                from: "AUD".to_string(),
+                to: "CNY".to_string(),
+            })
+        );
+
+        let q = parse_currency_query("3600\u{91CC}\u{62C9}", "CNY").expect("parse 3600 lira");
+        let conv = evaluate_conversion(&q, None).expect("convert TRY baseline");
+        assert_eq!(conv.query.from, "TRY");
+        assert_eq!(conv.query.to, "CNY");
+        assert!(conv.converted > 500.0);
     }
 
     #[test]

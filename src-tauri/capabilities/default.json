@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default desktop capabilities for Palex palette and lazy settings windows",
-  "windows": ["palette", "settings"],
+  "description": "Default desktop capabilities for Palex palette, settings, and tray popover windows",
+  "windows": ["palette", "settings", "tray-popup"],
   "permissions": [
     "core:default",
     "core:event:default",
