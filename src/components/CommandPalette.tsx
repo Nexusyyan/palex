@@ -16,6 +16,7 @@ import {
   resolveIconSrc,
   searchPalette,
   subscribeClipboardUpdated,
+  subscribePaletteOpened,
   subscribeSearchPatch,
   subscribeTaskStream,
   togglePinClip,
@@ -69,8 +70,32 @@ import {
 } from "./Icons";
 import { PaletteDetailPane } from "./PaletteDetailPane";
 
-const TABS: readonly PaletteTab[] = ["all", "apps", "clipboard", "pinned"];
+const TABS: readonly PaletteTab[] = ["all", "apps", "clipboard", "pinned", "commands"];
 const MAX_STREAM_BUFFER_CHARS = 65_536;
+
+interface ShortcutItemPayload {
+  shortcutKey?: string | null;
+  trigger?: string;
+  aliases?: string[];
+  examples?: string[];
+  replaceQuery?: string | null;
+  triggerCopy?: string;
+  sourceKind?: "builtin" | "dev" | "system" | "quicklink" | "plugin";
+}
+
+function readShortcutPayload(item: PaletteResultItem): ShortcutItemPayload | null {
+  if (
+    item.providerId !== "builtin.shortcuts" &&
+    item.providerId !== "shortcuts" &&
+    !item.id.startsWith("shortcut:")
+  ) {
+    return null;
+  }
+  if (!item.payload || typeof item.payload !== "object") {
+    return null;
+  }
+  return item.payload as ShortcutItemPayload;
+}
 
 const COMMAND_LOCALE_KEY: Record<string, string> = {
   "cmd:settings": "palette.commands.settings",
@@ -261,6 +286,7 @@ export function CommandPalette({
   const [indexedAppCount, setIndexedAppCount] = useState(0);
   const [clipboardCount, setClipboardCount] = useState(0);
   const [globalPinnedCount, setGlobalPinnedCount] = useState<number | null>(null);
+  const [commandCount, setCommandCount] = useState<number | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -308,6 +334,11 @@ export function CommandPalette({
         setItems(res.items);
         setIndexedAppCount(res.indexedAppCount);
         setClipboardCount(res.clipboardCount);
+        if (typeof res.commandCount === "number") {
+          setCommandCount(res.commandCount);
+        } else if (tab === "commands" && query.trim().length === 0) {
+          setCommandCount(res.items.length);
+        }
         const isUnfilteredClipQuery =
           query.trim().length === 0 && !lockedScope && !res.activeScope;
         if (
@@ -458,7 +489,26 @@ export function CommandPalette({
       inputRef.current?.focus();
     };
     window.addEventListener("focus", handleWindowFocus);
-    return () => window.removeEventListener("focus", handleWindowFocus);
+
+    let mounted = true;
+    let unlistenOpened: (() => void) | null = null;
+    void subscribePaletteOpened(() => {
+      if (mounted) {
+        inputRef.current?.focus();
+      }
+    }).then((fn) => {
+      if (mounted) {
+        unlistenOpened = fn;
+      } else {
+        fn();
+      }
+    });
+
+    return () => {
+      mounted = false;
+      window.removeEventListener("focus", handleWindowFocus);
+      if (unlistenOpened) unlistenOpened();
+    };
   }, []);
 
   useEffect(() => {
@@ -556,7 +606,9 @@ export function CommandPalette({
         setPendingConfirm(null);
 
         if (typeof res.replaceQuery === "string" && res.replaceQuery.length > 0) {
+          setTab("all");
           setLockedScope(null);
+          setResponseScope(null);
           const detected = detectPrefixScope(
             res.replaceQuery,
             normalizedExt,
@@ -698,7 +750,8 @@ export function CommandPalette({
           query.trim().length > 0 ||
           lockedScope !== null ||
           responseScope !== null ||
-          tab === "apps"
+          tab === "apps" ||
+          tab === "commands"
         ) {
           setGlobalPinnedCount((prev) =>
             prev === null ? null : Math.max(0, prev + (res.pinned ? 1 : -1)),
@@ -730,7 +783,8 @@ export function CommandPalette({
             (query.trim().length > 0 ||
               lockedScope !== null ||
               responseScope !== null ||
-              tab === "apps")
+              tab === "apps" ||
+              tab === "commands")
           ) {
             setGlobalPinnedCount((prev) =>
               prev === null ? null : Math.max(0, prev - 1),
@@ -763,34 +817,55 @@ export function CommandPalette({
     [handleExecute, items],
   );
 
-  useEffect(() => {
-    const onGlobalKeyDown = (event: globalThis.KeyboardEvent) => {
-      const mod = (event.metaKey || event.ctrlKey) && !event.altKey;
-      if (mod && event.key === ",") {
-        event.preventDefault();
-        onOpenSettings();
+  const windowKeyDownRef = useRef<(event: globalThis.KeyboardEvent) => void>(() => {});
+
+  windowKeyDownRef.current = (event: globalThis.KeyboardEvent) => {
+    if (event.defaultPrevented) {
+      return;
+    }
+    const mod = (event.metaKey || event.ctrlKey) && !event.altKey;
+    const activeEl = document.activeElement;
+
+    if (mod && event.key === ",") {
+      event.preventDefault();
+      onOpenSettings();
+      return;
+    }
+
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (pendingConfirm) {
+        setPendingConfirm(null);
+        inputRef.current?.focus();
         return;
       }
-
-      if (
-        event.key === "/" &&
-        document.activeElement !== inputRef.current &&
-        !(document.activeElement instanceof HTMLInputElement) &&
-        !(document.activeElement instanceof HTMLTextAreaElement)
-      ) {
-        event.preventDefault();
+      if (activeDetail) {
+        setActiveDetail(null);
+        activeTaskIdRef.current = null;
         inputRef.current?.focus();
+        return;
       }
-    };
-
-    window.addEventListener("keydown", onGlobalKeyDown);
-    return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, [onOpenSettings]);
-
-  const handlePaletteKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const mod = (event.metaKey || event.ctrlKey) && !event.altKey;
+      if (query.length > 0) {
+        setQuery("");
+        setSelectedIndex(0);
+        inputRef.current?.focus();
+      } else if (lockedScope) {
+        setLockedScope(null);
+        setResponseScope(null);
+        setSelectedIndex(0);
+        inputRef.current?.focus();
+      } else if (isTauriRuntime()) {
+        void hidePaletteWindow();
+      } else {
+        onNotify(t("toast.paletteHidden"));
+      }
+      return;
+    }
 
     if (event.key === "ArrowDown") {
+      if (activeEl instanceof HTMLSelectElement || activeEl instanceof HTMLTextAreaElement) {
+        return;
+      }
       event.preventDefault();
       if (items.length > 0) {
         setPendingConfirm(null);
@@ -800,6 +875,9 @@ export function CommandPalette({
     }
 
     if (event.key === "ArrowUp") {
+      if (activeEl instanceof HTMLSelectElement || activeEl instanceof HTMLTextAreaElement) {
+        return;
+      }
       event.preventDefault();
       if (items.length > 0) {
         setPendingConfirm(null);
@@ -809,6 +887,9 @@ export function CommandPalette({
     }
 
     if (event.key === "Enter") {
+      if (activeEl instanceof HTMLButtonElement || activeEl instanceof HTMLAnchorElement) {
+        return;
+      }
       if (pendingConfirm) {
         event.preventDefault();
         void handleExecute(
@@ -847,11 +928,14 @@ export function CommandPalette({
       const input = inputRef.current;
       const hasInputSelection =
         input &&
-        document.activeElement === input &&
+        activeEl === input &&
         input.selectionStart !== null &&
         input.selectionEnd !== null &&
         input.selectionStart !== input.selectionEnd;
-      if (!hasInputSelection) {
+      const hasDocumentSelection =
+        typeof window.getSelection === "function" &&
+        Boolean(window.getSelection()?.toString());
+      if (!hasInputSelection && !hasDocumentSelection) {
         event.preventDefault();
         const copyAction = selectedItem.actions?.find(
           (a) => a.id === "copy_path" || a.id === "copy" || a.id.startsWith("copy_"),
@@ -873,31 +957,35 @@ export function CommandPalette({
       return;
     }
 
-    if (event.key === "Escape") {
+    if (
+      event.key === "/" &&
+      activeEl !== inputRef.current &&
+      !(activeEl instanceof HTMLInputElement) &&
+      !(activeEl instanceof HTMLTextAreaElement)
+    ) {
       event.preventDefault();
-      if (pendingConfirm) {
-        setPendingConfirm(null);
-        return;
-      }
-      if (activeDetail) {
-        setActiveDetail(null);
-        activeTaskIdRef.current = null;
-        return;
-      }
-      if (query.length > 0) {
-        setQuery("");
-        setSelectedIndex(0);
-      } else if (lockedScope) {
-        setLockedScope(null);
-        setResponseScope(null);
-        setSelectedIndex(0);
-      } else if (isTauriRuntime()) {
-        void hidePaletteWindow();
-      } else {
-        onNotify(t("toast.paletteHidden"));
-      }
+      inputRef.current?.focus();
+      return;
+    }
+
+    if (
+      event.key.length === 1 &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      (!activeEl || activeEl === document.body || activeEl === document.documentElement)
+    ) {
+      inputRef.current?.focus();
     }
   };
+
+  useEffect(() => {
+    const onWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+      windowKeyDownRef.current(event);
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, []);
 
   const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Backspace" && query.length === 0 && lockedScope) {
@@ -927,6 +1015,13 @@ export function CommandPalette({
       const base = COMMAND_LOCALE_KEY[item.commandId];
       if (base) return t(`${base}.title`);
     }
+    const shortcut = readShortcutPayload(item);
+    if (shortcut?.shortcutKey) {
+      const localized = t(`palette.shortcuts.${shortcut.shortcutKey}.title`);
+      if (localized !== `palette.shortcuts.${shortcut.shortcutKey}.title`) {
+        return localized;
+      }
+    }
     return item.title;
   };
 
@@ -934,6 +1029,14 @@ export function CommandPalette({
     if (item.category === "command" && item.commandId) {
       const base = COMMAND_LOCALE_KEY[item.commandId];
       if (base) return t(`${base}.subtitle`);
+    }
+    const shortcut = readShortcutPayload(item);
+    if (shortcut?.shortcutKey) {
+      const key = `palette.shortcuts.${shortcut.shortcutKey}.subtitle`;
+      const localized = t(key, { trigger: shortcut.trigger ?? "" });
+      if (localized !== key) {
+        return localized;
+      }
     }
     if (item.category === "calculator" && !item.providerId) {
       return `${item.subtitle} - ${t("palette.calculator.copyHint")}`;
@@ -1075,6 +1178,15 @@ export function CommandPalette({
   };
 
   const renderCategoryTag = (item: PaletteResultItem) => {
+    const shortcut = readShortcutPayload(item);
+    if (shortcut?.sourceKind) {
+      const tone = item.badge?.tone ?? "sand";
+      return (
+        <span className={`palex-tag palex-tag--${tone}`}>
+          {t(`palette.shortcuts.sources.${shortcut.sourceKind}`)}
+        </span>
+      );
+    }
     if (item.badge) {
       return (
         <span className={`palex-tag palex-tag--${item.badge.tone}`}>
@@ -1154,6 +1266,18 @@ export function CommandPalette({
       );
     }
 
+    if (tab === "commands") {
+      return (
+        <div className="palex-state-box" role="status">
+          <span className="palex-state-icon palex-tile--lilac">
+            <PuzzleIcon size={18} />
+          </span>
+          <p className="palex-state-title">{t("palette.emptyCommands")}</p>
+          <p className="palex-state-desc">{t("palette.emptyCommandsHint")}</p>
+        </div>
+      );
+    }
+
     return (
       <div className="palex-state-box" role="status">
         <span className="palex-state-icon palex-tile--teal">
@@ -1170,6 +1294,9 @@ export function CommandPalette({
     if (tabId === "clipboard") return clipboardCount;
     if (tabId === "pinned") {
       return globalPinnedCount;
+    }
+    if (tabId === "commands") {
+      return commandCount;
     }
     return null;
   };
@@ -1221,11 +1348,75 @@ export function CommandPalette({
   const syncBtnModifier = isLanListening ? "listening" : syncStatus.state;
   const secondaryAction = selectedItem?.actions?.find((a) => !a.isDefault) ?? null;
 
+  const selectedItemForDetail = useMemo(() => {
+    if (!selectedItem) return null;
+    const shortcut = readShortcutPayload(selectedItem);
+    if (!shortcut || selectedItem.preview?.kind !== "rich_text") {
+      return selectedItem;
+    }
+    const localizedTitle = shortcut.shortcutKey
+      ? t(`palette.shortcuts.${shortcut.shortcutKey}.title`)
+      : selectedItem.title;
+    const localizedSubtitle = shortcut.shortcutKey
+      ? t(`palette.shortcuts.${shortcut.shortcutKey}.subtitle`, {
+          trigger: shortcut.trigger ?? "",
+        })
+      : selectedItem.subtitle;
+    const sourceBadgeLabel = shortcut.sourceKind
+      ? t(`palette.shortcuts.sources.${shortcut.sourceKind}`)
+      : null;
+    const localizedNoteKey = shortcut.shortcutKey
+      ? `palette.shortcuts.${shortcut.shortcutKey}.note`
+      : null;
+    const localizedNote = localizedNoteKey ? t(localizedNoteKey) : null;
+    const hasLocalizedNote = Boolean(
+      localizedNoteKey && localizedNote && localizedNote !== localizedNoteKey,
+    );
+
+    let localizedBody = selectedItem.preview.body;
+    if (shortcut.trigger && hasLocalizedNote) {
+      const lines: string[] = [
+        `${t("palette.shortcuts.labels.trigger")}: ${shortcut.trigger}`,
+      ];
+      if (shortcut.aliases && shortcut.aliases.length > 0) {
+        lines.push(
+          `${t("palette.shortcuts.labels.aliases")}: ${shortcut.aliases.join(", ")}`,
+        );
+      }
+      if (shortcut.examples && shortcut.examples.length > 0) {
+        lines.push("", `${t("palette.shortcuts.labels.examples")}:`);
+        for (const example of shortcut.examples) {
+          lines.push(`  ${example}`);
+        }
+      }
+      lines.push("", localizedNote!);
+      localizedBody = lines.join("\n");
+    }
+
+    return {
+      ...selectedItem,
+      preview: {
+        ...selectedItem.preview,
+        title:
+          shortcut.shortcutKey &&
+          localizedTitle !== `palette.shortcuts.${shortcut.shortcutKey}.title`
+            ? localizedTitle
+            : selectedItem.preview.title,
+        subtitle:
+          shortcut.shortcutKey &&
+          localizedSubtitle !== `palette.shortcuts.${shortcut.shortcutKey}.subtitle`
+            ? localizedSubtitle
+            : selectedItem.preview.subtitle,
+        body: localizedBody,
+        badges: selectedItem.preview.badges.map((badge, badgeIdx) =>
+          badgeIdx === 1 && sourceBadgeLabel ? { ...badge, label: sourceBadgeLabel } : badge,
+        ),
+      },
+    };
+  }, [selectedItem, t]);
+
   return (
-    <main
-      className="palex-viewport palex-viewport--palette"
-      onKeyDown={handlePaletteKeyDown}
-    >
+    <main className="palex-viewport palex-viewport--palette">
       <section className="palex-shell" aria-label={t("app.name")}>
         <header className="palex-search-header">
           <span className="palex-search-icon">
@@ -1537,6 +1728,12 @@ export function CommandPalette({
                         </div>
                       )}
 
+                      {readShortcutPayload(item)?.trigger && (
+                        <kbd className="palex-kbd palex-row-trigger">
+                          {readShortcutPayload(item)!.trigger}
+                        </kbd>
+                      )}
+
                       {item.category === "calculator" && !item.badge ? (
                         <kbd className="palex-kbd">Enter</kbd>
                       ) : (
@@ -1550,7 +1747,7 @@ export function CommandPalette({
           </div>
 
           <PaletteDetailPane
-            item={selectedItem}
+            item={selectedItemForDetail}
             overrideDetail={activeDetail}
             onPinClip={(id) => void handleTogglePin(id)}
             onCopyClip={(id) => void handleCopyClip(id)}
@@ -1600,10 +1797,18 @@ export function CommandPalette({
               {secondaryAction && !selectedClip && (
                 <span
                   className="palex-hint palex-hint--secondary"
-                  title={secondaryAction.label}
+                  title={
+                    secondaryAction.id === "open_settings"
+                      ? t("palette.detail.configure")
+                      : secondaryAction.label
+                  }
                 >
                   <kbd className="palex-kbd">Shift+Enter</kbd>
-                  <span className="palex-hint-label">{secondaryAction.label}</span>
+                  <span className="palex-hint-label">
+                    {secondaryAction.id === "open_settings"
+                      ? t("palette.detail.configure")
+                      : secondaryAction.label}
+                  </span>
                 </span>
               )}
               <span className="palex-hint">

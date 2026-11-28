@@ -868,6 +868,12 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   flex-shrink: 0;
 }
 
+.palex-row-trigger {
+  font-weight: 600;
+  color: var(--ui-text-primary);
+  background-color: var(--ui-bg-surface);
+}
+
 /* Hover-Reveal Calm Rule */
 .palex-row-actions {
   display: inline-flex;

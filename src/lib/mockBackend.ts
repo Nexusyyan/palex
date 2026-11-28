@@ -649,6 +649,184 @@ const BASELINE_USD_RATES: Record<string, number> = {
   CAD: 1.39,
   SGD: 1.34,
   CHF: 0.88,
+  NZD: 1.67,
+  SEK: 10.75,
+  NOK: 11.0,
+  DKK: 6.87,
+  INR: 84.3,
+  MYR: 4.42,
+  THB: 34.4,
+  VND: 25350.0,
+  IDR: 15800.0,
+  PHP: 58.6,
+  BRL: 5.75,
+  MXN: 20.2,
+  ZAR: 18.0,
+  TRY: 34.3,
+  PLN: 4.04,
+  CZK: 23.4,
+  HUF: 378.0,
+  ILS: 3.74,
+  AED: 3.6725,
+  SAR: 3.75,
+  RUB: 97.5,
+  ARS: 995.0,
+  CLP: 965.0,
+  COP: 4350.0,
+};
+
+const CURRENCY_ALIASES: Record<string, string> = {
+  $: "USD",
+  "\u20AC": "EUR",
+  "\u00A3": "GBP",
+  "\u00A5": "JPY",
+  "\u20A9": "KRW",
+  "\u20B9": "INR",
+  "\u20BA": "TRY",
+  "\u20BD": "RUB",
+  "\u0E3F": "THB",
+  "\u20B1": "PHP",
+  "\u20AA": "ILS",
+  "\u20AB": "VND",
+  USD: "USD",
+  "US$": "USD",
+  DOLLAR: "USD",
+  DOLLARS: "USD",
+  CNY: "CNY",
+  RMB: "CNY",
+  CNH: "CNY",
+  YUAN: "CNY",
+  EUR: "EUR",
+  EURO: "EUR",
+  EUROS: "EUR",
+  GBP: "GBP",
+  POUND: "GBP",
+  POUNDS: "GBP",
+  JPY: "JPY",
+  YEN: "JPY",
+  HKD: "HKD",
+  "HK$": "HKD",
+  TWD: "TWD",
+  NTD: "TWD",
+  "NT$": "TWD",
+  KRW: "KRW",
+  WON: "KRW",
+  AUD: "AUD",
+  "A$": "AUD",
+  "AU$": "AUD",
+  CAD: "CAD",
+  "C$": "CAD",
+  "CA$": "CAD",
+  SGD: "SGD",
+  "S$": "SGD",
+  "SG$": "SGD",
+  CHF: "CHF",
+  NZD: "NZD",
+  "NZ$": "NZD",
+  SEK: "SEK",
+  NOK: "NOK",
+  DKK: "DKK",
+  INR: "INR",
+  RUPEE: "INR",
+  RUPEES: "INR",
+  MYR: "MYR",
+  THB: "THB",
+  BAHT: "THB",
+  VND: "VND",
+  IDR: "IDR",
+  PHP: "PHP",
+  BRL: "BRL",
+  "R$": "BRL",
+  MXN: "MXN",
+  ZAR: "ZAR",
+  TRY: "TRY",
+  PLN: "PLN",
+  CZK: "CZK",
+  HUF: "HUF",
+  ILS: "ILS",
+  AED: "AED",
+  SAR: "SAR",
+  RUB: "RUB",
+  RUBLE: "RUB",
+  RUBLES: "RUB",
+  ARS: "ARS",
+  CLP: "CLP",
+  COP: "COP",
+  "\u7F8E\u5143": "USD",
+  "\u7F8E\u91D1": "USD",
+  "\u7F8E\u5200": "USD",
+  "\u4EBA\u6C11\u5E01": "CNY",
+  "\u5143": "CNY",
+  "\u5757": "CNY",
+  "\u6B27\u5143": "EUR",
+  "\u6B27\u5E01": "EUR",
+  "\u82F1\u9551": "GBP",
+  "\u9551": "GBP",
+  "\u65E5\u5143": "JPY",
+  "\u65E5\u5E01": "JPY",
+  "\u65E5\u5706": "JPY",
+  "\u6E2F\u5E01": "HKD",
+  "\u6E2F\u5143": "HKD",
+  "\u53F0\u5E01": "TWD",
+  "\u65B0\u53F0\u5E01": "TWD",
+  "\u97E9\u5143": "KRW",
+  "\u97E9\u5E01": "KRW",
+  "\u6FB3\u5143": "AUD",
+  "\u6FB3\u5E01": "AUD",
+  "\u6FB3\u5927\u5229\u4E9A\u5143": "AUD",
+  "\u52A0\u5143": "CAD",
+  "\u52A0\u5E01": "CAD",
+  "\u52A0\u62FF\u5927\u5143": "CAD",
+  "\u65B0\u5143": "SGD",
+  "\u65B0\u5E01": "SGD",
+  "\u65B0\u52A0\u5761\u5143": "SGD",
+  "\u5761\u5E01": "SGD",
+  "\u745E\u90CE": "CHF",
+  "\u745E\u58EB\u6CD5\u90CE": "CHF",
+  "\u6CD5\u90CE": "CHF",
+  "\u7EBD\u5143": "NZD",
+  "\u7EBD\u5E01": "NZD",
+  "\u65B0\u897F\u5170\u5143": "NZD",
+  "\u745E\u5178\u514B\u6717": "SEK",
+  "\u632A\u5A01\u514B\u6717": "NOK",
+  "\u4E39\u9EA6\u514B\u6717": "DKK",
+  "\u5362\u6BD4": "INR",
+  "\u5370\u5EA6\u5362\u6BD4": "INR",
+  "\u9A6C\u5E01": "MYR",
+  "\u6797\u5409\u7279": "MYR",
+  "\u4EE4\u5409": "MYR",
+  "\u9A6C\u6765\u897F\u4E9A\u6797\u5409\u7279": "MYR",
+  "\u6CF0\u94E2": "THB",
+  "\u94E2": "THB",
+  "\u8D8A\u5357\u76FE": "VND",
+  "\u5370\u5C3C\u76FE": "IDR",
+  "\u5370\u5C3C\u5362\u6BD4": "IDR",
+  "\u83F2\u5F8B\u5BBE\u6BD4\u7D22": "PHP",
+  "\u83F2\u6BD4\u7D22": "PHP",
+  "\u96F7\u4E9A\u5C14": "BRL",
+  "\u5DF4\u897F\u96F7\u4E9A\u5C14": "BRL",
+  "\u58A8\u897F\u54E5\u6BD4\u7D22": "MXN",
+  "\u5170\u7279": "ZAR",
+  "\u5357\u975E\u5170\u7279": "ZAR",
+  "\u91CC\u62C9": "TRY",
+  "\u571F\u8033\u5176\u91CC\u62C9": "TRY",
+  "\u5179\u7F57\u63D0": "PLN",
+  "\u6CE2\u5170\u5179\u7F57\u63D0": "PLN",
+  "\u6377\u514B\u514B\u6717": "CZK",
+  "\u798F\u6797": "HUF",
+  "\u5308\u7259\u5229\u798F\u6797": "HUF",
+  "\u8C22\u514B\u5C14": "ILS",
+  "\u4EE5\u8272\u5217\u8C22\u514B\u5C14": "ILS",
+  "\u4EE5\u8272\u5217\u65B0\u8C22\u514B\u5C14": "ILS",
+  "\u8FEA\u62C9\u59C6": "AED",
+  "\u963F\u8054\u914B\u8FEA\u62C9\u59C6": "AED",
+  "\u91CC\u4E9A\u5C14": "SAR",
+  "\u6C99\u7279\u91CC\u4E9A\u5C14": "SAR",
+  "\u5362\u5E03": "RUB",
+  "\u4FC4\u7F57\u65AF\u5362\u5E03": "RUB",
+  "\u963F\u6839\u5EF7\u6BD4\u7D22": "ARS",
+  "\u667A\u5229\u6BD4\u7D22": "CLP",
+  "\u54E5\u4F26\u6BD4\u4E9A\u6BD4\u7D22": "COP",
 };
 
 const DESTRUCTIVE_SHELL_PATTERNS: RegExp[] = [
@@ -677,10 +855,14 @@ function classifyShellRisk(command: string): RiskLevel {
 }
 
 function normalizeCurrencyCode(raw: string): string | null {
-  const cleaned = raw.trim().toUpperCase();
-  if (cleaned === "$" || cleaned === "USD") return "USD";
-  if (cleaned === "RMB" || cleaned === "CNY") return "CNY";
-  if (cleaned in BASELINE_USD_RATES) return cleaned;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const direct = CURRENCY_ALIASES[trimmed] ?? CURRENCY_ALIASES[trimmed.toUpperCase()];
+  if (direct && direct in BASELINE_USD_RATES) {
+    return direct;
+  }
+  const upper = trimmed.toUpperCase();
+  if (upper in BASELINE_USD_RATES) return upper;
   return null;
 }
 
@@ -772,18 +954,24 @@ function evaluateColorSwatch(query: string): PaletteResultItem | null {
 
 function evaluateCurrency(query: string, defaultTarget: string): PaletteResultItem | null {
   const trimmed = query.trim();
-  const dollarMatch = /^\$([\d,.]+)\s*(?:to|in)?\s*([a-z]{3})?$/i.exec(trimmed);
-  const fullMatch = /^([\d,.]+)\s*([a-z]{3})\s*(?:to|in)\s*([a-z]{3})$/i.exec(trimmed);
-  const singleMatch = /^([\d,.]+)\s*([a-z]{3})$/i.exec(trimmed);
+  const symPrefixMatch = /^([$\u20AC\u00A3\u00A5\u20A9\u20B9\u20BA\u20BD\u0E3F])\s*([\d,.]+)(?:\s*(?:to|in|as|->|=>|=|\u8F6C|\u6362|\u5151)?\s*([^\s]+))?$/i.exec(
+    trimmed,
+  );
+  const fullMatch = /^([\d,.]+)\s*([^\s\d]+)\s*(?:to|in|as|->|=>|=|\u8F6C|\u6362|\u5151)\s*([^\s]+)$/i.exec(
+    trimmed,
+  );
+  const singleMatch = /^([\d,.]+)\s*([^\s\d]+)$/i.exec(trimmed);
 
   let amount = 0;
   let fromCode: string | null = null;
   let toCode: string | null = null;
 
-  if (dollarMatch) {
-    amount = Number(dollarMatch[1].replace(/,/g, ""));
-    fromCode = "USD";
-    toCode = normalizeCurrencyCode(dollarMatch[2] || defaultTarget);
+  if (symPrefixMatch) {
+    amount = Number(symPrefixMatch[2].replace(/,/g, ""));
+    fromCode = normalizeCurrencyCode(symPrefixMatch[1]);
+    toCode = normalizeCurrencyCode(
+      symPrefixMatch[3] || (fromCode === defaultTarget.toUpperCase() ? "USD" : defaultTarget),
+    );
   } else if (fullMatch) {
     amount = Number(fullMatch[1].replace(/,/g, ""));
     fromCode = normalizeCurrencyCode(fullMatch[2]);
@@ -2214,6 +2402,401 @@ class MockPalexBackend {
     return [];
   }
 
+  private buildShortcutCatalogItems(ext: ExtensionsSettings, query: string): {
+    items: PaletteResultItem[];
+    totalAvailable: number;
+  } {
+    type ShortcutSpec = {
+      id: string;
+      shortcutKey: string | null;
+      title: string;
+      subtitle: string;
+      trigger: string;
+      aliases: string[];
+      replaceQuery: string | null;
+      sourceLabel: string;
+      sourceKind: "builtin" | "dev" | "system" | "quicklink" | "plugin";
+      iconName: string;
+      tone: "sand" | "sage" | "sky" | "lilac" | "butter" | "rose" | "teal" | "peach" | "gray";
+      examples: string[];
+      detailNote: string;
+      keywords: string[];
+      baseScore: number;
+    };
+
+    const specs: ShortcutSpec[] = [];
+
+    if (ext.fileSearch.enabled) {
+      const trig = ext.fileSearch.trigger.trim() || "f";
+      const aliases = trig.toLowerCase() === "file" ? [] : ["file"];
+      specs.push({
+        id: "shortcut:file_search",
+        shortcutKey: "fileSearch",
+        title: "File Search",
+        subtitle: `Type \`${trig} <name>\` or \`file <name>\` to search local files`,
+        trigger: `${trig} `,
+        aliases,
+        replaceQuery: `${trig} `,
+        sourceLabel: "Built-in",
+        sourceKind: "builtin",
+        iconName: "folder",
+        tone: "teal",
+        examples: [`${trig} report`, `${trig} DESIGN.md`, "file Cargo.toml"],
+        detailNote:
+          "Searches local files via Everything IPC (Windows) or Spotlight (macOS) with zero RAM index.",
+        keywords: [
+          trig,
+          "file",
+          "files",
+          "folder",
+          "everything",
+          "spotlight",
+          "\u6587\u4EF6",
+          "\u6587\u4EF6\u641C\u7D22",
+        ],
+        baseScore: 980,
+      });
+    }
+
+    if (ext.translator.enabled) {
+      const trig = ext.translator.trigger.trim() || "tr";
+      const aliases = trig.toLowerCase() === "fy" ? [] : ["fy"];
+      specs.push({
+        id: "shortcut:translator",
+        shortcutKey: "translator",
+        title: "Translator",
+        subtitle: `Type \`${trig} <text>\` or \`fy <text>\` (supports \`->ja\`, \`en:fr\`)`,
+        trigger: `${trig} `,
+        aliases,
+        replaceQuery: `${trig} `,
+        sourceLabel: "Built-in",
+        sourceKind: "builtin",
+        iconName: "languages",
+        tone: "lilac",
+        examples: [`${trig} hello world`, `${trig} ->ja good morning`, "fy en:zh-CN warm paper"],
+        detailNote: "Privacy-first prefix-only translation with 7-day local SQLite cache.",
+        keywords: [trig, "fy", "translate", "translator", "language", "\u7FFB\u8BD1"],
+        baseScore: 970,
+      });
+    }
+
+    if (ext.shell.enabled) {
+      const trig = ext.shell.trigger.trim() || ">";
+      const aliases = trig === "$" ? [] : ["$"];
+      specs.push({
+        id: "shortcut:shell",
+        shortcutKey: "shell",
+        title: "Quick Shell",
+        subtitle: `Type \`${trig} <command>\` or \`$ <command>\` and press Enter to run`,
+        trigger: `${trig} `,
+        aliases,
+        replaceQuery: `${trig} `,
+        sourceLabel: "Built-in",
+        sourceKind: "builtin",
+        iconName: "terminal",
+        tone: "peach",
+        examples: [`${trig} git status`, "$ uname -a", `${trig} cargo test`],
+        detailNote:
+          "Runs on submit only with bounded inline streaming output and destructive command guards.",
+        keywords: [trig, "$", "shell", "terminal", "cmd", "\u7EC8\u7AEF", "\u547D\u4EE4\u884C"],
+        baseScore: 960,
+      });
+    }
+
+    if (ext.shell.sshEnabled) {
+      specs.push({
+        id: "shortcut:ssh",
+        shortcutKey: "ssh",
+        title: "SSH Hosts",
+        subtitle: "Type `ssh <host>` to connect saved ~/.ssh/config hosts",
+        trigger: "ssh ",
+        aliases: [],
+        replaceQuery: "ssh ",
+        sourceLabel: "Built-in",
+        sourceKind: "builtin",
+        iconName: "server",
+        tone: "sky",
+        examples: ["ssh ", "ssh prod"],
+        detailNote: "Lazily parses ~/.ssh/config and opens the selected host in your external terminal.",
+        keywords: ["ssh", "host", "server", "remote", "\u4E3B\u673A", "\u670D\u52A1\u5668"],
+        baseScore: 950,
+      });
+    }
+
+    if (ext.smartEval.enabled) {
+      const target = ext.smartEval.defaultCurrency || "CNY";
+      specs.push({
+        id: "shortcut:smart_eval:currency",
+        shortcutKey: "smartEvalCurrency",
+        title: "Currency Converter",
+        subtitle: "Try 3600 TRY, 100 AUD, $49.99, or 500 jpy for live FX rates",
+        trigger: "100 USD",
+        aliases: ["TRY / AUD / EUR", "$ / JPY / CNY"],
+        replaceQuery: target.toUpperCase() === "USD" ? "100 USD to CNY" : `100 USD to ${target}`,
+        sourceLabel: "Smart Eval",
+        sourceKind: "builtin",
+        iconName: "currency",
+        tone: "butter",
+        examples: ["3600 TRY", "100 AUD", "$49.99 to cny", "500 jpy"],
+        detailNote: `Converts 36+ currencies offline-first with 12h live rate cache. Default target: ${target}.`,
+        keywords: [
+          "currency",
+          "fx",
+          "usd",
+          "cny",
+          "try",
+          "aud",
+          "\u6C47\u7387",
+          "\u91CC\u62C9",
+          "\u571F\u8033\u5176\u91CC\u62C9",
+          "\u6FB3\u5143",
+          "\u6FB3\u5E01",
+        ],
+        baseScore: 940,
+      });
+
+      specs.push({
+        id: "shortcut:smart_eval:tools",
+        shortcutKey: "smartEvalTools",
+        title: "Units, Color, Radix & Time",
+        subtitle: "Try `512 mb to gib`, `#cf4529`, `0xff`, `now`, or `48 * 12`",
+        trigger: "#hex / now",
+        aliases: ["10 gb to mib", "0xff"],
+        replaceQuery: "512 MB to GiB",
+        sourceLabel: "Smart Eval",
+        sourceKind: "builtin",
+        iconName: "calculator",
+        tone: "butter",
+        examples: ["512 MB to GiB", "24px to rem", "#cf4529", "0xff", "now"],
+        detailNote:
+          "Instant offline unit conversions (data, length, weight, temp, CSS), color swatch previews, radix bases, and timestamps.",
+        keywords: [
+          "unit",
+          "units",
+          "calc",
+          "color",
+          "hex",
+          "radix",
+          "now",
+          "\u5355\u4F4D",
+          "\u989C\u8272",
+          "\u8FDB\u5236",
+        ],
+        baseScore: 930,
+      });
+    }
+
+    if (ext.devUtilsEnabled) {
+      const devList: Array<[string, string, string, string, string, ShortcutSpec["tone"], string[]]> = [
+        ["uuid", "devUuid", "UUID Generator", "Type `uuid` to generate UUID v4 and v7", "uuid", "teal", ["uuid", "guid"]],
+        ["pw", "devPassword", "Password Generator", "Type `pw [length]` for a concealed CSPRNG password", "pw", "rose", ["pw", "password", "\u5BC6\u7801"]],
+        ["b64", "devBase64", "Base64 Encode / Decode", "Type `b64 [text]` (defaults to clipboard)", "b64 ", "teal", ["b64", "base64", "\u7F16\u7801"]],
+        ["url", "devUrl", "URL Encode / Decode", "Type `url [text]` (defaults to clipboard)", "url ", "sky", ["url", "uri"]],
+        ["jwt", "devJwt", "JWT Inspector (Offline)", "Type `jwt [token]` to inspect header & claims", "jwt", "lilac", ["jwt", "token"]],
+        ["sha256", "devSha256", "SHA-256 Hash", "Type `sha256 [text]` to compute SHA-256 digest", "sha256 ", "lilac", ["sha256", "hash", "\u54C8\u5E0C"]],
+        ["json", "devJson", "JSON Format & Minify", "Type `json [payload]` to format or minify JSON", "json", "sage", ["json", "format", "\u683C\u5F0F\u5316"]],
+      ];
+      devList.forEach(([kw, skey, title, subtitle, replaceQuery, tone, kws], idx) => {
+        specs.push({
+          id: `shortcut:dev:${kw}`,
+          shortcutKey: skey,
+          title,
+          subtitle,
+          trigger: kw,
+          aliases: [],
+          replaceQuery,
+          sourceLabel: "Dev Utils",
+          sourceKind: "dev",
+          iconName: "code",
+          tone,
+          examples: [replaceQuery.trim()],
+          detailNote: "100% offline developer utility.",
+          keywords: [...kws, "dev", "utils", "\u5F00\u53D1\u8005"],
+          baseScore: 880 - idx * 5,
+        });
+      });
+    }
+
+    if (ext.systemActionsEnabled) {
+      specs.push({
+        id: "shortcut:system_actions",
+        shortcutKey: "systemActions",
+        title: "System Actions",
+        subtitle: "Type `lock`, `sleep`, `trash`, `dark`, `lan ip`, or `restart`",
+        trigger: "lock / ip",
+        aliases: ["sleep", "trash", "lan ip", "restart"],
+        replaceQuery: "lock",
+        sourceLabel: "System",
+        sourceKind: "system",
+        iconName: "power",
+        tone: "gray",
+        examples: ["lock", "sleep", "empty trash", "copy lan ip", "restart"],
+        detailNote: "Built-in OS actions triggered by ambient keywords in the All tab.",
+        keywords: ["system", "lock", "sleep", "trash", "ip", "restart", "\u7CFB\u7EDF", "\u9501\u5C4F"],
+        baseScore: 840,
+      });
+    }
+
+    if (ext.quicklinks.enabled) {
+      ext.quicklinks.items.forEach((ql, idx) => {
+        specs.push({
+          id: `shortcut:quicklink:${ql.keyword}`,
+          shortcutKey: null,
+          title: ql.title,
+          subtitle: `Type \`${ql.keyword} <query>\` -> ${ql.urlTemplate}`,
+          trigger: `${ql.keyword} `,
+          aliases: [],
+          replaceQuery: `${ql.keyword} `,
+          sourceLabel: "Quicklink",
+          sourceKind: "quicklink",
+          iconName: "globe",
+          tone: "sky",
+          examples: [`${ql.keyword} rust`, `${ql.keyword} tauri`],
+          detailNote: `Web Quicklink template:\n${ql.urlTemplate}`,
+          keywords: [
+            ql.keyword,
+            ql.title,
+            ql.urlTemplate,
+            "quicklink",
+            "web",
+            "\u7F51\u9875",
+            "\u5FEB\u6377\u641C\u7D22",
+          ],
+          baseScore: 790 - idx * 4,
+        });
+      });
+    }
+
+    const externalPlugins = this.listExtensions().filter(
+      (item) => item.tier === "external" && item.enabled,
+    );
+    externalPlugins.forEach((plugin, idx) => {
+      const primary = plugin.triggers[0] || "auto";
+      const hasPrefix = Boolean(plugin.triggers[0]);
+      specs.push({
+        id: `shortcut:plugin:${plugin.id}`,
+        shortcutKey: null,
+        title: plugin.name,
+        subtitle: plugin.description,
+        trigger: hasPrefix ? `${primary} ` : primary,
+        aliases: plugin.triggers.slice(1),
+        replaceQuery: hasPrefix ? `${primary} ` : null,
+        sourceLabel: "Plugin",
+        sourceKind: "plugin",
+        iconName: "puzzle",
+        tone: "lilac",
+        examples: hasPrefix ? [`${primary} <query>`] : [],
+        detailNote: `External Tier 2 plugin (${plugin.id} v${plugin.version}).`,
+        keywords: [
+          plugin.name,
+          plugin.id,
+          plugin.description,
+          ...plugin.triggers,
+          "plugin",
+          "\u63D2\u4EF6",
+          "\u6269\u5C55",
+        ],
+        baseScore: 740 - idx * 4,
+      });
+    });
+
+    const totalAvailable = specs.length;
+    const trimmed = query.trim();
+    const mapped: PaletteResultItem[] = [];
+
+    for (const spec of specs) {
+      let score = spec.baseScore;
+      let matchIndices: number[] = [];
+      if (trimmed) {
+        const titleMatch = fuzzyScoreText(trimmed, spec.title);
+        const trigMatch = fuzzyScoreText(trimmed, spec.trigger.trim());
+        const subMatch = fuzzyScoreText(trimmed, spec.subtitle);
+        const kwScores = spec.keywords
+          .map((kw) => fuzzyScoreText(trimmed, kw)?.score ?? 0)
+          .filter((s) => s > 0);
+        const exactTrigger =
+          spec.trigger.trim().toLowerCase() === trimmed.toLowerCase() ||
+          spec.aliases.some((a) => a.toLowerCase() === trimmed.toLowerCase());
+        const best = Math.max(
+          exactTrigger ? 1200 : 0,
+          trigMatch ? trigMatch.score + 160 : 0,
+          titleMatch ? titleMatch.score + 120 : 0,
+          kwScores.length > 0 ? Math.max(...kwScores) + 80 : 0,
+          subMatch ? subMatch.score + 20 : 0,
+        );
+        if (best <= 0) continue;
+        score = best;
+        matchIndices = titleMatch ? titleMatch.matchIndices : [];
+      }
+
+      const detailLines = [`Trigger: ${spec.trigger.trim()}`];
+      if (spec.aliases.length > 0) {
+        detailLines.push(`Aliases: ${spec.aliases.join(", ")}`);
+      }
+      if (spec.examples.length > 0) {
+        detailLines.push("", "Examples:", ...spec.examples.map((ex) => `  ${ex}`));
+      }
+      if (spec.detailNote) {
+        detailLines.push("", spec.detailNote);
+      }
+
+      const triggerCopy = (spec.replaceQuery ?? spec.trigger).trim();
+      mapped.push({
+        id: spec.id,
+        providerId: "builtin.shortcuts",
+        title: spec.title,
+        subtitle: spec.subtitle,
+        category: "command",
+        score,
+        matchIndices,
+        badge: { label: spec.sourceLabel, tone: spec.tone },
+        icon: { kind: "builtin", name: spec.iconName, tone: spec.tone },
+        actions: [
+          {
+            id: "apply",
+            label: spec.replaceQuery ? "Use Command" : "Configure Extension",
+            shortcutHint: "Enter",
+            isDefault: true,
+          },
+          {
+            id: "open_settings",
+            label: "Configure",
+            shortcutHint: "Shift+Enter",
+          },
+          {
+            id: "copy",
+            label: "Copy Trigger",
+            shortcutHint: "Cmd+C",
+          },
+        ],
+        preview: {
+          kind: "rich_text",
+          title: spec.title,
+          subtitle: spec.subtitle,
+          body: detailLines.join("\n"),
+          mono: true,
+          badges: [
+            { label: spec.trigger.trim(), tone: spec.tone },
+            { label: spec.sourceLabel, tone: "sand" },
+            ...spec.aliases.slice(0, 2).map((alias) => ({ label: alias, tone: "gray" as const })),
+          ],
+        },
+        payload: {
+          shortcutKey: spec.shortcutKey,
+          trigger: spec.trigger.trim(),
+          aliases: spec.aliases,
+          examples: spec.examples,
+          replaceQuery: spec.replaceQuery,
+          triggerCopy,
+          sourceKind: spec.sourceKind,
+        },
+      });
+    }
+
+    mapped.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title));
+    return { items: mapped, totalAvailable };
+  }
+
   searchPalette(params: SearchPaletteParams): PaletteSearchResponse {
     const rawQuery = params.query;
     const query = rawQuery.trim();
@@ -2221,6 +2804,21 @@ class MockPalexBackend {
     const limit = Math.max(1, params.limit || 40);
     const ext = this.getExtensions();
     const results: PaletteResultItem[] = [];
+    const shortcutCatalog = this.buildShortcutCatalogItems(ext, tab === "commands" ? query : "");
+    const commandCount = shortcutCatalog.totalAvailable;
+
+    if (tab === "commands") {
+      return {
+        items: shortcutCatalog.items.slice(0, limit),
+        totalCount: shortcutCatalog.items.length,
+        indexedAppCount: MOCK_APPS.length,
+        clipboardCount: this.clips.length,
+        commandCount,
+        queryId: params.queryId,
+        activeScope: null,
+        pendingProviders: [],
+      };
+    }
 
     const resolved =
       tab === "all"
@@ -2426,6 +3024,7 @@ class MockPalexBackend {
         totalCount: results.length,
         indexedAppCount: MOCK_APPS.length,
         clipboardCount: this.clips.length,
+        commandCount,
         queryId: params.queryId,
         activeScope: resolved.scope,
         pendingProviders: [],
@@ -2637,6 +3236,7 @@ class MockPalexBackend {
       totalCount,
       indexedAppCount: MOCK_APPS.length,
       clipboardCount: this.clips.length,
+      commandCount,
       queryId: params.queryId,
       activeScope: null,
       pendingProviders: [],
@@ -2760,6 +3360,35 @@ class MockPalexBackend {
   ): Promise<ExecutePaletteItemResponse> {
     const ext = this.getExtensions();
     const payload = (params.payload ?? {}) as Record<string, unknown>;
+
+    if (
+      params.providerId === "builtin.shortcuts" ||
+      params.providerId === "shortcuts" ||
+      params.id.startsWith("shortcut:")
+    ) {
+      if (params.actionId === "copy" || params.mode === "copy_plain") {
+        const text =
+          typeof payload.triggerCopy === "string"
+            ? payload.triggerCopy
+            : typeof payload.trigger === "string"
+              ? payload.trigger
+              : "";
+        await this.tryWriteBrowserClipboard(text);
+        return { action: "copied_text", message: text };
+      }
+      if (params.actionId === "open_settings") {
+        return { action: "open_settings", message: "extensions" };
+      }
+      if (typeof payload.replaceQuery === "string" && payload.replaceQuery.length > 0) {
+        return {
+          action: "replace_input",
+          message: "",
+          keepOpen: true,
+          replaceQuery: payload.replaceQuery,
+        };
+      }
+      return { action: "open_settings", message: "extensions" };
+    }
 
     if (params.providerId === "file_search" || params.category === "file") {
       const path =

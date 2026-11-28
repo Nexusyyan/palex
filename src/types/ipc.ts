@@ -1,4 +1,4 @@
-export type PaletteTab = "all" | "apps" | "clipboard" | "pinned";
+export type PaletteTab = "all" | "apps" | "clipboard" | "pinned" | "commands";
 
 export type PastelTone =
   | "sand"
@@ -184,6 +184,7 @@ export interface PaletteSearchResponse {
   totalCount: number;
   indexedAppCount: number;
   clipboardCount: number;
+  commandCount?: number;
   queryId?: number;
   activeScope?: ScopeBadgeDto | null;
   pendingProviders?: string[];

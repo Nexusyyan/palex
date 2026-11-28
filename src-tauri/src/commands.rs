@@ -1,6 +1,7 @@
 //! Tauri v2 IPC command handlers and window/shortcut helpers.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
@@ -46,6 +47,9 @@ pub const EVENT_TASK_STREAM: &str = "palex://task-stream";
 /// Event emitted right before the custom tray popover becomes visible.
 pub const EVENT_TRAY_OPENED: &str = "palex://tray-opened";
 
+/// Event emitted whenever the Command Palette window is summoned to focus the search input reliably.
+pub const EVENT_PALETTE_OPENED: &str = "palex://palette-opened";
+
 /// Shows and focuses the primary palette window, or hides it when currently visible.
 pub fn toggle_palette_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window(PALETTE_WINDOW_LABEL) else {
@@ -65,6 +69,7 @@ pub fn show_palette_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        let _ = app.emit(EVENT_PALETTE_OPENED, ());
     }
 }
 
@@ -87,10 +92,36 @@ fn sanitize_settings_section(section: Option<&str>) -> Option<&'static str> {
     }
 }
 
+static SETTINGS_WINDOW_OPENING: AtomicBool = AtomicBool::new(false);
+
+struct AtomicFlagGuard(&'static AtomicBool);
+
+impl AtomicFlagGuard {
+    fn try_acquire(flag: &'static AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Lazily creates the secondary Settings window, or focuses it when already open.
 ///
 /// Closing this window destroys its WebView completely to reclaim RAM.
+///
+/// IMPORTANT (Windows WebView2): Never call this synchronously from a sync `#[tauri::command]`
+/// or a main-thread event callback, because `WebviewWindowBuilder::build()` deadlocks the STA
+/// message loop if invoked re-entrantly. Always use [`open_or_focus_settings_async`] from
+/// commands or UI callbacks.
 pub fn open_or_focus_settings(app: &AppHandle, section: Option<&str>) -> Result<(), String> {
+    let Some(_guard) = AtomicFlagGuard::try_acquire(&SETTINGS_WINDOW_OPENING) else {
+        return Ok(());
+    };
     let valid_section = sanitize_settings_section(section);
 
     if let Some(window) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
@@ -152,6 +183,17 @@ pub fn open_or_focus_settings(app: &AppHandle, section: Option<&str>) -> Result<
 
     let _ = window.set_focus();
     Ok(())
+}
+
+/// Offloads Settings window creation onto a blocking worker thread so Windows WebView2
+/// `CreateCoreWebView2Controller` never deadlocks the main UI message loop.
+pub async fn open_or_focus_settings_async(
+    app: AppHandle,
+    section: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_or_focus_settings(&app, section.as_deref()))
+        .await
+        .map_err(|err| format!("settings window open task failed: {err}"))?
 }
 
 /// Registers (or replaces) the global activation shortcut without failing fatal app setup.
@@ -217,7 +259,7 @@ pub async fn execute_palette_item(
         hide_palette(&app);
     }
     if outcome.open_settings {
-        open_or_focus_settings(&app, outcome.open_settings_section.as_deref())?;
+        open_or_focus_settings_async(app.clone(), outcome.open_settings_section.clone()).await?;
     }
     if outcome.request_quit {
         state.shutdown();
@@ -441,10 +483,13 @@ pub fn get_lan_peers(state: State<'_, Arc<DesktopState>>) -> Result<Vec<LanPeerD
 }
 
 #[tauri::command]
-pub fn open_settings_window(app: AppHandle, section: Option<String>) -> Result<(), String> {
+pub async fn open_settings_window(
+    app: AppHandle,
+    section: Option<String>,
+) -> Result<(), String> {
     crate::tray::hide_tray_popup(&app);
     hide_palette(&app);
-    open_or_focus_settings(&app, section.as_deref())
+    open_or_focus_settings_async(app, section).await
 }
 
 #[tauri::command]
@@ -468,4 +513,38 @@ pub fn quit_app(app: AppHandle, state: State<'_, Arc<DesktopState>>) {
     crate::tray::hide_tray_popup(&app);
     state.shutdown();
     app.exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_flag_guard_prevents_reentrant_window_creation() {
+        static TEST_FLAG: AtomicBool = AtomicBool::new(false);
+
+        let first = AtomicFlagGuard::try_acquire(&TEST_FLAG);
+        assert!(first.is_some());
+        assert!(AtomicFlagGuard::try_acquire(&TEST_FLAG).is_none());
+
+        drop(first);
+        assert!(AtomicFlagGuard::try_acquire(&TEST_FLAG).is_some());
+    }
+
+    #[test]
+    fn default_capability_covers_palette_settings_and_tray_popup() {
+        let raw = include_str!("../capabilities/default.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw).expect("capabilities/default.json must be valid JSON");
+        let windows: Vec<&str> = parsed["windows"]
+            .as_array()
+            .expect("windows array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+
+        assert!(windows.contains(&PALETTE_WINDOW_LABEL));
+        assert!(windows.contains(&SETTINGS_WINDOW_LABEL));
+        assert!(windows.contains(&crate::tray::TRAY_POPUP_LABEL));
+    }
 }

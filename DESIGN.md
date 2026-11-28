@@ -78,7 +78,7 @@ Canonical token source: `src/styles/tokens.css` (copied verbatim from `ui-style-
 
 1. **Frameless TitleBar (Settings Window)**: `48px` on `--ui-bg-chrome` with warm hairline bottom border, `28x28px` (`9px` radius) terracotta Palex icon tile, sage sync status pill, spring-animated theme/locale segmented control, native-fit window controls.
 2. **Cozy Sidebar**: `42px` tall `12px`-rounded nav rows with `28x28px` pastel monochrome SVG icon tiles (zero emojis); active item lifts into `--ui-bg-surface` with `--ui-shadow-card`.
-3. **Command Search Bar & Pill Mode Tabs**: `36px` tall `11px`-rounded input with `--ui-shadow-control`, `/` keycap hint, and `32px` full-pill mode filters (`All`, `Apps`, `Clipboard`, `Pinned`).
+3. **Command Search Bar & Pill Mode Tabs**: `36px` tall `11px`-rounded input with `--ui-shadow-control`, `/` keycap hint, and `32px` full-pill mode filters (`All`, `Apps`, `Clipboard`, `Pinned`, `Commands`).
 4. **Airy Result & Clipboard Rows**: `54px` rows inside a `16px`-rounded card; selected row receives `--notion-accent-row` tint. Secondary row actions (Pin, Copy Plain, Delete) stay hidden (`opacity: 0; translateX(6px)`) until hover, keyboard selection, or `:focus-within`.
 5. **Buttons & Terracotta Primary CTA**: `34px` default (`30px` sm), `10px` radius, `:active { transform: scale(0.97) }`. Primary CTA uses `--ui-accent` with `--ui-on-accent`.
 6. **Segmented Controls & Pill Switches**: Spring sliding thumb (`--notion-spring: cubic-bezier(0.34, 1.45, 0.64, 1)`), disabled cleanly under `prefers-reduced-motion`.

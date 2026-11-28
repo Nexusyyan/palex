@@ -8,6 +8,7 @@
 //!   idle/active/warn) and tooltip whenever cross-device sync state changes.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -276,7 +277,12 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 position,
                 ..
             } => {
-                toggle_tray_popup(tray.app_handle(), position);
+                // Spawn off the main event-loop callback so lazy WebView2 creation on Windows
+                // cannot deadlock the STA message pump.
+                let app_handle = tray.app_handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    toggle_tray_popup(&app_handle, position);
+                });
             }
             _ => {}
         });
@@ -386,8 +392,29 @@ fn ensure_tray_popup(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     Ok(popup)
 }
 
+static TRAY_POPUP_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct TrayBusyGuard(&'static AtomicBool);
+
+impl TrayBusyGuard {
+    fn try_acquire(flag: &'static AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for TrayBusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Toggles the custom Warm Paper tray popover anchored cleanly near `click_pos`.
 pub fn toggle_tray_popup(app: &AppHandle, click_pos: PhysicalPosition<f64>) {
+    let Some(_guard) = TrayBusyGuard::try_acquire(&TRAY_POPUP_BUSY) else {
+        return;
+    };
     let Ok(popup) = ensure_tray_popup(app) else {
         return;
     };
@@ -516,5 +543,17 @@ mod tests {
         assert!(load_tray_icon(false, false).is_some());
         assert!(load_tray_icon(true, false).is_some());
         assert!(load_tray_icon(false, true).is_some());
+    }
+
+    #[test]
+    fn tray_busy_guard_prevents_concurrent_toggle_races() {
+        static TEST_TRAY_FLAG: AtomicBool = AtomicBool::new(false);
+
+        let guard = TrayBusyGuard::try_acquire(&TEST_TRAY_FLAG);
+        assert!(guard.is_some());
+        assert!(TrayBusyGuard::try_acquire(&TEST_TRAY_FLAG).is_none());
+
+        drop(guard);
+        assert!(TrayBusyGuard::try_acquire(&TEST_TRAY_FLAG).is_some());
     }
 }

@@ -1047,3 +1047,144 @@ async fn extensions_listing_refresh_and_file_search_backend_diagnostics() {
     host.state.shutdown_async().await;
     drop(host.dir);
 }
+
+#[tokio::test]
+async fn smart_eval_turkish_lira_aliases_and_commands_tab_shortcut_catalog() {
+    let host = TestHost::new();
+
+    // 1. Standard ISO-4217 codes and localized Chinese currency aliases resolve cleanly (TRY, AUD).
+    for (sample, expected_pair) in [
+        ("3600 TRY", "TRY -> CNY"),
+        ("3600\u{91CC}\u{62C9}", "TRY -> CNY"),
+        ("3600 \u{571F}\u{8033}\u{5176}\u{91CC}\u{62C9}", "TRY -> CNY"),
+        ("100\u{6FB3}\u{5143}", "AUD -> CNY"),
+        ("100\u{6FB3}\u{5E01}", "AUD -> CNY"),
+    ] {
+        let fx = host
+            .state
+            .search_palette_async(sample, PaletteTab::All, 10, Some(1), None)
+            .await
+            .expect("search localized currency");
+        let item = fx
+            .items
+            .iter()
+            .find(|i| i.provider_id.as_deref() == Some("builtin.smart_eval"))
+            .unwrap_or_else(|| panic!("expected currency result for `{sample}`"));
+        assert!(item.title.contains("CNY"), "unexpected title for {sample}: {}", item.title);
+        assert!(
+            item.subtitle.contains(expected_pair),
+            "unexpected subtitle for {sample}: {}",
+            item.subtitle
+        );
+    }
+    // Non-standard country code `TUR` must not match TRY.
+    let tur_fx = host
+        .state
+        .search_palette_async("3600 TUR", PaletteTab::All, 10, Some(1), None)
+        .await
+        .expect("search 3600 TUR");
+    assert!(
+        !tur_fx
+            .items
+            .iter()
+            .any(|i| i.provider_id.as_deref() == Some("builtin.smart_eval")),
+        "country code TUR must not resolve as a currency"
+    );
+
+    // 2. Register an external Tier 2 plugin manifest and verify the Commands tab lists built-ins,
+    // quicklinks, and external plugin triggers without spawning any child process.
+    let demo_dir = host.plugins_dir.join("note-ext");
+    fs::create_dir_all(&demo_dir).expect("create plugin dir");
+    fs::write(demo_dir.join("plugin.sh"), "#!/bin/sh\nexit 0\n").expect("write entry");
+    let manifest_json = serde_json::json!({
+        "apiVersion": 1,
+        "id": "ext.quick-note",
+        "name": "Quick Note",
+        "description": "Capture quick markdown notes",
+        "version": "0.1.0",
+        "entry": "plugin.sh",
+        "triggers": [{ "prefix": ["note"] }],
+        "policy": "instant",
+        "timeoutMs": 500,
+        "idleTimeoutMs": 15000,
+        "permissions": [],
+        "settingsSchema": []
+    });
+    fs::write(
+        demo_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest_json).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+    host.state.refresh_extensions().await.expect("refresh plugins");
+
+    let catalog = host
+        .state
+        .search_palette_async("", PaletteTab::Commands, 50, Some(2), None)
+        .await
+        .expect("search commands tab");
+    assert!(catalog.command_count >= 15);
+    assert_eq!(catalog.items.len(), catalog.command_count);
+    assert!(catalog.items.iter().any(|i| i.id == "shortcut:file_search"));
+    assert!(catalog.items.iter().any(|i| i.id == "shortcut:translator"));
+    assert!(catalog.items.iter().any(|i| i.id == "shortcut:quicklink:g"));
+    assert!(catalog.items.iter().any(|i| i.id == "shortcut:plugin:ext.quick-note"));
+    assert!(
+        !host
+            .state
+            .provider_hub()
+            .plugin_manager()
+            .get_provider("ext.quick-note")
+            .expect("plugin handle")
+            .is_running(),
+        "browsing Commands tab must never spawn external plugin subprocesses"
+    );
+
+    // 3. Filtering Commands tab by trigger or Chinese keyword narrows cleanly.
+    let filtered = host
+        .state
+        .search_palette_async("\u{7FFB}\u{8BD1}", PaletteTab::Commands, 20, Some(3), None)
+        .await
+        .expect("filter commands by Chinese keyword");
+    let tr_shortcut = filtered
+        .items
+        .iter()
+        .find(|i| i.id == "shortcut:translator")
+        .expect("translator shortcut match");
+
+    // 4. Executing a shortcut catalog item returns `replace_input` with its active trigger.
+    let applied = host
+        .state
+        .execute_palette_item_with_context_async(
+            &tr_shortcut.id,
+            tr_shortcut.category,
+            ExecuteMode::Default,
+            Some("apply"),
+            tr_shortcut.provider_id.as_deref(),
+            tr_shortcut.payload.clone(),
+            false,
+        )
+        .await
+        .expect("apply shortcut");
+    assert_eq!(applied.response.action, "replace_input");
+    assert_eq!(applied.response.replace_query.as_deref(), Some("tr "));
+
+    // 5. Executing `open_settings` opens Settings -> Extensions.
+    let cfg = host
+        .state
+        .execute_palette_item_with_context_async(
+            &tr_shortcut.id,
+            tr_shortcut.category,
+            ExecuteMode::Default,
+            Some("open_settings"),
+            tr_shortcut.provider_id.as_deref(),
+            tr_shortcut.payload.clone(),
+            false,
+        )
+        .await
+        .expect("configure shortcut");
+    assert!(cfg.open_settings);
+    assert_eq!(cfg.open_settings_section.as_deref(), Some("extensions"));
+
+    host.state.shutdown_async().await;
+    drop(host.dir);
+}

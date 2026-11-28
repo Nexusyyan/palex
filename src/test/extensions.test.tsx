@@ -547,4 +547,51 @@ describe("Palex Extensible Providers & Detail Pane UI", () => {
     expect(formatFileSearchBadge(everything)).toBe("Everything IPC (v1.5 pipe)");
     expect(formatFileSearchBanner(everything)).toBe("Everything IPC: Connected in 3 ms");
   });
+
+  it("converts ISO and localized Chinese currency aliases (TRY / AUD), browses Commands tab shortcuts, and handles global Escape when input is blurred", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const input = await screen.findByRole("combobox");
+
+    // 1. Standard TRY and Chinese currency aliases (`3600\u91CC\u62C9`, `100\u6FB3\u5E01`) convert cleanly to CNY.
+    await user.type(input, "3600\u91CC\u62C9");
+    expect(await screen.findByText(/CNY$/)).toBeInTheDocument();
+    expect(screen.getByText(/3600 TRY -> CNY/)).toBeInTheDocument();
+
+    await user.clear(input);
+    await user.type(input, "100\u6FB3\u5E01");
+    expect(await screen.findByText(/100 AUD -> CNY/)).toBeInTheDocument();
+
+    // 2. Global Escape works even after blurring the search input onto document.body!
+    input.blur();
+    expect(document.activeElement).not.toBe(input);
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await waitFor(() => {
+      expect(input).toHaveValue("");
+    });
+
+    // Blur again with empty query and press Escape -> dismisses palette cleanly.
+    input.blur();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(await screen.findByText("Palette dismissed (preview mode)")).toBeInTheDocument();
+
+    // 3. Switch to Commands tab, filter shortcuts, inspect detail pane, and apply a shortcut.
+    const commandsTab = screen.getByRole("tab", { name: /Commands/i });
+    await user.click(commandsTab);
+    const listbox = screen.getByRole("listbox");
+    expect(await within(listbox).findByText("File Search")).toBeInTheDocument();
+    expect(within(listbox).getByText("Snippets Vault")).toBeInTheDocument();
+
+    await user.type(input, "tr");
+    const detailPane = await screen.findByLabelText("Detail Preview");
+    expect(await within(detailPane).findByText("Translator")).toBeInTheDocument();
+    expect(within(listbox).getAllByRole("option")[0]).toHaveTextContent("Translator");
+    expect(within(detailPane).getByRole("button", { name: "Use Command" })).toBeInTheDocument();
+
+    await user.click(within(detailPane).getByRole("button", { name: "Use Command" }));
+    const scopePill = await screen.findByTestId("palex-scope-pill");
+    expect(scopePill).toHaveTextContent("Translate");
+    expect(screen.getByRole("tab", { name: /^All$/i })).toHaveAttribute("aria-selected", "true");
+  });
 });
