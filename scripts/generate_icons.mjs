@@ -5,7 +5,7 @@
 //   - src-tauri/icons/logo.svg                 (1024x1024 master vector)
 //   - public/favicon.svg                       (32x32 full-bleed web favicon vector)
 //   - src-tauri/icons/icon.png                 (1024x1024 4x4 MSAA master PNG)
-//   - src-tauri/icons/tray-icon.png            (44x44 6x6 MSAA monochrome template PNG)
+//   - src-tauri/icons/tray-icon.png            (48x48 6x6 MSAA monochrome template PNG)
 //   - src-tauri/icons/tray-{template,light,dark}{,-active,-warn}.png (9 tray variants)
 
 import fs from "node:fs";
@@ -273,23 +273,24 @@ function renderAppIconPng(size) {
   return encodeRgbaPng(size, size, rgba);
 }
 
-// Renders a crisp MSAA Twin-Sync Interlock tray PNG with optional bottom-right
-// status indicator dot carved cleanly out of the mark for high-DPI legibility.
+// Renders a crisp MSAA hollow-back + solid-front Twin-Sync Interlock tray PNG with
+// full optical presence, zero muddy semi-transparent fills (critical for Windows
+// CreateIcon alpha handling and translucent macOS wallpapers), and an optional
+// bottom-right status indicator dot carved cleanly out of the mark.
 function renderTrayVariantPng(size, options = {}) {
   const {
-    inkRgb = [43, 41, 38],
+    inkRgb = [26, 25, 23],
     dotRgb = null,
-    secondaryAlpha = 0.45,
   } = options;
   const rgba = Buffer.alloc(size * size * 4);
   const samples = 6;
   const invSamples = 1 / (samples * samples);
   const invScale = 24 / size;
 
-  const dotCx = 19.2;
-  const dotCy = 19.2;
-  const dotR = 3.1;
-  const cutoutR = 4.45;
+  const dotCx = 19.6;
+  const dotCy = 19.6;
+  const dotR = 3.4;
+  const cutoutR = 4.85;
 
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
@@ -318,25 +319,22 @@ function renderTrayVariantPng(size, options = {}) {
             }
           }
 
-          // Upper-left card (x=3.2..14.4, y=3.4..14.6, rx=3.2)
-          const inUpperLeft = sdRoundedBox(u, v, 8.8, 9.0, 5.6, 5.6, 3.2) <= 0;
-
-          // Lower-right card (x=9.2..20.8, y=9.4..21.0, rx=3.4) with 4-point spark cutout
-          const inLowerRightBox = sdRoundedBox(u, v, 15.0, 15.2, 5.8, 5.8, 3.4) <= 0;
+          // Front card (lower-right, x=8.1..22.1, y=8.1..22.1, rx=3.8) with bold 4-point spark cutout
+          const dFront = sdRoundedBox(u, v, 15.1, 15.1, 7.0, 7.0, 3.8);
+          // Clean breathing halo separating the hollow upper-left outline from the solid front card
+          const dFrontGap = sdRoundedBox(u, v, 15.1, 15.1, 8.25, 8.25, 4.5);
+          // Back card (upper-left, x=1.7..15.3, y=1.7..15.3, rx=3.6, crisp 2.15 stroke)
+          const dBack = sdRoundedBox(u, v, 8.5, 8.5, 6.8, 6.8, 3.6);
+          const inBackStroke = dBack <= 0 && dBack >= -2.15 && dFrontGap > 0;
           const inSparkHole =
-            inLowerRightBox && isInsideFourPointSpark(u, v, 15.0, 14.4, 2.6, 0.35, 0.8);
-          const inLowerRight = inLowerRightBox && !inSparkHole;
+            dFront <= 0 && isInsideFourPointSpark(u, v, 14.7, 14.5, 3.55, 0.45, 1.05);
+          const inFront = dFront <= 0 && !inSparkHole;
 
-          let sampleAlpha = 0;
-          if (inUpperLeft) sampleAlpha = secondaryAlpha;
-          if (inLowerRight) sampleAlpha = 1.0;
-
-          if (sampleAlpha > 0) {
-            const a255 = sampleAlpha * 255;
-            accR += inkRgb[0] * a255;
-            accG += inkRgb[1] * a255;
-            accB += inkRgb[2] * a255;
-            accA += a255;
+          if (inFront || inBackStroke) {
+            accR += inkRgb[0] * 255;
+            accG += inkRgb[1] * 255;
+            accB += inkRgb[2] * 255;
+            accA += 255;
           }
         }
       }
@@ -357,9 +355,8 @@ function renderTrayVariantPng(size, options = {}) {
 
 function renderTrayTemplatePng(size) {
   return renderTrayVariantPng(size, {
-    inkRgb: [43, 41, 38],
+    inkRgb: [26, 25, 23],
     dotRgb: null,
-    secondaryAlpha: 0.45,
   });
 }
 
@@ -423,19 +420,19 @@ function main() {
   fs.writeFileSync(svgPath, buildMasterSvg(), "utf8");
   fs.writeFileSync(faviconPath, buildFaviconSvg(), "utf8");
   fs.writeFileSync(masterPngPath, renderAppIconPng(1024));
-  fs.writeFileSync(trayPngPath, renderTrayTemplatePng(44));
+  fs.writeFileSync(trayPngPath, renderTrayTemplatePng(48));
 
-  // 9 state-aware tray icon variants (macOS template + light/dark taskbar x idle/active/warn).
+  // 9 state-aware tray icon variants (48x48 = integer 3x/2x for Windows 16/24px DPI and crisp @2x macOS).
   const trayVariants = [
-    { name: "tray-template.png", size: 44, inkRgb: [43, 41, 38], dotRgb: null, secondaryAlpha: 0.45 },
-    { name: "tray-template-active.png", size: 44, inkRgb: [43, 41, 38], dotRgb: [45, 134, 83], secondaryAlpha: 0.48 },
-    { name: "tray-template-warn.png", size: 44, inkRgb: [43, 41, 38], dotRgb: [217, 119, 6], secondaryAlpha: 0.48 },
-    { name: "tray-light.png", size: 44, inkRgb: [43, 41, 38], dotRgb: null, secondaryAlpha: 0.48 },
-    { name: "tray-light-active.png", size: 44, inkRgb: [43, 41, 38], dotRgb: [45, 134, 83], secondaryAlpha: 0.48 },
-    { name: "tray-light-warn.png", size: 44, inkRgb: [43, 41, 38], dotRgb: [217, 119, 6], secondaryAlpha: 0.48 },
-    { name: "tray-dark.png", size: 44, inkRgb: [251, 250, 248], dotRgb: null, secondaryAlpha: 0.56 },
-    { name: "tray-dark-active.png", size: 44, inkRgb: [251, 250, 248], dotRgb: [74, 222, 128], secondaryAlpha: 0.56 },
-    { name: "tray-dark-warn.png", size: 44, inkRgb: [251, 250, 248], dotRgb: [251, 191, 36], secondaryAlpha: 0.56 },
+    { name: "tray-template.png", size: 48, inkRgb: [26, 25, 23], dotRgb: null },
+    { name: "tray-template-active.png", size: 48, inkRgb: [26, 25, 23], dotRgb: [22, 163, 74] },
+    { name: "tray-template-warn.png", size: 48, inkRgb: [26, 25, 23], dotRgb: [217, 119, 6] },
+    { name: "tray-light.png", size: 48, inkRgb: [26, 25, 23], dotRgb: null },
+    { name: "tray-light-active.png", size: 48, inkRgb: [26, 25, 23], dotRgb: [22, 163, 74] },
+    { name: "tray-light-warn.png", size: 48, inkRgb: [26, 25, 23], dotRgb: [217, 119, 6] },
+    { name: "tray-dark.png", size: 48, inkRgb: [252, 251, 249], dotRgb: null },
+    { name: "tray-dark-active.png", size: 48, inkRgb: [252, 251, 249], dotRgb: [74, 222, 128] },
+    { name: "tray-dark-warn.png", size: 48, inkRgb: [252, 251, 249], dotRgb: [251, 191, 36] },
   ];
   for (const variant of trayVariants) {
     const outPath = path.join(ICONS_DIR, variant.name);
@@ -444,7 +441,6 @@ function main() {
       renderTrayVariantPng(variant.size, {
         inkRgb: variant.inkRgb,
         dotRgb: variant.dotRgb,
-        secondaryAlpha: variant.secondaryAlpha,
       }),
     );
     console.log(`Generated ${path.relative(ROOT, outPath)} (${variant.size}x${variant.size})`);
@@ -460,7 +456,7 @@ function main() {
   console.log(`Generated ${path.relative(ROOT, svgPath)}`);
   console.log(`Generated ${path.relative(ROOT, faviconPath)}`);
   console.log(`Generated ${path.relative(ROOT, masterPngPath)} (1024x1024)`);
-  console.log(`Generated ${path.relative(ROOT, trayPngPath)} (44x44 template)`);
+  console.log(`Generated ${path.relative(ROOT, trayPngPath)} (48x48 template)`);
   console.log(`Generated ${path.relative(ROOT, icoPath)} (${icoSizes.join(",")})`);
 }
 

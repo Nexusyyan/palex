@@ -96,14 +96,14 @@ Canonical token source: `src/styles/tokens.css` (copied verbatim from `ui-style-
   - Frosted upper-left card: `#fbfaf8` at `0.48` opacity with `#fbfaf8` (`0.92`) upper-left dot
   - Lower-right primary card: `#ffffff` -> `#f6f0e6` vertical warm-paper gradient over `#7c2110` (`0.22`) drop shadow
   - Center overlap lens & accents: `#df583b` (`0.14`) overlap tint, `#cf4529` 4-point sync spark, `#cf4529` (`0.28`) bottom content bar
-- **Monochrome Tray & In-App Mark**: `24x24` `currentColor` geometric silhouette pairing the `0.45`-opacity upper-left rounded card with an even-odd lower-right card punched by the central 4-point spark, adapting seamlessly to Light/Dark themes and macOS template menu-bar rendering.
+- **Monochrome Tray & In-App Mark**: `24x24` `currentColor` geometric silhouette pairing a crisp hollow-outline upper-left rounded card (separated by a clean breathing gap, zero muddy semi-transparent fills) with a solid lower-right card punched by a bold 4-point spark, adapting seamlessly to Windows 11 Light/Dark taskbars and macOS `NSAppearance` / template menu-bar rendering.
 - **Canonical Master Vector & Reproducible Generator**:
   - Master SVG: `src-tauri/icons/logo.svg` (`1024x1024`)
   - Deterministic zero-dependency generator: `node scripts/generate_icons.mjs` (writes `src-tauri/icons/logo.svg`, `public/favicon.svg`, `src-tauri/icons/icon.png`, `src-tauri/icons/tray-icon.png`, and the 9-variant state-aware tray set `src-tauri/icons/tray-{template,light,dark}{,-active,-warn}.png`)
   - Multi-size desktop bundle generation: `pnpm tauri icon src-tauri/icons/icon.png` (desktop targets only; remove mobile/StoreLogo extras if generated)
 - **Synchronized Brand Surfaces**:
   - Desktop & taskbar bundles: `src-tauri/icons/{logo.svg, icon.png, 32x32.png, 64x64.png, 128x128.png, 128x128@2x.png, icon.icns, icon.ico}`
-  - Menu bar / system tray icons & custom popover: `src-tauri/icons/tray-icon.png` + 9 state-aware variants `tray-{template,light,dark}{,-active,-warn}.png` (`44x44` `@2x` PNGs) backing the custom `312x456` Warm Paper frameless tray popover (`src/components/TrayPopup.tsx`, `src-tauri/src/tray.rs`)
+  - Menu bar / system tray icons & custom popover: `src-tauri/icons/tray-icon.png` + 9 state-aware variants `tray-{template,light,dark}{,-active,-warn}.png` (`48x48` high-DPI PNGs) backing the custom `312x456` Warm Paper frameless tray popover (`src/components/TrayPopup.tsx`, `src-tauri/src/tray.rs`)
   - Web favicon: `public/favicon.svg` (`32x32` full-bleed `viewBox="96 96 832 832"`) linked from `index.html`
   - In-app brand component: `src/components/BrandLogo.tsx` (`variant="mono" | "tile"`, re-exported as `PalexLogoMark` from `src/components/Icons.tsx`) used in the Settings TitleBar (`src/components/SettingsView.tsx`)
   - GitHub Social Preview: `assets/social-preview.svg` and `assets/social-preview.png` (`1280x640`)
