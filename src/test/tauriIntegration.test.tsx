@@ -1005,7 +1005,7 @@ describe("Tauri runtime integration", () => {
     render(<App initialView="settings" />);
 
     expect(await screen.findByText("Software Updates")).toBeInTheDocument();
-    expect(screen.getByText("v0.1.1")).toBeInTheDocument();
+    expect(await screen.findByText("v0.1.1")).toBeInTheDocument();
 
     // Toggle automatic update checks and verify update_settings IPC payload.
     const autoSwitch = screen.getByRole("switch", {
