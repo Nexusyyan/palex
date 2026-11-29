@@ -302,6 +302,7 @@ export function CommandPalette({
   const baseItemsRef = useRef<PaletteResultItem[]>([]);
   const patchedByProviderRef = useRef<Map<string, PaletteResultItem[]>>(new Map());
   const activeTaskIdRef = useRef<string | null>(null);
+  const justCopiedRef = useRef(false);
 
   const scopeLabels = useMemo(
     () => ({
@@ -486,14 +487,20 @@ export function CommandPalette({
   useEffect(() => {
     inputRef.current?.focus();
     const handleWindowFocus = () => {
+      justCopiedRef.current = false;
       inputRef.current?.focus();
     };
+    const handleWindowBlur = () => {
+      justCopiedRef.current = false;
+    };
     window.addEventListener("focus", handleWindowFocus);
+    window.addEventListener("blur", handleWindowBlur);
 
     let mounted = true;
     let unlistenOpened: (() => void) | null = null;
     void subscribePaletteOpened(() => {
       if (mounted) {
+        justCopiedRef.current = false;
         inputRef.current?.focus();
       }
     }).then((fn) => {
@@ -507,6 +514,7 @@ export function CommandPalette({
     return () => {
       mounted = false;
       window.removeEventListener("focus", handleWindowFocus);
+      window.removeEventListener("blur", handleWindowBlur);
       if (unlistenOpened) unlistenOpened();
     };
   }, []);
@@ -537,6 +545,8 @@ export function CommandPalette({
           // Ignore clipboard write restrictions in headless contexts.
         }
       }
+      justCopiedRef.current = true;
+      inputRef.current?.focus();
       onNotify(toastMessage ?? t("toast.copied"));
     },
     [onNotify, t],
@@ -544,6 +554,7 @@ export function CommandPalette({
 
   const applyInputValue = useCallback(
     (nextValue: string, allowScopeDetect: boolean) => {
+      justCopiedRef.current = false;
       setPendingConfirm(null);
       setActiveDetail(null);
       activeTaskIdRef.current = null;
@@ -563,6 +574,7 @@ export function CommandPalette({
   );
 
   const handleExitScope = useCallback(() => {
+    justCopiedRef.current = false;
     setLockedScope(null);
     setResponseScope(null);
     setPendingConfirm(null);
@@ -593,6 +605,7 @@ export function CommandPalette({
         });
 
         if (res.needsConfirmation) {
+          justCopiedRef.current = false;
           setPendingConfirm({
             item,
             mode,
@@ -606,6 +619,7 @@ export function CommandPalette({
         setPendingConfirm(null);
 
         if (typeof res.replaceQuery === "string" && res.replaceQuery.length > 0) {
+          justCopiedRef.current = false;
           setTab("all");
           setLockedScope(null);
           setResponseScope(null);
@@ -631,6 +645,7 @@ export function CommandPalette({
         }
 
         if (res.detail) {
+          justCopiedRef.current = false;
           setActiveDetail(res.detail);
           if (res.detail.kind === "terminal_stream") {
             activeTaskIdRef.current = res.taskId ?? res.detail.taskId ?? null;
@@ -677,6 +692,8 @@ export function CommandPalette({
           return;
         }
         if (res.action === "copied_calculator") {
+          justCopiedRef.current = true;
+          inputRef.current?.focus();
           onNotify(t("toast.copiedValue", { value: res.message || item.calculatorValue || "" }));
           return;
         }
@@ -686,7 +703,15 @@ export function CommandPalette({
           res.action === "copied_path" ||
           res.action === "copied_text"
         ) {
+          justCopiedRef.current = true;
+          inputRef.current?.focus();
           onNotify(t("toast.copied"));
+          return;
+        }
+        if (res.action.startsWith("copied_")) {
+          justCopiedRef.current = true;
+          inputRef.current?.focus();
+          onNotify(res.message || t("toast.copied"));
           return;
         }
         if (res.action === "launched_app") {
@@ -745,6 +770,7 @@ export function CommandPalette({
   const handleTogglePin = useCallback(
     async (clipId: string) => {
       try {
+        justCopiedRef.current = false;
         const res = await togglePinClip({ id: clipId });
         if (
           query.trim().length > 0 ||
@@ -773,6 +799,7 @@ export function CommandPalette({
   const handleDeleteClip = useCallback(
     async (clipId: string) => {
       try {
+        justCopiedRef.current = false;
         const wasPinned = Boolean(
           items.find((entry) => entry.clip?.id === clipId)?.clip?.pinned,
         );
@@ -819,8 +846,17 @@ export function CommandPalette({
 
   const windowKeyDownRef = useRef<(event: globalThis.KeyboardEvent) => void>(() => {});
 
+  const dismissPalette = () => {
+    justCopiedRef.current = false;
+    if (isTauriRuntime()) {
+      void hidePaletteWindow();
+    } else {
+      onNotify(t("toast.paletteHidden"));
+    }
+  };
+
   windowKeyDownRef.current = (event: globalThis.KeyboardEvent) => {
-    if (event.defaultPrevented) {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) {
       return;
     }
     const mod = (event.metaKey || event.ctrlKey) && !event.altKey;
@@ -828,6 +864,7 @@ export function CommandPalette({
 
     if (mod && event.key === ",") {
       event.preventDefault();
+      justCopiedRef.current = false;
       onOpenSettings();
       return;
     }
@@ -835,8 +872,13 @@ export function CommandPalette({
     if (event.key === "Escape") {
       event.preventDefault();
       if (pendingConfirm) {
+        justCopiedRef.current = false;
         setPendingConfirm(null);
         inputRef.current?.focus();
+        return;
+      }
+      if (justCopiedRef.current) {
+        dismissPalette();
         return;
       }
       if (activeDetail) {
@@ -854,10 +896,8 @@ export function CommandPalette({
         setResponseScope(null);
         setSelectedIndex(0);
         inputRef.current?.focus();
-      } else if (isTauriRuntime()) {
-        void hidePaletteWindow();
       } else {
-        onNotify(t("toast.paletteHidden"));
+        dismissPalette();
       }
       return;
     }
@@ -867,6 +907,7 @@ export function CommandPalette({
         return;
       }
       event.preventDefault();
+      justCopiedRef.current = false;
       if (items.length > 0) {
         setPendingConfirm(null);
         setSelectedIndex((prev) => (prev + 1) % items.length);
@@ -879,6 +920,7 @@ export function CommandPalette({
         return;
       }
       event.preventDefault();
+      justCopiedRef.current = false;
       if (items.length > 0) {
         setPendingConfirm(null);
         setSelectedIndex((prev) => (prev - 1 + items.length) % items.length);
@@ -1512,6 +1554,7 @@ export function CommandPalette({
                   aria-selected={active}
                   className={`palex-tab-pill${active ? " palex-tab-pill--active" : ""}`}
                   onClick={() => {
+                    justCopiedRef.current = false;
                     setLockedScope(null);
                     setTab(tabId);
                     setSelectedIndex(0);
@@ -1640,6 +1683,7 @@ export function CommandPalette({
                       setSelectedIndex(idx);
                       const defaultAction = item.actions?.find((a) => a.isDefault);
                       void handleExecute(item, "default", defaultAction?.id);
+                      inputRef.current?.focus();
                     }}
                   >
                     {renderRowIcon(item)}

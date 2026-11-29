@@ -805,4 +805,135 @@ describe("Tauri runtime integration", () => {
     });
     expect(document.activeElement).toBe(input);
   });
+
+  it("hides the Command Palette immediately on Escape after copying (even when query is active or focus left the input)", async () => {
+    const user = userEvent.setup();
+    setTauriRuntime(true);
+    window.history.replaceState(null, "", "/");
+
+    const clipItem = {
+      id: "clip:esc-test-1",
+      category: "clipboard",
+      title: "cargo clippy --workspace",
+      subtitle: "Text - Terminal",
+      score: 100,
+      matchIndices: [],
+      clip: {
+        id: "esc-test-1",
+        kind: "text",
+        previewText: "cargo clippy --workspace",
+        inlineText: "cargo clippy --workspace",
+        byteSize: 24,
+        sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        sourceApp: "Terminal",
+        originDeviceId: "mac-local",
+        originPlatform: "macos",
+        createdAtMs: Date.now(),
+        pinned: false,
+      },
+    };
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings") {
+        return makeDefaultTauriSettings();
+      }
+      if (cmd === "get_sync_status") {
+        return makeDefaultTauriSyncStatus();
+      }
+      if (cmd === "search_palette") {
+        return {
+          items: [clipItem],
+          totalCount: 1,
+          indexedAppCount: 5,
+          clipboardCount: 1,
+          commandCount: 15,
+          queryId: 1,
+          activeScope: null,
+          pendingProviders: [],
+        };
+      }
+      if (cmd === "execute_palette_item") {
+        return {
+          action: "copied_clip",
+          message: "cargo clippy --workspace",
+        };
+      }
+      return undefined;
+    });
+
+    render(<App />);
+    const row = await screen.findByRole("option", { name: /cargo clippy --workspace/i });
+    const searchInput = screen.getByRole("combobox") as HTMLInputElement;
+
+    // 1. Clicking a result row copies the item and pressing Escape immediately hides the palette.
+    await user.click(row);
+    expect(await screen.findByText("Copied to clipboard")).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(invokeMock).toHaveBeenCalledWith("hide_palette_window", {});
+
+    // 2. Typing a query, copying via Enter, then pressing Escape hides immediately on 1st press.
+    invokeMock.mockClear();
+    await user.type(searchInput, "cargo");
+    expect(searchInput.value).toBe("cargo");
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "search_palette",
+        expect.objectContaining({ query: "cargo" }),
+      );
+    });
+    await act(async () => {
+      fireEvent.keyDown(searchInput, { key: "Enter" });
+    });
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "execute_palette_item",
+        expect.objectContaining({ id: "clip:esc-test-1" }),
+      );
+    });
+    await act(async () => {
+      searchInput.blur();
+    });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(invokeMock).toHaveBeenCalledWith("hide_palette_window", {});
+
+    // 3. Typing without copying keeps progressive Escape: 1st clears query, 2nd hides.
+    invokeMock.mockClear();
+    await user.clear(searchInput);
+    await user.type(searchInput, "clippy");
+    expect(searchInput.value).toBe("clippy");
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "search_palette",
+        expect.objectContaining({ query: "clippy" }),
+      );
+    });
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+    });
+    expect(searchInput.value).toBe("clippy");
+    expect(invokeMock).not.toHaveBeenCalledWith("hide_palette_window", {});
+
+    await act(async () => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(searchInput.value).toBe("");
+    expect(invokeMock).not.toHaveBeenCalledWith("hide_palette_window", {});
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "search_palette",
+        expect.objectContaining({ query: "" }),
+      );
+    });
+
+    await act(async () => {
+      searchInput.blur();
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(invokeMock).toHaveBeenCalledWith("hide_palette_window", {});
+  });
 });
