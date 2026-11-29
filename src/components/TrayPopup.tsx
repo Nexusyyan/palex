@@ -21,6 +21,7 @@ import type {
   SyncMode,
   SyncStatusDto,
   ThemeMode,
+  UpdateStatusDto,
 } from "../types/ipc";
 import { BrandLogo } from "./BrandLogo";
 import {
@@ -41,6 +42,7 @@ import { SegmentedControl } from "./SegmentedControl";
 interface TrayPopupProps {
   settings: AppSettings;
   syncStatus: SyncStatusDto;
+  updateStatus?: UpdateStatusDto;
   resolvedTheme: ResolvedTheme;
   onUpdateSettings: (next: AppSettings, toastMessage?: string) => Promise<void>;
   onOpenPalette: () => void;
@@ -52,6 +54,7 @@ interface TrayPopupProps {
 export function TrayPopup({
   settings,
   syncStatus,
+  updateStatus,
   resolvedTheme,
   onUpdateSettings,
   onOpenPalette,
@@ -453,7 +456,14 @@ export function TrayPopup({
               <SettingsIcon size={14} />
               <span>{t("tray.openSettings")}</span>
             </span>
-            <ChevronRightIcon size={13} />
+            <span className="palex-tray-menu-right">
+              {updateStatus?.phase === "available" && updateStatus.latestVersion && (
+                <span className="palex-tag palex-tag--peach ui-tabular">
+                  {t("tray.updateBadge", { version: updateStatus.latestVersion })}
+                </span>
+              )}
+              <ChevronRightIcon size={13} />
+            </span>
           </button>
 
           <button

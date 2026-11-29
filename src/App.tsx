@@ -5,14 +5,19 @@ import { SettingsView } from "./components/SettingsView";
 import { TrayPopup } from "./components/TrayPopup";
 import { I18nProvider, translate } from "./lib/i18n";
 import {
+  checkForUpdates,
   closeCurrentWindow,
   getSettings,
   getSyncStatus,
+  getUpdateStatus,
+  installUpdate,
   isTauriRuntime,
+  openReleasePage,
   openSettingsWindow,
   subscribeSettingsSection,
   subscribeSettingsUpdated,
   subscribeSyncStatus,
+  subscribeUpdateStatus,
   updateSettings,
 } from "./lib/ipc";
 import {
@@ -33,6 +38,7 @@ import type {
   SettingsSectionId,
   SyncStatusDto,
   ThemeMode,
+  UpdateStatusDto,
 } from "./types/ipc";
 
 export type AppViewMode = "palette" | "settings" | "tray";
@@ -103,6 +109,7 @@ function createFallbackSettings(): AppSettings {
     clipboardRetentionDays: 30,
     denylistApps: [...DEFAULT_DENYLIST_APPS],
     launchAtLogin: false,
+    autoCheckUpdates: true,
     syncEnabled: false,
     syncMode: "relay",
     relayUrl: "",
@@ -129,6 +136,23 @@ const DEFAULT_SYNC_STATUS: SyncStatusDto = {
   message: null,
 };
 
+const DEFAULT_UPDATE_STATUS: UpdateStatusDto = {
+  phase: "idle",
+  currentVersion: "0.1.1",
+  latestVersion: null,
+  releaseTag: null,
+  releaseNotes: null,
+  releaseUrl: null,
+  publishedAt: null,
+  assetName: null,
+  assetSize: null,
+  downloadedBytes: 0,
+  totalBytes: null,
+  canSelfInstall: true,
+  checkedAtMs: null,
+  message: null,
+};
+
 export function App({ initialView }: { initialView?: AppViewMode }) {
   const [view, setView] = useState<AppViewMode>(
     () => initialView ?? resolveInitialView(),
@@ -138,6 +162,7 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
   );
   const [settings, setSettings] = useState<AppSettings>(createFallbackSettings);
   const [syncStatus, setSyncStatus] = useState<SyncStatusDto>(DEFAULT_SYNC_STATUS);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusDto>(DEFAULT_UPDATE_STATUS);
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
     resolveTheme(resolveInitialThemeHint()),
   );
@@ -157,13 +182,17 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
 
   const refreshSettingsAndSync = useCallback(async () => {
     try {
-      const [loadedSettings, loadedSync] = await Promise.all([
+      const [loadedSettings, loadedSync, loadedUpdate] = await Promise.all([
         getSettings(),
         getSyncStatus(),
+        getUpdateStatus().catch(() => null),
       ]);
       setSettings(loadedSettings);
       if (loadedSync) {
         setSyncStatus(loadedSync);
+      }
+      if (loadedUpdate) {
+        setUpdateStatus(loadedUpdate);
       }
     } catch {
       // Keep current state if backend is unavailable.
@@ -196,6 +225,15 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
       })
       .catch(() => {
         // Keep default disabled status if backend is unavailable.
+      });
+
+    void getUpdateStatus()
+      .then((status) => {
+        if (!active || !status) return;
+        setUpdateStatus(status);
+      })
+      .catch(() => {
+        // Keep default idle status if backend is unavailable.
       });
 
     let unlistenSettings: (() => void) | null = null;
@@ -237,11 +275,25 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
       }
     });
 
+    let unlistenUpdate: (() => void) | null = null;
+    void subscribeUpdateStatus((next) => {
+      if (active) {
+        setUpdateStatus(next);
+      }
+    }).then((fn) => {
+      if (active) {
+        unlistenUpdate = fn;
+      } else {
+        fn();
+      }
+    });
+
     return () => {
       active = false;
       if (unlistenSettings) unlistenSettings();
       if (unlistenSync) unlistenSync();
       if (unlistenSection) unlistenSection();
+      if (unlistenUpdate) unlistenUpdate();
     };
   }, []);
 
@@ -343,17 +395,89 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
     syncBrowserUrlView("palette");
   }, [syncBrowserUrlView]);
 
+  const handleCheckForUpdates = useCallback(async () => {
+    try {
+      const next = await checkForUpdates();
+      setUpdateStatus(next);
+      if (next.phase === "available" && next.latestVersion) {
+        notify(
+          translate(settings.locale, "toast.updateAvailable", {
+            version: next.latestVersion,
+          }),
+        );
+      } else if (next.phase === "up_to_date") {
+        notify(
+          translate(settings.locale, "toast.updateUpToDate", {
+            version: next.currentVersion,
+          }),
+        );
+      } else if (next.phase === "error") {
+        notify(next.message || translate(settings.locale, "toast.updateError"));
+      }
+    } catch (err) {
+      const fallback = translate(settings.locale, "toast.updateError");
+      const detail = err instanceof Error && err.message ? err.message : fallback;
+      setUpdateStatus((prev) => ({
+        ...prev,
+        phase: "error",
+        message: detail,
+      }));
+      notify(detail);
+    }
+  }, [notify, settings.locale]);
+
+  const handleInstallUpdate = useCallback(async () => {
+    try {
+      const next = await installUpdate();
+      setUpdateStatus(next);
+      if (next.phase === "installing") {
+        notify(
+          translate(settings.locale, "toast.updateInstalling", {
+            version: next.latestVersion || next.currentVersion,
+          }),
+        );
+      } else if (next.phase === "error") {
+        notify(next.message || translate(settings.locale, "toast.updateError"));
+      }
+    } catch (err) {
+      const fallback = translate(settings.locale, "toast.updateError");
+      const detail = err instanceof Error && err.message ? err.message : fallback;
+      setUpdateStatus((prev) => ({
+        ...prev,
+        phase: "error",
+        message: detail,
+      }));
+      notify(detail);
+    }
+  }, [notify, settings.locale]);
+
+  const handleOpenReleasePage = useCallback(async () => {
+    try {
+      await openReleasePage();
+    } catch (err) {
+      const detail =
+        err instanceof Error && err.message
+          ? err.message
+          : translate(settings.locale, "toast.updateError");
+      notify(detail);
+    }
+  }, [notify, settings.locale]);
+
   return (
     <I18nProvider locale={settings.locale}>
       {view === "settings" ? (
         <SettingsView
           settings={settings}
           syncStatus={syncStatus}
+          updateStatus={updateStatus}
           section={settingsSection}
           resolvedTheme={resolvedTheme}
           onSectionChange={handleSectionChange}
           onUpdateSettings={handleUpdateSettings}
           onRefreshState={refreshSettingsAndSync}
+          onCheckForUpdates={handleCheckForUpdates}
+          onInstallUpdate={handleInstallUpdate}
+          onOpenReleasePage={handleOpenReleasePage}
           onBackToPalette={handleBackToPalette}
           onNotify={notify}
         />
@@ -361,6 +485,7 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
         <TrayPopup
           settings={settings}
           syncStatus={syncStatus}
+          updateStatus={updateStatus}
           resolvedTheme={resolvedTheme}
           onUpdateSettings={handleUpdateSettings}
           onOpenPalette={handleBackToPalette}
@@ -375,6 +500,7 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
           extensions={settings.extensions}
           onToggleTheme={handleToggleTheme}
           onOpenSettings={handleOpenSettings}
+          onCheckUpdates={handleCheckForUpdates}
           onNotify={notify}
         />
       )}

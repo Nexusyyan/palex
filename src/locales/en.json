@@ -66,6 +66,10 @@
         "title": "Toggle Light / Dark Theme",
         "subtitle": "Switch between warm paper light and espresso charcoal dark"
       },
+      "checkUpdates": {
+        "title": "Check for Updates",
+        "subtitle": "Check GitHub Releases for a newer version of Palex"
+      },
       "quit": {
         "title": "Quit Palex",
         "subtitle": "Exit the local launcher and clipboard agent"
@@ -274,7 +278,11 @@
     "providerSecretError": "Unable to update API key",
     "quicklinkAdded": "Added quicklink {keyword}",
     "quicklinkRemoved": "Removed quicklink {keyword}",
-    "extensionsRefreshed": "Reloaded external plugins"
+    "extensionsRefreshed": "Reloaded external plugins",
+    "updateAvailable": "Palex v{version} is available",
+    "updateUpToDate": "Palex v{version} is up to date",
+    "updateInstalling": "Installing v{version} and restarting Palex...",
+    "updateError": "Unable to check for updates"
   },
   "sync": {
     "connected": "Synced",
@@ -313,7 +321,7 @@
       "system": "System"
     },
     "sections": {
-      "generalDesc": "Global activation shortcut, startup preference, and local application index.",
+      "generalDesc": "Global activation shortcut, startup preference, application index, and software updates.",
       "clipboardDesc": "Control how many recent text and thumbnail entries Palex keeps on disk.",
       "privacyDesc": "Keep secrets, password managers, and concealed OS pasteboard items out of history.",
       "syncDesc": "Switch freely between your private relay server and zero-server encrypted LAN P2P sync.",
@@ -328,7 +336,31 @@
       "indexTitle": "Application Index",
       "indexDesc": "Refresh discovered desktop bundles and 64px cached icons.",
       "refreshButton": "Refresh Index",
-      "indexedSummary": "{count} apps indexed"
+      "indexedSummary": "{count} apps indexed",
+      "updatesTitle": "Software Updates",
+      "updatesDesc": "Download signed GitHub Releases with SHA-256 verification and automatic restart.",
+      "updatesCurrentVersion": "v{version}",
+      "updatesCheckButton": "Check for Updates",
+      "updatesChecking": "Checking...",
+      "updatesUpToDate": "Up to date",
+      "updatesAvailableBadge": "v{version} available",
+      "updatesDownloadingBadge": "Downloading {percent}%",
+      "updatesDownloadingIndeterminate": "Downloading...",
+      "updatesVerifyingBadge": "Verifying SHA-256...",
+      "updatesInstallingBadge": "Restarting...",
+      "updatesErrorBadge": "Check failed",
+      "updatesAutoTitle": "Check for Updates Automatically",
+      "updatesAutoDesc": "Checks GitHub Releases once shortly after startup with zero background polling.",
+      "updatesInstallButton": "Download & Restart",
+      "updatesManualDownloadButton": "Download from GitHub",
+      "updatesViewReleaseButton": "Release Notes",
+      "updatesOpenReleasesButton": "Open GitHub Releases",
+      "updatesRetryButton": "Retry",
+      "updatesNotesFallback": "A newer release is ready on GitHub Releases.",
+      "updatesProgressBytes": "{downloaded} / {total} ({percent}%)",
+      "updatesVerifyingNote": "Verifying package SHA-256 checksum and code signature...",
+      "updatesInstallingNote": "Staging update package and restarting Palex...",
+      "updatesManualHint": "In-app self-replace is unavailable for this build path. Download the release manually from GitHub."
     },
     "clipboardFields": {
       "maxItemsTitle": "Maximum Clipboard Items",
@@ -525,6 +557,7 @@
     "copiedLatest": "Copied latest clip",
     "openSettings": "Settings...",
     "openExtensions": "Extensions & Plugins...",
+    "updateBadge": "v{version}",
     "quit": "Quit Palex"
   }
 }

@@ -7,10 +7,10 @@ use std::time::{Duration, UNIX_EPOCH};
 use icns::{IconFamily, IconType, PixelFormat};
 use image::{ImageFormat, Rgba, RgbaImage};
 use palex_core::{
-    CMD_CLEAR_CLIPBOARD, CMD_QUIT, CMD_REFRESH_APPS, CMD_SETTINGS, CMD_TOGGLE_THEME, CoreError,
-    FrecencyStore, IconCache, IconCacheConfig, LauncherEngine, MAX_ICON_EDGE_PX, ResultCategory,
-    SearchFilter, evaluate_expression, fuzzy_score_text, scan_macos_app_bundles,
-    scan_windows_app_entries,
+    CMD_CHECK_UPDATES, CMD_CLEAR_CLIPBOARD, CMD_QUIT, CMD_REFRESH_APPS, CMD_SETTINGS,
+    CMD_TOGGLE_THEME, CoreError, FrecencyStore, IconCache, IconCacheConfig, LauncherEngine,
+    MAX_ICON_EDGE_PX, ResultCategory, SearchFilter, evaluate_expression, fuzzy_score_text,
+    scan_macos_app_bundles, scan_windows_app_entries,
 };
 
 fn build_multi_res_icns(path: &Path) {
@@ -181,12 +181,12 @@ fn frecency_persists_across_engine_restarts() {
     let reloaded_store = FrecencyStore::load_or_default(&frecency_path).expect("reload");
     let engine = LauncherEngine::with_app_dirs(Vec::new(), None, reloaded_store);
 
-    let results = engine.search_at("", SearchFilter::Commands, 5, now);
-    assert_eq!(results.len(), 5);
+    let results = engine.search_at("", SearchFilter::Commands, 10, now);
+    assert_eq!(results.len(), 6);
     assert_eq!(results[0].command_id.as_deref(), Some(CMD_QUIT));
     assert!(results[0].score > 0);
 
-    // Verify all 5 built-in commands are present.
+    // Verify all 6 built-in commands are present.
     let ids: Vec<&str> = results
         .iter()
         .filter_map(|r| r.command_id.as_deref())
@@ -196,6 +196,7 @@ fn frecency_persists_across_engine_restarts() {
         CMD_REFRESH_APPS,
         CMD_CLEAR_CLIPBOARD,
         CMD_TOGGLE_THEME,
+        CMD_CHECK_UPDATES,
         CMD_QUIT,
     ] {
         assert!(ids.contains(&expected), "missing command {expected}");

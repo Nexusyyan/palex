@@ -34,6 +34,7 @@ import type {
   TogglePinClipParams,
   TogglePinClipResponse,
   UpdateSettingsParams,
+  UpdateStatusDto,
 } from "../types/ipc";
 import { mockBackend } from "./mockBackend";
 
@@ -289,6 +290,35 @@ export async function getLanPeers(): Promise<LanPeerDto[]> {
   return mockBackend.getLanPeers();
 }
 
+export async function getUpdateStatus(): Promise<UpdateStatusDto> {
+  if (isTauriRuntime()) {
+    return invoke<UpdateStatusDto>("get_update_status", {});
+  }
+  return mockBackend.getUpdateStatus();
+}
+
+export async function checkForUpdates(): Promise<UpdateStatusDto> {
+  if (isTauriRuntime()) {
+    return invoke<UpdateStatusDto>("check_for_updates", {});
+  }
+  return mockBackend.checkForUpdates();
+}
+
+export async function installUpdate(): Promise<UpdateStatusDto> {
+  if (isTauriRuntime()) {
+    return invoke<UpdateStatusDto>("install_update", {});
+  }
+  return mockBackend.installUpdate();
+}
+
+export async function openReleasePage(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("open_release_page", {});
+    return;
+  }
+  mockBackend.openReleasePage();
+}
+
 export async function openSettingsWindow(section?: SettingsSectionId): Promise<void> {
   if (isTauriRuntime()) {
     await invoke<void>("open_settings_window", { section: section ?? null });
@@ -429,4 +459,18 @@ export async function subscribeTaskStream(
     return unlisten;
   }
   return mockBackend.onTaskStream(handler);
+}
+
+export async function subscribeUpdateStatus(
+  handler: (status: UpdateStatusDto) => void,
+): Promise<() => void> {
+  if (isTauriRuntime()) {
+    const unlisten = await listen<UpdateStatusDto>("palex://update-status", (event) => {
+      if (event.payload) {
+        handler(event.payload);
+      }
+    });
+    return unlisten;
+  }
+  return mockBackend.onUpdateStatus(handler);
 }

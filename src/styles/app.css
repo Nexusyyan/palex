@@ -2841,6 +2841,127 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   flex-shrink: 0;
 }
 
+.palex-tray-menu-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--ui-text-tertiary);
+}
+
+.palex-nav-dot {
+  margin-left: auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background-color: var(--ui-accent);
+  flex-shrink: 0;
+}
+
+/* Settings -> General Software Updates */
+.palex-update-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--ui-radius-lg);
+  background-color: var(--ui-bg-subtle);
+  border: 1px solid var(--ui-border-subtle);
+}
+
+.palex-update-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.palex-update-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ui-text-primary);
+}
+
+.palex-update-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.palex-update-date {
+  font-size: 11.5px;
+  color: var(--ui-text-tertiary);
+}
+
+.palex-update-notes {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ui-text-secondary);
+  white-space: pre-line;
+  max-height: 112px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.palex-update-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.palex-update-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background-color: var(--ui-bg-hover);
+  overflow: hidden;
+}
+
+.palex-update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background-color: var(--ui-accent);
+  transition: width 120ms ease-out;
+}
+
+.palex-update-progress-label {
+  font-size: 11.5px;
+  color: var(--ui-text-secondary);
+}
+
+.palex-update-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.palex-update-error {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--ui-radius-lg);
+  background-color: var(--notion-rose-bg);
+  border: 1px solid var(--ui-border-subtle);
+  color: var(--notion-rose-fg);
+}
+
+.palex-update-error-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.palex-update-error-body svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
 .palex-tray-menu-item--danger:hover {
   background-color: var(--notion-rose-bg);
   color: var(--notion-rose-fg);
@@ -2868,7 +2989,8 @@ html.palex-runtime-tauri[data-view="tray"] .palex-toast {
   .palex-row-actions,
   .palex-btn,
   .palex-icon-btn,
-  .palex-tab-pill {
+  .palex-tab-pill,
+  .palex-update-progress-fill {
     transition-duration: 0.001ms !important;
   }
 

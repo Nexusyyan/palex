@@ -304,6 +304,7 @@ export interface AppSettings {
   clipboardRetentionDays: number;
   denylistApps: string[];
   launchAtLogin: boolean;
+  autoCheckUpdates: boolean;
   syncEnabled: boolean;
   syncMode: SyncMode;
   relayUrl: string;
@@ -315,6 +316,33 @@ export interface AppSettings {
   lanPeers: string[];
   hasLanSecret: boolean;
   extensions?: ExtensionsSettings;
+}
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "installing"
+  | "error";
+
+export interface UpdateStatusDto {
+  phase: UpdatePhase;
+  currentVersion: string;
+  latestVersion?: string | null;
+  releaseTag?: string | null;
+  releaseNotes?: string | null;
+  releaseUrl?: string | null;
+  publishedAt?: string | null;
+  assetName?: string | null;
+  assetSize?: number | null;
+  downloadedBytes: number;
+  totalBytes?: number | null;
+  canSelfInstall: boolean;
+  checkedAtMs?: number | null;
+  message?: string | null;
 }
 
 export interface SyncStatusDto {

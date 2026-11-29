@@ -40,7 +40,9 @@ import type {
   TogglePinClipParams,
   TogglePinClipResponse,
   TranslatorBackend,
+  UpdatePhase,
   UpdateSettingsParams,
+  UpdateStatusDto,
 } from "../types/ipc";
 import { evaluateCalculator } from "./calculator";
 import { fuzzyScoreText } from "./fuzzy";
@@ -497,6 +499,13 @@ const MOCK_COMMANDS: MockCommandEntry[] = [
     title: "Toggle Light / Dark Theme",
     subtitle: "Switch between Warm Paper Light and Espresso Charcoal Dark",
     keywords: ["appearance", "dark", "light", "theme"],
+  },
+  {
+    id: "cmd:check_updates",
+    commandId: "cmd:check_updates",
+    title: "Check for Updates",
+    subtitle: "Check GitHub Releases for a newer version of Palex",
+    keywords: ["update", "upgrade", "release", "version", "check"],
   },
   {
     id: "cmd:quit",
@@ -1381,6 +1390,7 @@ function createDefaultSettings(): AppSettings {
     clipboardRetentionDays: 30,
     denylistApps: [...DEFAULT_DENYLIST_APPS],
     launchAtLogin: true,
+    autoCheckUpdates: true,
     syncEnabled: false,
     syncMode: "relay",
     relayUrl: "",
@@ -1457,6 +1467,10 @@ function loadPersistedSettings(): AppSettings {
           typeof parsed.launchAtLogin === "boolean"
             ? parsed.launchAtLogin
             : defaults.launchAtLogin,
+        autoCheckUpdates:
+          typeof parsed.autoCheckUpdates === "boolean"
+            ? parsed.autoCheckUpdates
+            : defaults.autoCheckUpdates,
         syncEnabled:
           typeof parsed.syncEnabled === "boolean" ? parsed.syncEnabled : defaults.syncEnabled,
         syncMode: validSyncMode,
@@ -1678,6 +1692,97 @@ type SettingsListener = (settings: AppSettings) => void;
 type SyncStatusListener = (status: SyncStatusDto) => void;
 type SearchPatchListener = (patch: SearchPatchEvent) => void;
 type TaskStreamListener = (event: TaskStreamEvent) => void;
+type UpdateStatusListener = (status: UpdateStatusDto) => void;
+
+const MOCK_CURRENT_VERSION = "0.1.1";
+const MOCK_LATEST_VERSION = "0.1.2";
+const MOCK_RELEASE_URL = "https://github.com/Nexusyyan/palex/releases/tag/v0.1.2";
+const MOCK_RELEASE_NOTES = [
+  "- Add built-in cross-platform auto-updater with SHA-256 verification and atomic restart.",
+  "- Add adaptive macOS menu bar & Windows live taskbar theme tray icons.",
+  "- Dismiss command palette on first Escape right after copying an item.",
+].join("\n");
+
+function createIdleUpdateStatus(): UpdateStatusDto {
+  return {
+    phase: "idle",
+    currentVersion: MOCK_CURRENT_VERSION,
+    latestVersion: null,
+    releaseTag: null,
+    releaseNotes: null,
+    releaseUrl: null,
+    publishedAt: null,
+    assetName: null,
+    assetSize: null,
+    downloadedBytes: 0,
+    totalBytes: null,
+    canSelfInstall: true,
+    checkedAtMs: null,
+    message: null,
+  };
+}
+
+function createAvailableUpdateStatus(nowMs: number): UpdateStatusDto {
+  const assetName = isMacPlatform()
+    ? `palex-v${MOCK_LATEST_VERSION}-aarch64-macos.zip`
+    : `palex-v${MOCK_LATEST_VERSION}-x86_64-windows.exe`;
+  const assetSize = isMacPlatform() ? 4_920_000 : 5_480_000;
+  return {
+    phase: "available",
+    currentVersion: MOCK_CURRENT_VERSION,
+    latestVersion: MOCK_LATEST_VERSION,
+    releaseTag: `v${MOCK_LATEST_VERSION}`,
+    releaseNotes: MOCK_RELEASE_NOTES,
+    releaseUrl: MOCK_RELEASE_URL,
+    publishedAt: "2026-11-29T09:00:00Z",
+    assetName,
+    assetSize,
+    downloadedBytes: 0,
+    totalBytes: assetSize,
+    canSelfInstall: true,
+    checkedAtMs: nowMs,
+    message: null,
+  };
+}
+
+function resolveInitialPreviewUpdateStatus(): UpdateStatusDto {
+  const now = Date.now();
+  if (typeof window !== "undefined") {
+    const raw = new URLSearchParams(window.location.search).get("updateState") as
+      | UpdatePhase
+      | null;
+    if (raw === "available") {
+      return createAvailableUpdateStatus(now);
+    }
+    if (raw === "up_to_date") {
+      return {
+        ...createIdleUpdateStatus(),
+        phase: "up_to_date",
+        latestVersion: MOCK_CURRENT_VERSION,
+        releaseTag: `v${MOCK_CURRENT_VERSION}`,
+        releaseUrl: `https://github.com/Nexusyyan/palex/releases/tag/v${MOCK_CURRENT_VERSION}`,
+        checkedAtMs: now,
+      };
+    }
+    if (raw === "downloading") {
+      const avail = createAvailableUpdateStatus(now);
+      return {
+        ...avail,
+        phase: "downloading",
+        downloadedBytes: Math.round((avail.assetSize ?? 5_000_000) * 0.62),
+      };
+    }
+    if (raw === "error") {
+      return {
+        ...createIdleUpdateStatus(),
+        phase: "error",
+        checkedAtMs: now,
+        message: "GitHub Releases API returned HTTP 503 (preview error state)",
+      };
+    }
+  }
+  return createIdleUpdateStatus();
+}
 
 class MockPalexBackend {
   private clips: ClipboardEntryDto[] = createInitialClips(Date.now());
@@ -1700,12 +1805,15 @@ class MockPalexBackend {
       : null;
   private providerSecrets = new Map<string, string>();
   private syncStatus: SyncStatusDto = resolveInitialPreviewSyncStatus(this.settings);
+  private updateStatus: UpdateStatusDto = resolveInitialPreviewUpdateStatus();
   private readonly clipboardListeners = new Set<ClipboardListener>();
   private readonly settingsListeners = new Set<SettingsListener>();
   private readonly syncStatusListeners = new Set<SyncStatusListener>();
   private readonly searchPatchListeners = new Set<SearchPatchListener>();
   private readonly taskStreamListeners = new Set<TaskStreamListener>();
+  private readonly updateStatusListeners = new Set<UpdateStatusListener>();
   private readonly activeTaskTimers = new Map<string, number[]>();
+  private readonly activeUpdateTimers: number[] = [];
   private taskCounter = 0;
 
   private clearAllTaskTimers(): void {
@@ -1715,6 +1823,12 @@ class MockPalexBackend {
       }
     }
     this.activeTaskTimers.clear();
+    while (this.activeUpdateTimers.length > 0) {
+      const timer = this.activeUpdateTimers.pop();
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   reset(overrides?: {
@@ -1723,6 +1837,7 @@ class MockPalexBackend {
     syncToken?: string | null;
     lanSecret?: string | null;
     syncStatus?: SyncStatusDto;
+    updateStatus?: UpdateStatusDto;
     providerSecrets?: Record<string, string>;
   }): void {
     this.clearAllTaskTimers();
@@ -1765,6 +1880,9 @@ class MockPalexBackend {
           peers: overrides.syncStatus.peers.map((p) => ({ ...p })),
         }
       : resolveInitialPreviewSyncStatus(this.settings);
+    this.updateStatus = overrides?.updateStatus
+      ? { ...overrides.updateStatus }
+      : resolveInitialPreviewUpdateStatus();
     persistSettings(this.settings);
   }
 
@@ -1801,6 +1919,25 @@ class MockPalexBackend {
     return () => {
       this.taskStreamListeners.delete(listener);
     };
+  }
+
+  onUpdateStatus(listener: UpdateStatusListener): () => void {
+    this.updateStatusListeners.add(listener);
+    return () => {
+      this.updateStatusListeners.delete(listener);
+    };
+  }
+
+  setUpdateStatusForTest(next: UpdateStatusDto): void {
+    this.updateStatus = { ...next };
+    this.emitUpdateStatus();
+  }
+
+  private emitUpdateStatus(): void {
+    const snapshot = { ...this.updateStatus };
+    for (const listener of this.updateStatusListeners) {
+      listener(snapshot);
+    }
   }
 
   emitSearchPatchForTest(patch: SearchPatchEvent): void {
@@ -3594,6 +3731,8 @@ class MockPalexBackend {
             message: nextTheme,
           };
         }
+        case "cmd:check_updates":
+          return { action: "check_updates", message: "general" };
         case "cmd:quit":
           return { action: "quit", message: "quit" };
         default:
@@ -3896,6 +4035,7 @@ class MockPalexBackend {
         Math.min(365, Math.round(params.settings.clipboardRetentionDays)),
       ),
       denylistApps: cleanedDenylist,
+      autoCheckUpdates: Boolean(params.settings.autoCheckUpdates),
       relayUrl: params.settings.relayUrl.trim(),
       deviceId: cleanedDeviceId,
       hasSyncToken: this.syncToken !== null,
@@ -3963,6 +4103,90 @@ class MockPalexBackend {
 
   getLanPeers(): LanPeerDto[] {
     return this.syncStatus.peers.map((p) => ({ ...p }));
+  }
+
+  getUpdateStatus(): UpdateStatusDto {
+    return { ...this.updateStatus };
+  }
+
+  async checkForUpdates(): Promise<UpdateStatusDto> {
+    this.updateStatus = {
+      ...this.updateStatus,
+      phase: "checking",
+      message: null,
+    };
+    this.emitUpdateStatus();
+    this.updateStatus = createAvailableUpdateStatus(Date.now());
+    this.emitUpdateStatus();
+    return { ...this.updateStatus };
+  }
+
+  async installUpdate(): Promise<UpdateStatusDto> {
+    const base =
+      this.updateStatus.phase === "available"
+        ? { ...this.updateStatus }
+        : createAvailableUpdateStatus(Date.now());
+    const total = base.assetSize ?? 5_000_000;
+    const wait = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = Number(
+          setTimeout(() => {
+            resolve();
+          }, ms),
+        );
+        this.activeUpdateTimers.push(timer);
+      });
+
+    this.updateStatus = {
+      ...base,
+      phase: "downloading",
+      downloadedBytes: Math.round(total * 0.42),
+      totalBytes: total,
+      message: null,
+    };
+    this.emitUpdateStatus();
+    await wait(90);
+
+    this.updateStatus = {
+      ...base,
+      phase: "downloading",
+      downloadedBytes: Math.round(total * 0.94),
+      totalBytes: total,
+      message: null,
+    };
+    this.emitUpdateStatus();
+    await wait(90);
+
+    this.updateStatus = {
+      ...base,
+      phase: "verifying",
+      downloadedBytes: total,
+      totalBytes: total,
+      message: null,
+    };
+    this.emitUpdateStatus();
+    await wait(80);
+
+    this.updateStatus = {
+      ...base,
+      phase: "installing",
+      downloadedBytes: total,
+      totalBytes: total,
+      message: null,
+    };
+    this.emitUpdateStatus();
+    return { ...this.updateStatus };
+  }
+
+  openReleasePage(): void {
+    const url = this.updateStatus.releaseUrl || MOCK_RELEASE_URL;
+    if (typeof window !== "undefined" && typeof window.open === "function") {
+      try {
+        window.open(url, "_blank", "noopener,noreferrer");
+      } catch {
+        // Ignore popup restrictions in headless preview tests.
+      }
+    }
   }
 
   testSyncConnection(params: TestSyncConnectionParams): SyncConnectionTestDto {

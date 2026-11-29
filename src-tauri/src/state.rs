@@ -8,9 +8,9 @@ use palex_clipboard::{
     StoredClipItem,
 };
 use palex_core::{
-    CMD_CLEAR_CLIPBOARD, CMD_QUIT, CMD_REFRESH_APPS, CMD_SETTINGS, CMD_TOGGLE_THEME,
-    LauncherEngine, ResultCategory, ScoredPaletteEntry, SearchFilter, evaluate_expression,
-    fuzzy_score_text,
+    CMD_CHECK_UPDATES, CMD_CLEAR_CLIPBOARD, CMD_QUIT, CMD_REFRESH_APPS, CMD_SETTINGS,
+    CMD_TOGGLE_THEME, LauncherEngine, ResultCategory, ScoredPaletteEntry, SearchFilter,
+    evaluate_expression, fuzzy_score_text, open_path_or_url,
 };
 use palex_files::FILE_PROVIDER_ID;
 use palex_plugin_api::{
@@ -32,6 +32,7 @@ use crate::sync_manager::{
     SyncConnectionTestDto, SyncManager, SyncStatusDto,
 };
 use crate::token_store::{MemoryTokenStore, TokenStore};
+use crate::updater::{UpdateEmitFn, UpdateManager, UpdateStatusDto, VerifiedArtifact};
 
 /// Prefix applied to clipboard entry IDs in `PaletteResultItem.id`.
 pub const CLIP_ID_PREFIX: &str = "clip:";
@@ -263,6 +264,7 @@ pub struct DesktopState {
     event_sink: Arc<RwLock<Arc<dyn DesktopEventSink>>>,
     sync_manager: Arc<SyncManager>,
     provider_hub: Arc<ProviderHub>,
+    updater: Arc<UpdateManager>,
     last_calculator_value: Mutex<Option<String>>,
     watcher: Mutex<Option<ClipboardWatcher>>,
 }
@@ -357,6 +359,11 @@ impl DesktopState {
             sync_manager.runtime_handle(),
         ));
 
+        let updater = Arc::new(UpdateManager::new(
+            env!("CARGO_PKG_VERSION"),
+            cache_dir.clone(),
+        ));
+
         Self {
             launcher: shared_launcher,
             clipboard,
@@ -366,6 +373,7 @@ impl DesktopState {
             event_sink,
             sync_manager,
             provider_hub,
+            updater,
             last_calculator_value: Mutex::new(None),
             watcher: Mutex::new(None),
         }
@@ -391,6 +399,46 @@ impl DesktopState {
     /// Returns a handle to the Tier 1 + Tier 2 provider coordinator.
     pub fn provider_hub(&self) -> Arc<ProviderHub> {
         Arc::clone(&self.provider_hub)
+    }
+
+    /// Returns a handle to the cross-platform GitHub Releases updater manager.
+    pub fn updater(&self) -> Arc<UpdateManager> {
+        Arc::clone(&self.updater)
+    }
+
+    /// Returns a callback that forwards [`UpdateStatusDto`] snapshots to the active event sink.
+    pub fn update_emitter(&self) -> UpdateEmitFn {
+        let sink_lock = Arc::clone(&self.event_sink);
+        Arc::new(move |status: &UpdateStatusDto| {
+            if let Ok(guard) = sink_lock.read() {
+                guard.emit_update_status(status);
+            }
+        })
+    }
+
+    /// Returns the latest cached updater status snapshot.
+    pub fn get_update_status(&self) -> UpdateStatusDto {
+        self.updater.status()
+    }
+
+    /// Queries GitHub Releases for a newer version of Palex and emits live status updates.
+    pub async fn check_for_updates_async(&self) -> Result<UpdateStatusDto, String> {
+        self.updater
+            .check_for_updates(Some(self.update_emitter()))
+            .await
+    }
+
+    /// Downloads and SHA-256 verifies the pending release artifact for this platform.
+    pub async fn download_and_verify_update_async(&self) -> Result<VerifiedArtifact, String> {
+        self.updater
+            .download_and_verify(Some(self.update_emitter()))
+            .await
+    }
+
+    /// Opens the latest GitHub Release web page in the user's default browser.
+    pub fn open_release_page(&self) -> Result<(), String> {
+        let url = self.updater.release_page_url();
+        open_path_or_url(&url).map_err(|err| format!("failed to open release page: {err}"))
     }
 
     /// Schedules initial manifest discovery of `<data_dir>/plugins` without spawning child processes.
@@ -893,6 +941,15 @@ impl DesktopState {
                     request_quit: false,
                 })
             }
+            CMD_CHECK_UPDATES => Ok(ExecuteOutcome {
+                response: ExecutePaletteItemResponse::simple("check_updates", "general"),
+                hide_palette: true,
+                open_settings: true,
+                open_settings_section: Some("general".to_string()),
+                emit_clipboard_updated: false,
+                emit_settings_updated: None,
+                request_quit: false,
+            }),
             CMD_QUIT => Ok(ExecuteOutcome {
                 response: ExecutePaletteItemResponse::simple("quit", "quit"),
                 hide_palette: true,
@@ -1593,6 +1650,7 @@ mod tests {
             clipboard_retention_days: 7,
             denylist_apps: vec!["SecretVault".to_string(), "secretvault".to_string()],
             launch_at_login: true,
+            auto_check_updates: false,
             ..AppSettings::default()
         };
 
@@ -1600,6 +1658,7 @@ mod tests {
         assert!(hotkey_changed);
         assert_eq!(saved.theme, ThemeMode::Dark);
         assert_eq!(saved.locale, LocaleCode::ZhCn);
+        assert!(!saved.auto_check_updates);
         assert_eq!(saved.denylist_apps, vec!["SecretVault".to_string()]);
 
         // Reload from settings.json on disk.
@@ -1631,12 +1690,27 @@ mod tests {
         assert_eq!(toggled.response.message, "light");
         assert_eq!(state.get_settings().expect("get").theme, ThemeMode::Light);
 
-        // Built-in settings & quit commands produce expected side-effect flags.
+        // Built-in settings, check updates & quit commands produce expected side-effect flags.
         let open_settings = state
             .execute_palette_item(CMD_SETTINGS, PaletteCategory::Command, ExecuteMode::Default)
             .expect("open settings");
         assert!(open_settings.open_settings);
         assert!(open_settings.hide_palette);
+
+        let check_updates = state
+            .execute_palette_item(
+                CMD_CHECK_UPDATES,
+                PaletteCategory::Command,
+                ExecuteMode::Default,
+            )
+            .expect("check updates");
+        assert_eq!(check_updates.response.action, "check_updates");
+        assert!(check_updates.open_settings);
+        assert_eq!(
+            check_updates.open_settings_section.as_deref(),
+            Some("general")
+        );
+        assert!(check_updates.hide_palette);
 
         let quit = state
             .execute_palette_item(CMD_QUIT, PaletteCategory::Command, ExecuteMode::Default)

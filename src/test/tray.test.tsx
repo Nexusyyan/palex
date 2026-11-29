@@ -101,4 +101,32 @@ describe("Custom Warm Paper Tray Popover", () => {
     await user.click(screen.getByRole("button", { name: /Extensions & Plugins/i }));
     expect(await screen.findByText("Native File Search")).toBeInTheDocument();
   });
+
+  it("shows a compact update version pill on Settings row when an update is available", async () => {
+    mockBackend.reset({
+      settings: {
+        theme: "light",
+        locale: "en",
+      },
+      updateStatus: {
+        phase: "available",
+        currentVersion: "0.1.1",
+        latestVersion: "0.1.2",
+        releaseTag: "v0.1.2",
+        releaseNotes: "- Auto-update support",
+        releaseUrl: "https://github.com/Nexusyyan/palex/releases/tag/v0.1.2",
+        publishedAt: "2026-11-29T09:00:00Z",
+        assetName: "palex-v0.1.2-aarch64-macos.zip",
+        assetSize: 4_920_000,
+        downloadedBytes: 0,
+        totalBytes: 4_920_000,
+        canSelfInstall: true,
+        checkedAtMs: Date.now(),
+        message: null,
+      },
+    });
+
+    render(<App initialView="tray" />);
+    expect(await screen.findByText("v0.1.2")).toBeInTheDocument();
+  });
 });

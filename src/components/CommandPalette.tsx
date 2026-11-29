@@ -102,6 +102,7 @@ const COMMAND_LOCALE_KEY: Record<string, string> = {
   "cmd:refresh_apps": "palette.commands.refreshApps",
   "cmd:clear_clipboard": "palette.commands.clearClipboard",
   "cmd:toggle_theme": "palette.commands.toggleTheme",
+  "cmd:check_updates": "palette.commands.checkUpdates",
   "cmd:quit": "palette.commands.quit",
 };
 
@@ -119,6 +120,7 @@ interface CommandPaletteProps {
   extensions?: ExtensionsSettings;
   onToggleTheme: () => void;
   onOpenSettings: (section?: SettingsSectionId) => void;
+  onCheckUpdates?: () => void;
   onNotify: (message: string) => void;
 }
 
@@ -266,6 +268,7 @@ export function CommandPalette({
   extensions,
   onToggleTheme,
   onOpenSettings,
+  onCheckUpdates,
   onNotify,
 }: CommandPaletteProps) {
   const { t } = useI18n();
@@ -667,6 +670,13 @@ export function CommandPalette({
           onOpenSettings(targetSection);
           return;
         }
+        if (res.action === "check_updates") {
+          onOpenSettings("general");
+          if (!isTauriRuntime()) {
+            onCheckUpdates?.();
+          }
+          return;
+        }
         if (res.action === "toggled_theme") {
           onNotify(
             res.message === "dark"
@@ -733,7 +743,15 @@ export function CommandPalette({
         );
       }
     },
-    [indexedAppCount, normalizedExt, onNotify, onOpenSettings, scopeLabels, t],
+    [
+      indexedAppCount,
+      normalizedExt,
+      onCheckUpdates,
+      onNotify,
+      onOpenSettings,
+      scopeLabels,
+      t,
+    ],
   );
 
   const handleCancelTask = useCallback(

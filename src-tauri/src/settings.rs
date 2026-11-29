@@ -531,6 +531,8 @@ pub struct AppSettings {
     pub denylist_apps: Vec<String>,
     #[serde(default)]
     pub launch_at_login: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub sync_enabled: bool,
     #[serde(default)]
@@ -591,6 +593,7 @@ struct PersistedAppSettings<'a> {
     clipboard_retention_days: u32,
     denylist_apps: &'a [String],
     launch_at_login: bool,
+    auto_check_updates: bool,
     sync_enabled: bool,
     sync_mode: SyncMode,
     relay_url: &'a str,
@@ -720,6 +723,7 @@ impl Default for AppSettings {
             clipboard_retention_days: default_retention_days(),
             denylist_apps: default_denylist_apps(),
             launch_at_login: false,
+            auto_check_updates: true,
             sync_enabled: false,
             sync_mode: SyncMode::Relay,
             relay_url: String::new(),
@@ -873,6 +877,7 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> 
         clipboard_retention_days: settings.clipboard_retention_days,
         denylist_apps: &settings.denylist_apps,
         launch_at_login: settings.launch_at_login,
+        auto_check_updates: settings.auto_check_updates,
         sync_enabled: settings.sync_enabled,
         sync_mode: settings.sync_mode,
         relay_url: &settings.relay_url,

@@ -450,3 +450,13 @@ export function ChevronRightIcon(props: IconProps) {
     </BaseSvg>
   );
 }
+
+export function DownloadIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M12 4v11" />
+      <path d="m7.5 11.5 4.5 4.5 4.5-4.5" />
+      <path d="M5 19.5h14" />
+    </BaseSvg>
+  );
+}
