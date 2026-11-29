@@ -135,6 +135,7 @@ pub trait DesktopEventSink: Send + Sync {
 
     fn emit_search_patch(&self, _patch: &SearchPatchEvent) {}
     fn emit_task_stream(&self, _event: &TaskStreamEvent) {}
+    fn emit_update_status(&self, _status: &crate::updater::UpdateStatusDto) {}
 }
 
 /// Default no-op event sink for headless tests.
@@ -147,6 +148,7 @@ impl DesktopEventSink for NoopEventSink {
     fn emit_sync_status(&self, _status: &SyncStatusDto) {}
     fn emit_search_patch(&self, _patch: &SearchPatchEvent) {}
     fn emit_task_stream(&self, _event: &TaskStreamEvent) {}
+    fn emit_update_status(&self, _status: &crate::updater::UpdateStatusDto) {}
 }
 
 struct ClipboardBlobProvider(Arc<ClipboardService>);

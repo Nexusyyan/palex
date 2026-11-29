@@ -51,6 +51,7 @@ function makeDefaultTauriSettings(overrides: Record<string, unknown> = {}) {
     clipboardRetentionDays: 30,
     denylistApps: [...DEFAULT_DENYLIST_APPS],
     launchAtLogin: true,
+    autoCheckUpdates: true,
     syncEnabled: false,
     syncMode: "relay",
     relayUrl: "",
@@ -935,5 +936,137 @@ describe("Tauri runtime integration", () => {
       fireEvent.keyDown(window, { key: "Escape" });
     });
     expect(invokeMock).toHaveBeenCalledWith("hide_palette_window", {});
+  });
+
+  it("wires updater IPC commands, live progress events, and manual-download fallback in Tauri runtime", async () => {
+    const user = userEvent.setup();
+    setTauriRuntime(true);
+    window.history.replaceState(null, "", "/?view=settings&section=general");
+
+    let currentSettings = makeDefaultTauriSettings({ autoCheckUpdates: true });
+    let currentUpdateStatus = {
+      phase: "idle",
+      currentVersion: "0.1.1",
+      latestVersion: null as string | null,
+      releaseTag: null as string | null,
+      releaseNotes: null as string | null,
+      releaseUrl: null as string | null,
+      publishedAt: null as string | null,
+      assetName: null as string | null,
+      assetSize: null as number | null,
+      downloadedBytes: 0,
+      totalBytes: null as number | null,
+      canSelfInstall: true,
+      checkedAtMs: null as number | null,
+      message: null as string | null,
+    };
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_settings") return currentSettings;
+      if (cmd === "get_sync_status") return makeDefaultTauriSyncStatus();
+      if (cmd === "get_update_status") return currentUpdateStatus;
+      if (cmd === "update_settings") {
+        currentSettings = {
+          ...currentSettings,
+          ...((args?.settings as Record<string, unknown>) ?? {}),
+        };
+        return currentSettings;
+      }
+      if (cmd === "check_for_updates") {
+        currentUpdateStatus = {
+          ...currentUpdateStatus,
+          phase: "available",
+          latestVersion: "0.1.2",
+          releaseTag: "v0.1.2",
+          releaseNotes: "- Faster clipboard thumbnails\n- Auto-update support",
+          releaseUrl: "https://github.com/Nexusyyan/palex/releases/tag/v0.1.2",
+          publishedAt: "2026-11-29T09:00:00Z",
+          assetName: "palex-v0.1.2-aarch64-macos.zip",
+          assetSize: 5_000_000,
+          totalBytes: 5_000_000,
+          canSelfInstall: true,
+        };
+        return currentUpdateStatus;
+      }
+      if (cmd === "install_update") {
+        currentUpdateStatus = {
+          ...currentUpdateStatus,
+          phase: "installing",
+          downloadedBytes: 5_000_000,
+        };
+        return currentUpdateStatus;
+      }
+      if (cmd === "open_release_page") {
+        return undefined;
+      }
+      return {};
+    });
+
+    render(<App initialView="settings" />);
+
+    expect(await screen.findByText("Software Updates")).toBeInTheDocument();
+    expect(screen.getByText("v0.1.1")).toBeInTheDocument();
+
+    // Toggle automatic update checks and verify update_settings IPC payload.
+    const autoSwitch = screen.getByRole("switch", {
+      name: "Check for Updates Automatically",
+    });
+    expect(autoSwitch).toHaveAttribute("aria-checked", "true");
+    await user.click(autoSwitch);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({ autoCheckUpdates: false }),
+        }),
+      );
+    });
+
+    // Click Check for Updates -> renders available release details and Download & Restart CTA.
+    await user.click(screen.getByRole("button", { name: "Check for Updates" }));
+    expect(await screen.findByText("v0.1.2 available")).toBeInTheDocument();
+    expect(screen.getByText("Palex v0.1.2")).toBeInTheDocument();
+
+    // Live download progress event from Rust backend updates the progress bar smoothly.
+    const updateListener = listenHandlers.get("palex://update-status");
+    expect(updateListener).toBeDefined();
+    await act(async () => {
+      updateListener?.({
+        payload: {
+          ...currentUpdateStatus,
+          phase: "downloading",
+          downloadedBytes: 2_500_000,
+          totalBytes: 5_000_000,
+        },
+      });
+    });
+    expect(await screen.findByText("Downloading 50%")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
+
+    // Return to available state, click Download & Restart -> calls install_update IPC.
+    await act(async () => {
+      updateListener?.({ payload: currentUpdateStatus });
+    });
+    await user.click(screen.getByRole("button", { name: "Download & Restart" }));
+    expect(invokeMock).toHaveBeenCalledWith("install_update", {});
+    expect(await screen.findByText("Restarting...")).toBeInTheDocument();
+
+    // Verify Release Notes button opens the GitHub release URL via open_release_page IPC.
+    await user.click(screen.getByRole("button", { name: "Release Notes" }));
+    expect(invokeMock).toHaveBeenCalledWith("open_release_page", {});
+
+    // When canSelfInstall is false, primary CTA falls back to Download from GitHub.
+    await act(async () => {
+      updateListener?.({
+        payload: {
+          ...currentUpdateStatus,
+          phase: "available",
+          canSelfInstall: false,
+        },
+      });
+    });
+    expect(
+      await screen.findByRole("button", { name: "Download from GitHub" }),
+    ).toBeInTheDocument();
   });
 });

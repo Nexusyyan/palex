@@ -8,6 +8,7 @@ pub mod state;
 pub mod sync_manager;
 pub mod token_store;
 pub mod tray;
+pub mod updater;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,12 +26,14 @@ use tauri_plugin_global_shortcut::ShortcutState;
 
 use crate::commands::{
     EVENT_CLIPBOARD_UPDATED, EVENT_SEARCH_PATCH, EVENT_SETTINGS_UPDATED, EVENT_SYNC_STATUS,
-    EVENT_TASK_STREAM, PALETTE_WINDOW_LABEL, register_global_hotkey, toggle_palette_window,
+    EVENT_TASK_STREAM, EVENT_UPDATE_STATUS, PALETTE_WINDOW_LABEL, register_global_hotkey,
+    toggle_palette_window,
 };
 use crate::settings::{AppSettings, load_settings, save_settings};
 use crate::state::DesktopState;
 use crate::sync_manager::{DesktopEventSink, SyncStatusDto};
 use crate::token_store::KeyringTokenStore;
+use crate::updater::UpdateStatusDto;
 
 struct TauriEventSink {
     app: AppHandle,
@@ -56,6 +59,10 @@ impl DesktopEventSink for TauriEventSink {
 
     fn emit_task_stream(&self, event: &TaskStreamEvent) {
         let _ = self.app.emit(EVENT_TASK_STREAM, event);
+    }
+
+    fn emit_update_status(&self, status: &UpdateStatusDto) {
+        let _ = self.app.emit(EVENT_UPDATE_STATUS, status);
     }
 }
 
@@ -238,6 +245,16 @@ pub fn run() {
                     }
                 });
 
+            // Quiet single-shot startup update check (15s after launch, zero idle polling,
+            // skipped automatically during isolated `PALEX_DATA_DIR` test runs).
+            if loaded_settings.auto_check_updates && std::env::var_os("PALEX_DATA_DIR").is_none() {
+                let update_state = Arc::clone(&desktop_state);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    let _ = update_state.check_for_updates_async().await;
+                });
+            }
+
             app.manage(desktop_state);
             tray::setup_tray(app.handle())?;
 
@@ -270,6 +287,10 @@ pub fn run() {
             commands::hide_palette_window,
             commands::show_palette_window_cmd,
             commands::hide_tray_popup,
+            commands::get_update_status,
+            commands::check_for_updates,
+            commands::install_update,
+            commands::open_release_page,
             commands::quit_app,
         ])
         .build(tauri::generate_context!())

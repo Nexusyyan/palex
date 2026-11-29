@@ -19,6 +19,7 @@ use crate::state::{
 use crate::sync_manager::{
     LanPeerDto, SaveLanSecretResponse, SaveSyncTokenResponse, SyncConnectionTestDto, SyncStatusDto,
 };
+use crate::updater::{self, UpdateStatusDto};
 
 /// Window label for the primary always-available Command Palette window.
 pub const PALETTE_WINDOW_LABEL: &str = "palette";
@@ -49,6 +50,9 @@ pub const EVENT_TRAY_OPENED: &str = "palex://tray-opened";
 
 /// Event emitted whenever the Command Palette window is summoned to focus the search input reliably.
 pub const EVENT_PALETTE_OPENED: &str = "palex://palette-opened";
+
+/// Event emitted whenever the in-app updater status or download progress changes.
+pub const EVENT_UPDATE_STATUS: &str = "palex://update-status";
 
 /// Shows and focuses the primary palette window, or hides it when currently visible.
 pub fn toggle_palette_window(app: &AppHandle) {
@@ -260,6 +264,12 @@ pub async fn execute_palette_item(
     }
     if outcome.open_settings {
         open_or_focus_settings_async(app.clone(), outcome.open_settings_section.clone()).await?;
+    }
+    if outcome.response.action == "check_updates" {
+        let update_state = Arc::clone(&state);
+        tauri::async_runtime::spawn(async move {
+            let _ = update_state.check_for_updates_async().await;
+        });
     }
     if outcome.request_quit {
         state.shutdown();
@@ -506,6 +516,44 @@ pub fn show_palette_window_cmd(app: AppHandle) {
 #[tauri::command]
 pub fn hide_tray_popup(app: AppHandle) {
     crate::tray::hide_tray_popup(&app);
+}
+
+#[tauri::command]
+pub fn get_update_status(state: State<'_, Arc<DesktopState>>) -> UpdateStatusDto {
+    state.get_update_status()
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<UpdateStatusDto, String> {
+    state.check_for_updates_async().await
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<(), String> {
+    let artifact = state.download_and_verify_update_async().await?;
+    let emitter = state.update_emitter();
+    state.updater().mark_installing(Some(&emitter));
+
+    if let Err(err) = updater::stage_and_spawn_self_replace(&artifact) {
+        state.updater().mark_error(err.clone(), Some(&emitter));
+        return Err(err);
+    }
+
+    crate::tray::hide_tray_popup(&app);
+    hide_palette(&app);
+    state.shutdown();
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_release_page(state: State<'_, Arc<DesktopState>>) -> Result<(), String> {
+    state.open_release_page()
 }
 
 #[tauri::command]

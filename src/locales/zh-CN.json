@@ -66,6 +66,10 @@
         "title": "切换浅色 / 深色主题",
         "subtitle": "在暖纸浅色与深烘炭黑深色之间切换"
       },
+      "checkUpdates": {
+        "title": "检查更新",
+        "subtitle": "检查 GitHub Releases 上是否有新版本的 Palex"
+      },
       "quit": {
         "title": "退出 Palex",
         "subtitle": "关闭本地启动器与剪贴板监听服务"
@@ -274,7 +278,11 @@
     "providerSecretError": "更新 API 密钥失败",
     "quicklinkAdded": "已添加快捷搜索 {keyword}",
     "quicklinkRemoved": "已移除快捷搜索 {keyword}",
-    "extensionsRefreshed": "已重新扫描外部插件"
+    "extensionsRefreshed": "已重新扫描外部插件",
+    "updateAvailable": "发现新版本 Palex v{version}",
+    "updateUpToDate": "当前已是最新版本 v{version}",
+    "updateInstalling": "正在安装 v{version} 并重启 Palex...",
+    "updateError": "检查更新失败"
   },
   "sync": {
     "connected": "已同步",
@@ -313,7 +321,7 @@
       "system": "跟随系统"
     },
     "sections": {
-      "generalDesc": "管理全局呼出快捷键、登录自启动以及本地应用索引。",
+      "generalDesc": "管理全局呼出快捷键、登录自启动、本地应用索引与软件更新。",
       "clipboardDesc": "控制 Palex 在本地磁盘保留的文本与缩略图历史上限。",
       "privacyDesc": "自动排除密码管理器与系统标记的敏感剪贴板内容。",
       "syncDesc": "在私有中继服务器与零服务器加密局域网 P2P 同步之间自由切换。",
@@ -328,7 +336,31 @@
       "indexTitle": "应用索引",
       "indexDesc": "重新扫描已安装桌面应用并更新 64px 磁盘图标缓存。",
       "refreshButton": "刷新索引",
-      "indexedSummary": "已索引 {count} 个应用"
+      "indexedSummary": "已索引 {count} 个应用",
+      "updatesTitle": "软件更新",
+      "updatesDesc": "从 GitHub Releases 自动下载并校验 SHA-256 摘要，完成后自动重启更新。",
+      "updatesCurrentVersion": "v{version}",
+      "updatesCheckButton": "检查更新",
+      "updatesChecking": "检查中...",
+      "updatesUpToDate": "已是最新",
+      "updatesAvailableBadge": "发现 v{version}",
+      "updatesDownloadingBadge": "下载中 {percent}%",
+      "updatesDownloadingIndeterminate": "下载中...",
+      "updatesVerifyingBadge": "校验 SHA-256...",
+      "updatesInstallingBadge": "正在重启...",
+      "updatesErrorBadge": "检查失败",
+      "updatesAutoTitle": "启动时自动检查更新",
+      "updatesAutoDesc": "仅在启动后延迟检查一次 GitHub Releases，空闲时零后台轮询。",
+      "updatesInstallButton": "下载并重启更新",
+      "updatesManualDownloadButton": "前往 GitHub 下载",
+      "updatesViewReleaseButton": "更新日志",
+      "updatesOpenReleasesButton": "打开 GitHub Releases",
+      "updatesRetryButton": "重试",
+      "updatesNotesFallback": "GitHub Releases 已有新版本可供升级。",
+      "updatesProgressBytes": "{downloaded} / {total} ({percent}%)",
+      "updatesVerifyingNote": "正在校验安装包 SHA-256 摘要与代码签名...",
+      "updatesInstallingNote": "正在准备替换安装包并重启 Palex...",
+      "updatesManualHint": "当前运行路径不支持应用内原地替换，请前往 GitHub 手动下载安装包。"
     },
     "clipboardFields": {
       "maxItemsTitle": "最大历史条数",
@@ -525,6 +557,7 @@
     "copiedLatest": "已复制最近剪贴板",
     "openSettings": "打开设置...",
     "openExtensions": "扩展与插件...",
+    "updateBadge": "v{version}",
     "quit": "退出 Palex"
   }
 }

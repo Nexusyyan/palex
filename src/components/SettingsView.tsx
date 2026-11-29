@@ -23,6 +23,7 @@ import type {
   SyncMode,
   SyncStatusDto,
   ThemeMode,
+  UpdateStatusDto,
 } from "../types/ipc";
 import {
   AlertCircleIcon,
@@ -32,6 +33,8 @@ import {
   CloseIcon,
   CloudSyncIcon,
   CopyIcon,
+  DownloadIcon,
+  ExternalLinkIcon,
   EyeIcon,
   EyeOffIcon,
   KeyIcon,
@@ -109,14 +112,27 @@ function peerPlatformTagClass(platform: OriginPlatform): string {
   }
 }
 
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(kb >= 100 ? 0 : 1)} KB`;
+  const mb = kb / 1024;
+  return `${mb.toFixed(1)} MB`;
+}
+
 interface SettingsViewProps {
   settings: AppSettings;
   syncStatus: SyncStatusDto;
+  updateStatus: UpdateStatusDto;
   section: SettingsSectionId;
   resolvedTheme: ResolvedTheme;
   onSectionChange: (next: SettingsSectionId) => void;
   onUpdateSettings: (next: AppSettings, toastMessage?: string) => Promise<void>;
   onRefreshState: () => Promise<void>;
+  onCheckForUpdates: () => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
+  onOpenReleasePage: () => Promise<void>;
   onBackToPalette: () => void;
   onNotify: (message: string) => void;
 }
@@ -136,11 +152,15 @@ const PASTEL_PREVIEW_TAGS: Array<{ key: string; className: string }> = [
 export function SettingsView({
   settings,
   syncStatus,
+  updateStatus,
   section,
   resolvedTheme,
   onSectionChange,
   onUpdateSettings,
   onRefreshState,
+  onCheckForUpdates,
+  onInstallUpdate,
+  onOpenReleasePage,
   onBackToPalette,
   onNotify,
 }: SettingsViewProps) {
@@ -668,6 +688,86 @@ export function SettingsView({
     },
   }[section];
 
+  const updateBusy =
+    updateStatus.phase === "checking" ||
+    updateStatus.phase === "downloading" ||
+    updateStatus.phase === "verifying" ||
+    updateStatus.phase === "installing";
+
+  const updateTotalBytes =
+    updateStatus.totalBytes ?? updateStatus.assetSize ?? null;
+  const updatePercent =
+    updateStatus.phase === "verifying" || updateStatus.phase === "installing"
+      ? 100
+      : updateTotalBytes && updateTotalBytes > 0
+        ? Math.min(
+            100,
+            Math.max(0, Math.round((updateStatus.downloadedBytes / updateTotalBytes) * 100)),
+          )
+        : null;
+
+  const updateBadge: { label: string; tagClass: string } | null = (() => {
+    switch (updateStatus.phase) {
+      case "checking":
+        return {
+          label: t("settings.generalFields.updatesChecking"),
+          tagClass: "palex-tag--sky",
+        };
+      case "up_to_date":
+        return {
+          label: t("settings.generalFields.updatesUpToDate"),
+          tagClass: "palex-tag--sage",
+        };
+      case "available":
+        return {
+          label: t("settings.generalFields.updatesAvailableBadge", {
+            version: updateStatus.latestVersion ?? "",
+          }),
+          tagClass: "palex-tag--peach",
+        };
+      case "downloading":
+        return {
+          label:
+            updatePercent !== null
+              ? t("settings.generalFields.updatesDownloadingBadge", {
+                  percent: updatePercent,
+                })
+              : t("settings.generalFields.updatesDownloadingIndeterminate"),
+          tagClass: "palex-tag--sky",
+        };
+      case "verifying":
+        return {
+          label: t("settings.generalFields.updatesVerifyingBadge"),
+          tagClass: "palex-tag--sky",
+        };
+      case "installing":
+        return {
+          label: t("settings.generalFields.updatesInstallingBadge"),
+          tagClass: "palex-tag--sage",
+        };
+      case "error":
+        return {
+          label: t("settings.generalFields.updatesErrorBadge"),
+          tagClass: "palex-tag--rose",
+        };
+      case "idle":
+      default:
+        return null;
+    }
+  })();
+
+  const showUpdateDetailPanel =
+    updateStatus.phase === "available" ||
+    updateStatus.phase === "downloading" ||
+    updateStatus.phase === "verifying" ||
+    updateStatus.phase === "installing" ||
+    updateStatus.phase === "error";
+
+  const publishedDate =
+    typeof updateStatus.publishedAt === "string" && updateStatus.publishedAt.length >= 10
+      ? updateStatus.publishedAt.slice(0, 10)
+      : null;
+
   return (
     <div className="palex-settings-shell">
       <header className="palex-titlebar" data-tauri-drag-region>
@@ -734,6 +834,9 @@ export function SettingsView({
                   {item.icon}
                 </span>
                 <span>{item.label}</span>
+                {item.id === "general" && updateStatus.phase === "available" && (
+                  <span className="palex-nav-dot" aria-hidden="true" />
+                )}
               </button>
             );
           })}
@@ -747,82 +850,306 @@ export function SettingsView({
             </header>
 
             {section === "general" && (
-              <div className="palex-card">
-                <div className="palex-card-row">
-                  <div className="palex-field-info">
-                    <span className="palex-field-title">
-                      {t("settings.generalFields.hotkeyTitle")}
-                    </span>
-                    <span className="palex-field-desc">
-                      {t("settings.generalFields.hotkeyDesc")}
-                    </span>
+              <>
+                <div className="palex-card">
+                  <div className="palex-card-row">
+                    <div className="palex-field-info">
+                      <span className="palex-field-title">
+                        {t("settings.generalFields.hotkeyTitle")}
+                      </span>
+                      <span className="palex-field-desc">
+                        {t("settings.generalFields.hotkeyDesc")}
+                      </span>
+                    </div>
+                    <div className="palex-field-control">
+                      <span className="palex-hotkey-badge">
+                        {formatDisplayHotkey(settings.hotkey, isMacPlatform())}
+                      </span>
+                    </div>
                   </div>
-                  <div className="palex-field-control">
-                    <span className="palex-hotkey-badge">
-                      {formatDisplayHotkey(settings.hotkey, isMacPlatform())}
-                    </span>
+
+                  <div className="palex-card-row">
+                    <div className="palex-field-info">
+                      <span className="palex-field-title">
+                        {t("settings.generalFields.launchTitle")}
+                      </span>
+                      <span className="palex-field-desc">
+                        {t("settings.generalFields.launchDesc")}
+                      </span>
+                    </div>
+                    <div className="palex-field-control">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={settings.launchAtLogin}
+                        aria-label={t("settings.generalFields.launchTitle")}
+                        className="palex-switch-pill"
+                        onClick={() =>
+                          void onUpdateSettings(
+                            { ...settings, launchAtLogin: !settings.launchAtLogin },
+                            t("toast.settingsSaved"),
+                          )
+                        }
+                      >
+                        <span className="palex-switch-track">
+                          <span className="palex-switch-knob" />
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="palex-card-row">
+                    <div className="palex-field-info">
+                      <span className="palex-field-title">
+                        {t("settings.generalFields.indexTitle")}
+                      </span>
+                      <span className="palex-field-desc">
+                        {t("settings.generalFields.indexDesc")}
+                      </span>
+                    </div>
+                    <div className="palex-field-control">
+                      {indexedApps !== null && (
+                        <span className="palex-tag palex-tag--sky ui-tabular">
+                          {t("settings.generalFields.indexedSummary", {
+                            count: indexedApps,
+                          })}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="palex-btn palex-btn--sm"
+                        disabled={refreshing}
+                        onClick={() => void handleRefreshIndex()}
+                      >
+                        <RefreshIcon size={13} />
+                        <span>{t("settings.generalFields.refreshButton")}</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                <div className="palex-card-row">
-                  <div className="palex-field-info">
-                    <span className="palex-field-title">
-                      {t("settings.generalFields.launchTitle")}
-                    </span>
-                    <span className="palex-field-desc">
-                      {t("settings.generalFields.launchDesc")}
-                    </span>
-                  </div>
-                  <div className="palex-field-control">
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={settings.launchAtLogin}
-                      aria-label={t("settings.generalFields.launchTitle")}
-                      className="palex-switch-pill"
-                      onClick={() =>
-                        void onUpdateSettings(
-                          { ...settings, launchAtLogin: !settings.launchAtLogin },
-                          t("toast.settingsSaved"),
-                        )
-                      }
-                    >
-                      <span className="palex-switch-track">
-                        <span className="palex-switch-knob" />
+                <div className="palex-card" aria-label={t("settings.generalFields.updatesTitle")}>
+                  <div className="palex-card-row">
+                    <div className="palex-ext-card-head">
+                      <span className="palex-nav-tile palex-tile--peach" aria-hidden="true">
+                        <DownloadIcon size={15} />
                       </span>
-                    </button>
+                      <div className="palex-field-info">
+                        <div className="palex-callout-head">
+                          <span className="palex-field-title">
+                            {t("settings.generalFields.updatesTitle")}
+                          </span>
+                          <span className="palex-tag palex-tag--sand ui-tabular">
+                            {t("settings.generalFields.updatesCurrentVersion", {
+                              version: updateStatus.currentVersion,
+                            })}
+                          </span>
+                          {updateBadge && (
+                            <span className={`palex-tag ${updateBadge.tagClass} ui-tabular`}>
+                              {updateBadge.label}
+                            </span>
+                          )}
+                        </div>
+                        <span className="palex-field-desc">
+                          {t("settings.generalFields.updatesDesc")}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="palex-field-control">
+                      <button
+                        type="button"
+                        className="palex-btn palex-btn--sm"
+                        disabled={updateBusy}
+                        onClick={() => void onCheckForUpdates()}
+                      >
+                        <RefreshIcon size={13} />
+                        <span>
+                          {updateStatus.phase === "checking"
+                            ? t("settings.generalFields.updatesChecking")
+                            : t("settings.generalFields.updatesCheckButton")}
+                        </span>
+                      </button>
+                    </div>
                   </div>
-                </div>
 
-                <div className="palex-card-row">
-                  <div className="palex-field-info">
-                    <span className="palex-field-title">
-                      {t("settings.generalFields.indexTitle")}
-                    </span>
-                    <span className="palex-field-desc">
-                      {t("settings.generalFields.indexDesc")}
-                    </span>
-                  </div>
-                  <div className="palex-field-control">
-                    {indexedApps !== null && (
-                      <span className="palex-tag palex-tag--sky ui-tabular">
-                        {t("settings.generalFields.indexedSummary", {
-                          count: indexedApps,
-                        })}
+                  {showUpdateDetailPanel && (
+                    <div className="palex-card-row palex-card-row--stacked">
+                      {updateStatus.phase === "error" ? (
+                        <div className="palex-update-error" role="alert">
+                          <div className="palex-update-error-body">
+                            <AlertCircleIcon size={16} />
+                            <span>
+                              {updateStatus.message || t("toast.updateError")}
+                            </span>
+                          </div>
+                          <div className="palex-update-actions">
+                            <button
+                              type="button"
+                              className="palex-btn palex-btn--sm"
+                              onClick={() => void onCheckForUpdates()}
+                            >
+                              <RefreshIcon size={13} />
+                              <span>{t("settings.generalFields.updatesRetryButton")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="palex-btn palex-btn--sm"
+                              onClick={() => void onOpenReleasePage()}
+                            >
+                              <ExternalLinkIcon size={13} />
+                              <span>
+                                {t("settings.generalFields.updatesOpenReleasesButton")}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="palex-update-panel">
+                          <div className="palex-update-header">
+                            <span className="palex-update-title">
+                              {`Palex ${
+                                updateStatus.releaseTag ||
+                                `v${updateStatus.latestVersion ?? ""}`
+                              }`}
+                            </span>
+                            <div className="palex-update-meta">
+                              {updateStatus.assetSize ? (
+                                <span className="palex-tag palex-tag--gray ui-tabular">
+                                  {formatByteSize(updateStatus.assetSize)}
+                                </span>
+                              ) : null}
+                              {publishedDate && (
+                                <span className="palex-update-date ui-tabular">
+                                  {publishedDate}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="palex-update-notes">
+                            {updateStatus.releaseNotes?.trim() ||
+                              t("settings.generalFields.updatesNotesFallback")}
+                          </div>
+
+                          {(updateStatus.phase === "downloading" ||
+                            updateStatus.phase === "verifying" ||
+                            updateStatus.phase === "installing") && (
+                            <div className="palex-update-progress">
+                              <div
+                                className="palex-update-progress-track"
+                                role="progressbar"
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={updatePercent ?? undefined}
+                                aria-label={t("settings.generalFields.updatesTitle")}
+                              >
+                                <div
+                                  className="palex-update-progress-fill"
+                                  style={{ width: `${updatePercent ?? 35}%` }}
+                                />
+                              </div>
+                              <span className="palex-update-progress-label ui-tabular">
+                                {updateStatus.phase === "downloading"
+                                  ? updateTotalBytes && updatePercent !== null
+                                    ? t("settings.generalFields.updatesProgressBytes", {
+                                        downloaded: formatByteSize(
+                                          updateStatus.downloadedBytes,
+                                        ),
+                                        total: formatByteSize(updateTotalBytes),
+                                        percent: updatePercent,
+                                      })
+                                    : t(
+                                        "settings.generalFields.updatesDownloadingIndeterminate",
+                                      )
+                                  : updateStatus.phase === "verifying"
+                                    ? t("settings.generalFields.updatesVerifyingNote")
+                                    : t("settings.generalFields.updatesInstallingNote")}
+                              </span>
+                            </div>
+                          )}
+
+                          {!updateStatus.canSelfInstall &&
+                            updateStatus.phase === "available" && (
+                              <span className="palex-field-desc">
+                                {t("settings.generalFields.updatesManualHint")}
+                              </span>
+                            )}
+
+                          <div className="palex-update-actions">
+                            {updateStatus.canSelfInstall ? (
+                              <button
+                                type="button"
+                                className="palex-btn palex-btn--sm palex-btn--primary"
+                                disabled={updateBusy}
+                                onClick={() => void onInstallUpdate()}
+                              >
+                                <DownloadIcon size={13} />
+                                <span>
+                                  {t("settings.generalFields.updatesInstallButton")}
+                                </span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="palex-btn palex-btn--sm palex-btn--primary"
+                                onClick={() => void onOpenReleasePage()}
+                              >
+                                <ExternalLinkIcon size={13} />
+                                <span>
+                                  {t("settings.generalFields.updatesManualDownloadButton")}
+                                </span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="palex-btn palex-btn--sm"
+                              onClick={() => void onOpenReleasePage()}
+                            >
+                              <ExternalLinkIcon size={13} />
+                              <span>
+                                {t("settings.generalFields.updatesViewReleaseButton")}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="palex-card-row">
+                    <div className="palex-field-info">
+                      <span className="palex-field-title">
+                        {t("settings.generalFields.updatesAutoTitle")}
                       </span>
-                    )}
-                    <button
-                      type="button"
-                      className="palex-btn palex-btn--sm"
-                      disabled={refreshing}
-                      onClick={() => void handleRefreshIndex()}
-                    >
-                      <RefreshIcon size={13} />
-                      <span>{t("settings.generalFields.refreshButton")}</span>
-                    </button>
+                      <span className="palex-field-desc">
+                        {t("settings.generalFields.updatesAutoDesc")}
+                      </span>
+                    </div>
+                    <div className="palex-field-control">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={settings.autoCheckUpdates}
+                        aria-label={t("settings.generalFields.updatesAutoTitle")}
+                        className="palex-switch-pill"
+                        onClick={() =>
+                          void onUpdateSettings(
+                            {
+                              ...settings,
+                              autoCheckUpdates: !settings.autoCheckUpdates,
+                            },
+                            t("toast.settingsSaved"),
+                          )
+                        }
+                      >
+                        <span className="palex-switch-track">
+                          <span className="palex-switch-knob" />
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 </div>
-              </div>
+              </>
             )}
 
             {section === "clipboard" && (

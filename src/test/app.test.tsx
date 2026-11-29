@@ -687,4 +687,22 @@ describe("Palex Phase 1 UI", () => {
       },
     );
   });
+
+  it("runs Check for Updates from the command palette and supports in-app download progress in Settings", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const searchInput = await screen.findByRole("combobox");
+    await user.type(searchInput, "updates");
+
+    const checkOption = await screen.findByRole("option", { name: /Check for Updates/i });
+    await user.click(checkOption);
+
+    expect(await screen.findByRole("heading", { name: "General" })).toBeInTheDocument();
+    expect(await screen.findByText("v0.1.2 available")).toBeInTheDocument();
+    expect(screen.getByText("Palex v0.1.2")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Download & Restart" }));
+    expect(await screen.findByText("Restarting...")).toBeInTheDocument();
+  });
 });

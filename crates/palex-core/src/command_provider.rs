@@ -6,6 +6,7 @@ pub const CMD_SETTINGS: &str = "cmd:settings";
 pub const CMD_REFRESH_APPS: &str = "cmd:refresh_apps";
 pub const CMD_CLEAR_CLIPBOARD: &str = "cmd:clear_clipboard";
 pub const CMD_TOGGLE_THEME: &str = "cmd:toggle_theme";
+pub const CMD_CHECK_UPDATES: &str = "cmd:check_updates";
 pub const CMD_QUIT: &str = "cmd:quit";
 
 /// Static built-in palette command metadata.
@@ -62,6 +63,17 @@ pub fn builtin_commands() -> Vec<BuiltinCommand> {
             ],
         },
         BuiltinCommand {
+            id: CMD_CHECK_UPDATES.to_string(),
+            title: "Check for Updates".to_string(),
+            subtitle: "Check GitHub Releases for a newer version of Palex".to_string(),
+            keywords: vec![
+                "update".to_string(),
+                "upgrade".to_string(),
+                "version".to_string(),
+                "release".to_string(),
+            ],
+        },
+        BuiltinCommand {
             id: CMD_QUIT.to_string(),
             title: "Quit Palex".to_string(),
             subtitle: "Exit Palex desktop launcher".to_string(),
@@ -85,6 +97,7 @@ mod tests {
                 CMD_REFRESH_APPS,
                 CMD_CLEAR_CLIPBOARD,
                 CMD_TOGGLE_THEME,
+                CMD_CHECK_UPDATES,
                 CMD_QUIT,
             ]
         );
