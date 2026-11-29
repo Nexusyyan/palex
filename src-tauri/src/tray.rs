@@ -8,13 +8,16 @@
 //!   idle/active/warn) and tooltip whenever cross-device sync state changes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
+
+#[cfg(target_os = "macos")]
+use tauri::tray::TrayIcon;
 
 use crate::commands::{EVENT_TRAY_OPENED, toggle_palette_window};
 use crate::settings::{LocaleCode, SyncMode, ThemeMode};
@@ -47,6 +50,28 @@ const TRAY_LIGHT_WARN: &[u8] = include_bytes!("../icons/tray-light-warn.png");
 const TRAY_DARK_IDLE: &[u8] = include_bytes!("../icons/tray-dark.png");
 const TRAY_DARK_ACTIVE: &[u8] = include_bytes!("../icons/tray-dark-active.png");
 const TRAY_DARK_WARN: &[u8] = include_bytes!("../icons/tray-dark-warn.png");
+
+/// Visual tray icon variant derived from cross-device sync state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TrayVisualState {
+    Idle = 1,
+    Active = 2,
+    Warn = 3,
+}
+
+impl TrayVisualState {
+    /// Resolves the tray visual state from `(active, warn)` indicator flags.
+    pub fn from_flags(active: bool, warn: bool) -> Self {
+        if warn {
+            Self::Warn
+        } else if active {
+            Self::Active
+        } else {
+            Self::Idle
+        }
+    }
+}
 
 /// Maps a [`SyncStatusDto`] to `(active, warn)` tray icon indicator flags.
 pub fn tray_icon_state_for_sync(status: &SyncStatusDto) -> (bool, bool) {
@@ -198,18 +223,266 @@ fn is_system_taskbar_dark() -> bool {
         .unwrap_or(true)
 }
 
+#[cfg(target_os = "windows")]
+fn start_windows_taskbar_theme_watcher(app: AppHandle) {
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, KEY_QUERY_VALUE, REG_NOTIFY_CHANGE_LAST_SET,
+        RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW,
+    };
+
+    let _ = std::thread::Builder::new()
+        .name("palex-win-theme-watcher".to_string())
+        .spawn(move || {
+            let subkey: Vec<u16> =
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+                    .encode_utf16()
+                    .collect();
+            let mut hkey: HKEY = ptr::null_mut();
+            // SAFETY: `subkey` is NUL-terminated UTF-16 and `hkey` receives the opened handle.
+            let open_status = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    subkey.as_ptr(),
+                    0,
+                    KEY_NOTIFY | KEY_QUERY_VALUE,
+                    &mut hkey,
+                )
+            };
+            if open_status != ERROR_SUCCESS || hkey.is_null() {
+                return;
+            }
+
+            loop {
+                // SAFETY: Blocks in the Windows kernel with zero polling until a value in
+                // `Themes\Personalize` changes (or the key handle becomes invalid).
+                let wait_status = unsafe {
+                    RegNotifyChangeKeyValue(
+                        hkey,
+                        0,
+                        REG_NOTIFY_CHANGE_LAST_SET,
+                        ptr::null_mut(),
+                        0,
+                    )
+                };
+                if wait_status != ERROR_SUCCESS {
+                    break;
+                }
+                let Some(tray) = app.tray_by_id(TRAY_ID) else {
+                    break;
+                };
+                let status = app
+                    .try_state::<Arc<DesktopState>>()
+                    .map(|state| state.get_sync_status())
+                    .unwrap_or_default();
+                let (active, warn) = tray_icon_state_for_sync(&status);
+                apply_non_macos_tray_icon(&tray, TrayVisualState::from_flags(active, warn), false);
+            }
+
+            // SAFETY: Closes the registry handle opened above once.
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+        });
+}
+
 #[cfg(target_os = "macos")]
-fn is_system_menu_bar_dark() -> bool {
-    std::process::Command::new("defaults")
-        .args(["read", "-g", "AppleInterfaceStyle"])
-        .output()
-        .map(|out| {
-            out.status.success()
-                && String::from_utf8_lossy(&out.stdout)
-                    .trim()
-                    .eq_ignore_ascii_case("Dark")
+mod macos_tray {
+    use super::{
+        AtomicU8, Image, Ordering, TRAY_DARK_ACTIVE, TRAY_DARK_WARN, TRAY_LIGHT_ACTIVE,
+        TRAY_LIGHT_WARN, TRAY_TEMPLATE_IDLE, TrayIcon, TrayVisualState,
+    };
+
+    use block2::RcBlock;
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::runtime::Bool;
+    use objc2::{AllocAnyThread, MainThreadOnly, define_class, msg_send};
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceName, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+        NSAppearanceNameVibrantDark, NSAppearanceNameVibrantLight, NSCellImagePosition,
+        NSCompositingOperation, NSImage, NSView,
+    };
+    use objc2_foundation::{MainThreadMarker, NSArray, NSData, NSPoint, NSRect, NSSize};
+
+    const TRAY_ICON_POINTS: f64 = 18.0;
+
+    static LAST_VISUAL_STATE: AtomicU8 = AtomicU8::new(0);
+
+    define_class!(
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "PalexTrayAppearanceObserver"]
+        #[ivars = ()]
+        struct PalexTrayAppearanceObserver;
+
+        impl PalexTrayAppearanceObserver {
+            #[unsafe(method(hitTest:))]
+            fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+                std::ptr::null_mut()
+            }
+
+            #[unsafe(method(viewDidMoveToWindow))]
+            fn view_did_move_to_window(&self) {
+                autoreleasepool(|_| {
+                    // SAFETY: Superclass `NSView` implements `viewDidMoveToWindow` and `superview`.
+                    unsafe {
+                        let _: () = msg_send![super(self), viewDidMoveToWindow];
+                        if let Some(superview) = self.superview() {
+                            superview.setNeedsDisplay(true);
+                        }
+                    }
+                });
+            }
+
+            #[unsafe(method(viewDidChangeEffectiveAppearance))]
+            fn view_did_change_effective_appearance(&self) {
+                autoreleasepool(|_| {
+                    // SAFETY: Superclass `NSView` implements `viewDidChangeEffectiveAppearance` and `superview`.
+                    unsafe {
+                        let _: () = msg_send![super(self), viewDidChangeEffectiveAppearance];
+                        if let Some(superview) = self.superview() {
+                            superview.setNeedsDisplay(true);
+                        }
+                    }
+                });
+            }
+        }
+    );
+
+    /// Returns whether an AppKit [`NSAppearance`] represents a dark menu bar surface.
+    ///
+    /// Inspects the live menu-bar appearance (including `VibrantDark` on Light-Mode desktops
+    /// with a dark wallpaper) instead of the global `AppleInterfaceStyle` user default.
+    pub(super) fn is_appearance_dark(appearance: &NSAppearance) -> bool {
+        autoreleasepool(|_| {
+            // SAFETY: Static `NSAppearanceName` extern constants are valid on macOS 10.14+.
+            let (vibrant_dark, dark_aqua, vibrant_light, aqua) = unsafe {
+                (
+                    NSAppearanceNameVibrantDark,
+                    NSAppearanceNameDarkAqua,
+                    NSAppearanceNameVibrantLight,
+                    NSAppearanceNameAqua,
+                )
+            };
+            let candidates =
+                NSArray::from_slice(&[vibrant_dark, dark_aqua, vibrant_light, aqua]);
+            match appearance.bestMatchFromAppearancesWithNames(&candidates) {
+                Some(matched) => {
+                    let matched_ref: &NSAppearanceName = &matched;
+                    matched_ref == vibrant_dark || matched_ref == dark_aqua
+                }
+                None => true,
+            }
         })
-        .unwrap_or(false)
+    }
+
+    /// Builds a dynamic non-template `NSImage` that selects the light or dark status-badge
+    /// variant on every draw pass from `NSAppearance::currentDrawingAppearance()`.
+    pub(super) fn build_adaptive_status_image(
+        dark_png: &'static [u8],
+        light_png: &'static [u8],
+    ) -> Option<Retained<NSImage>> {
+        autoreleasepool(|_| {
+            let dark_data = NSData::with_bytes(dark_png);
+            let light_data = NSData::with_bytes(light_png);
+            let dark_img = NSImage::initWithData(NSImage::alloc(), &dark_data)?;
+            let light_img = NSImage::initWithData(NSImage::alloc(), &light_data)?;
+            let size = NSSize::new(TRAY_ICON_POINTS, TRAY_ICON_POINTS);
+            let handler = RcBlock::new(move |dst_rect: NSRect| -> Bool {
+                autoreleasepool(|_| {
+                    let appearance = NSAppearance::currentDrawingAppearance();
+                    let chosen = if is_appearance_dark(&appearance) {
+                        &dark_img
+                    } else {
+                        &light_img
+                    };
+                    chosen.drawInRect_fromRect_operation_fraction(
+                        dst_rect,
+                        NSRect::ZERO,
+                        NSCompositingOperation::SourceOver,
+                        1.0,
+                    );
+                });
+                Bool::YES
+            });
+            let adaptive = NSImage::imageWithSize_flipped_drawingHandler(size, false, &handler);
+            adaptive.setTemplate(false);
+            Some(adaptive)
+        })
+    }
+
+    /// Attaches a zero-size non-hit-testing observer view to the status bar button so menu-bar
+    /// wallpaper, Space, display, or system-theme transitions immediately invalidate the icon.
+    pub(super) fn install_appearance_observer(tray: &TrayIcon) {
+        let _ = tray.with_inner_tray_icon(|inner| {
+            autoreleasepool(|_| {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                let Some(status_item) = inner.ns_status_item() else {
+                    return;
+                };
+                let Some(button) = status_item.button(mtm) else {
+                    return;
+                };
+                // SAFETY: `PalexTrayAppearanceObserver` subclasses `NSView` on the main thread.
+                let observer: Retained<PalexTrayAppearanceObserver> = unsafe {
+                    let allocated = mtm.alloc::<PalexTrayAppearanceObserver>().set_ivars(());
+                    msg_send![super(allocated), initWithFrame: NSRect::ZERO]
+                };
+                button.addSubview(&observer);
+            });
+        });
+    }
+
+    pub(super) fn record_initial_idle_state() {
+        LAST_VISUAL_STATE.store(TrayVisualState::Idle as u8, Ordering::Release);
+    }
+
+    pub(super) fn apply_tray_visual_state(
+        tray: &TrayIcon,
+        state: TrayVisualState,
+        force: bool,
+    ) {
+        let encoded = state as u8;
+        let prev = LAST_VISUAL_STATE.swap(encoded, Ordering::AcqRel);
+        if !force && prev == encoded {
+            return;
+        }
+        match state {
+            TrayVisualState::Idle => {
+                if let Ok(idle) = Image::from_bytes(TRAY_TEMPLATE_IDLE) {
+                    let _ = tray.set_icon_with_as_template(Some(idle), true);
+                }
+            }
+            TrayVisualState::Active | TrayVisualState::Warn => {
+                let (dark_png, light_png) = match state {
+                    TrayVisualState::Warn => (TRAY_DARK_WARN, TRAY_LIGHT_WARN),
+                    _ => (TRAY_DARK_ACTIVE, TRAY_LIGHT_ACTIVE),
+                };
+                let _ = tray.with_inner_tray_icon(move |inner| {
+                    autoreleasepool(|_| {
+                        let Some(mtm) = MainThreadMarker::new() else {
+                            return;
+                        };
+                        let Some(status_item) = inner.ns_status_item() else {
+                            return;
+                        };
+                        let Some(button) = status_item.button(mtm) else {
+                            return;
+                        };
+                        if let Some(adaptive) = build_adaptive_status_image(dark_png, light_png) {
+                            button.setImage(Some(&adaptive));
+                            button.setImagePosition(NSCellImagePosition::ImageLeft);
+                            NSView::setNeedsDisplay(&button, true);
+                        }
+                    });
+                });
+            }
+        }
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -217,36 +490,41 @@ fn is_system_taskbar_dark() -> bool {
     true
 }
 
-fn load_tray_icon(active: bool, warn: bool) -> Option<(Image<'static>, bool)> {
-    #[cfg(target_os = "macos")]
-    {
-        if !active && !warn {
-            return Image::from_bytes(TRAY_TEMPLATE_IDLE)
-                .ok()
-                .map(|img| (img, true));
-        }
-        let dark_bar = is_system_menu_bar_dark();
-        let bytes = match (dark_bar, warn) {
-            (true, true) => TRAY_DARK_WARN,
-            (true, false) => TRAY_DARK_ACTIVE,
-            (false, true) => TRAY_LIGHT_WARN,
-            (false, false) => TRAY_LIGHT_ACTIVE,
-        };
-        Image::from_bytes(bytes).ok().map(|img| (img, false))
-    }
+/// Encodes `(dark_bar, state)` into a non-zero cache key for taskbar icon deduplication.
+pub fn encode_bar_icon_key(dark_bar: bool, state: TrayVisualState) -> u8 {
+    ((dark_bar as u8) << 2) | (state as u8)
+}
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        let dark_bar = is_system_taskbar_dark();
-        let bytes = match (dark_bar, warn, active) {
-            (true, true, _) => TRAY_DARK_WARN,
-            (true, false, true) => TRAY_DARK_ACTIVE,
-            (true, false, false) => TRAY_DARK_IDLE,
-            (false, true, _) => TRAY_LIGHT_WARN,
-            (false, false, true) => TRAY_LIGHT_ACTIVE,
-            (false, false, false) => TRAY_LIGHT_IDLE,
-        };
-        Image::from_bytes(bytes).ok().map(|img| (img, false))
+#[cfg(not(target_os = "macos"))]
+static LAST_NON_MACOS_ICON_KEY: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(not(target_os = "macos"))]
+fn load_tray_icon_for_bar(dark_bar: bool, state: TrayVisualState) -> Option<Image<'static>> {
+    let bytes = match (dark_bar, state) {
+        (true, TrayVisualState::Warn) => TRAY_DARK_WARN,
+        (true, TrayVisualState::Active) => TRAY_DARK_ACTIVE,
+        (true, TrayVisualState::Idle) => TRAY_DARK_IDLE,
+        (false, TrayVisualState::Warn) => TRAY_LIGHT_WARN,
+        (false, TrayVisualState::Active) => TRAY_LIGHT_ACTIVE,
+        (false, TrayVisualState::Idle) => TRAY_LIGHT_IDLE,
+    };
+    Image::from_bytes(bytes).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_non_macos_tray_icon(
+    tray: &tauri::tray::TrayIcon,
+    state: TrayVisualState,
+    force: bool,
+) {
+    let dark_bar = is_system_taskbar_dark();
+    let key = encode_bar_icon_key(dark_bar, state);
+    let prev = LAST_NON_MACOS_ICON_KEY.swap(key, Ordering::AcqRel);
+    if !force && prev == key {
+        return;
+    }
+    if let Some(icon) = load_tray_icon_for_bar(dark_bar, state) {
+        let _ = tray.set_icon(Some(icon));
     }
 }
 
@@ -257,6 +535,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .map(|state| state.get_sync_status())
         .unwrap_or_default();
     let (active, warn) = tray_icon_state_for_sync(&initial_status);
+    let initial_visual = TrayVisualState::from_flags(active, warn);
     let tooltip = format_tray_tooltip(&initial_status);
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
@@ -287,21 +566,50 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             _ => {}
         });
 
-    if let Some((icon, as_template)) = load_tray_icon(active, warn) {
-        builder = builder.icon(icon);
-        #[cfg(target_os = "macos")]
-        {
-            builder = builder.icon_as_template(as_template);
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(idle_icon) = Image::from_bytes(TRAY_TEMPLATE_IDLE) {
+            builder = builder.icon(idle_icon).icon_as_template(true);
+        } else if let Some(icon) = app.default_window_icon().cloned() {
+            builder = builder.icon(icon);
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = as_template;
-        }
-    } else if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
     }
 
-    builder.build(app)?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let dark_bar = is_system_taskbar_dark();
+        if let Some(icon) = load_tray_icon_for_bar(dark_bar, initial_visual) {
+            builder = builder.icon(icon);
+            LAST_NON_MACOS_ICON_KEY.store(
+                encode_bar_icon_key(dark_bar, initial_visual),
+                Ordering::Release,
+            );
+        } else if let Some(icon) = app.default_window_icon().cloned() {
+            builder = builder.icon(icon);
+        }
+    }
+
+    let tray = builder.build(app)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_tray::install_appearance_observer(&tray);
+        if initial_visual == TrayVisualState::Idle {
+            macos_tray::record_initial_idle_state();
+        } else {
+            macos_tray::apply_tray_visual_state(&tray, initial_visual, true);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = &tray;
+        start_windows_taskbar_theme_watcher(app.clone());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = (&tray, initial_visual);
+    }
+
     Ok(())
 }
 
@@ -311,16 +619,14 @@ pub fn update_tray_from_sync(app: &AppHandle, status: &SyncStatusDto) {
         return;
     };
     let (active, warn) = tray_icon_state_for_sync(status);
-    if let Some((icon, as_template)) = load_tray_icon(active, warn) {
-        let _ = tray.set_icon(Some(icon));
-        #[cfg(target_os = "macos")]
-        {
-            let _ = tray.set_icon_as_template(as_template);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = as_template;
-        }
+    let visual = TrayVisualState::from_flags(active, warn);
+    #[cfg(target_os = "macos")]
+    {
+        macos_tray::apply_tray_visual_state(&tray, visual, false);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        apply_non_macos_tray_icon(&tray, visual, false);
     }
     let tooltip = format_tray_tooltip(status);
     let _ = tray.set_tooltip(Some(tooltip));
@@ -539,10 +845,110 @@ mod tests {
     }
 
     #[test]
+    fn tray_visual_state_prioritizes_warn_over_active_and_idle() {
+        assert_eq!(
+            TrayVisualState::from_flags(false, false),
+            TrayVisualState::Idle
+        );
+        assert_eq!(
+            TrayVisualState::from_flags(true, false),
+            TrayVisualState::Active
+        );
+        assert_eq!(
+            TrayVisualState::from_flags(false, true),
+            TrayVisualState::Warn
+        );
+        assert_eq!(
+            TrayVisualState::from_flags(true, true),
+            TrayVisualState::Warn
+        );
+    }
+
+    #[test]
+    fn bar_icon_keys_are_unique_and_non_zero_across_all_bar_and_state_pairs() {
+        let mut keys = std::collections::BTreeSet::new();
+        for dark_bar in [false, true] {
+            for state in [
+                TrayVisualState::Idle,
+                TrayVisualState::Active,
+                TrayVisualState::Warn,
+            ] {
+                let key = encode_bar_icon_key(dark_bar, state);
+                assert_ne!(key, 0);
+                assert!(keys.insert(key), "duplicate bar icon key {key}");
+            }
+        }
+        assert_eq!(keys.len(), 6);
+    }
+
+    #[test]
     fn embedded_tray_icon_variants_decode_as_valid_rgba_images() {
-        assert!(load_tray_icon(false, false).is_some());
-        assert!(load_tray_icon(true, false).is_some());
-        assert!(load_tray_icon(false, true).is_some());
+        assert!(Image::from_bytes(TRAY_LIGHT_ACTIVE).is_ok());
+        assert!(Image::from_bytes(TRAY_LIGHT_WARN).is_ok());
+        assert!(Image::from_bytes(TRAY_DARK_ACTIVE).is_ok());
+        assert!(Image::from_bytes(TRAY_DARK_WARN).is_ok());
+        #[cfg(target_os = "macos")]
+        {
+            assert!(Image::from_bytes(TRAY_TEMPLATE_IDLE).is_ok());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            for dark_bar in [false, true] {
+                for state in [
+                    TrayVisualState::Idle,
+                    TrayVisualState::Active,
+                    TrayVisualState::Warn,
+                ] {
+                    assert!(load_tray_icon_for_bar(dark_bar, state).is_some());
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_appearance_classifier_tracks_vibrant_and_aqua_surfaces() {
+        use objc2_app_kit::{
+            NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+            NSAppearanceNameVibrantDark, NSAppearanceNameVibrantLight,
+        };
+
+        // SAFETY: Static AppKit appearance name constants are valid on macOS 10.14+.
+        let (vibrant_dark, dark_aqua, vibrant_light, aqua) = unsafe {
+            (
+                NSAppearanceNameVibrantDark,
+                NSAppearanceNameDarkAqua,
+                NSAppearanceNameVibrantLight,
+                NSAppearanceNameAqua,
+            )
+        };
+
+        let vd = NSAppearance::appearanceNamed(vibrant_dark).expect("VibrantDark");
+        let da = NSAppearance::appearanceNamed(dark_aqua).expect("DarkAqua");
+        let vl = NSAppearance::appearanceNamed(vibrant_light).expect("VibrantLight");
+        let aq = NSAppearance::appearanceNamed(aqua).expect("Aqua");
+
+        assert!(macos_tray::is_appearance_dark(&vd));
+        assert!(macos_tray::is_appearance_dark(&da));
+        assert!(!macos_tray::is_appearance_dark(&vl));
+        assert!(!macos_tray::is_appearance_dark(&aq));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_adaptive_status_images_build_at_18pt_non_template() {
+        let active =
+            macos_tray::build_adaptive_status_image(TRAY_DARK_ACTIVE, TRAY_LIGHT_ACTIVE)
+                .expect("adaptive active image");
+        assert!(!active.isTemplate());
+        assert!((active.size().width - 18.0).abs() < f64::EPSILON);
+        assert!((active.size().height - 18.0).abs() < f64::EPSILON);
+
+        let warn = macos_tray::build_adaptive_status_image(TRAY_DARK_WARN, TRAY_LIGHT_WARN)
+            .expect("adaptive warn image");
+        assert!(!warn.isTemplate());
+        assert!((warn.size().width - 18.0).abs() < f64::EPSILON);
+        assert!((warn.size().height - 18.0).abs() < f64::EPSILON);
     }
 
     #[test]
