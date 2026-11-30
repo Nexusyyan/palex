@@ -247,7 +247,7 @@ describe("Palex Extensible Providers & Detail Pane UI", () => {
     const trKeyForm = trKeyInput.closest("form")!;
     await user.click(within(trKeyForm).getByRole("button", { name: "Save Key" }));
 
-    expect(await screen.findByText("Saved in Keychain")).toBeInTheDocument();
+    expect(await screen.findByText("Saved securely")).toBeInTheDocument();
     expect(trKeyInput).toHaveValue("");
     const rawStored = window.localStorage.getItem("palex:settings:v1") ?? "";
     expect(rawStored).not.toContain("sk-palex-test-key-999");

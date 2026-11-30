@@ -252,7 +252,7 @@ describe("Palex Phase 1 UI", () => {
     await user.type(tokenInput, "palex-secret-token-xyz");
     await user.click(screen.getByRole("button", { name: "Save Token" }));
 
-    expect(await screen.findByText("Saved in Keychain")).toBeInTheDocument();
+    expect(await screen.findByText("Saved securely")).toBeInTheDocument();
     expect(tokenInput).toHaveValue("");
     const rawStored = window.localStorage.getItem("palex:settings:v1") ?? "";
     expect(rawStored).not.toContain("palex-secret-token-xyz");
@@ -355,7 +355,7 @@ describe("Palex Phase 1 UI", () => {
     expect(writeText).toHaveBeenCalledWith(generatedKey);
 
     await user.click(screen.getByRole("button", { name: "Save Key" }));
-    expect(await screen.findByText("Saved in Keychain")).toBeInTheDocument();
+    expect(await screen.findByText("Saved securely")).toBeInTheDocument();
     // Saved Keychain secret is cleared from input and never exposed or persisted in localStorage.
     expect(secretInput).toHaveValue("");
     expect(secretInput.type).toBe("password");

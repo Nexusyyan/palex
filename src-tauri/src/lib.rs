@@ -32,7 +32,7 @@ use crate::commands::{
 use crate::settings::{AppSettings, load_settings, save_settings};
 use crate::state::DesktopState;
 use crate::sync_manager::{DesktopEventSink, SyncStatusDto};
-use crate::token_store::KeyringTokenStore;
+use crate::token_store::create_desktop_token_store;
 use crate::updater::UpdateStatusDto;
 
 struct TauriEventSink {
@@ -176,7 +176,7 @@ pub fn run() {
             // Seed change token so pre-existing clipboard contents are not captured unexpectedly.
             let _ = clipboard.seed_change_token();
 
-            let token_store = Arc::new(KeyringTokenStore::from_env());
+            let token_store = create_desktop_token_store(&data_dir);
             let sync_state_path = data_dir.join("sync-state.json");
             let plugins_dir = data_dir.join("plugins");
             let desktop_state = Arc::new(DesktopState::with_paths(
