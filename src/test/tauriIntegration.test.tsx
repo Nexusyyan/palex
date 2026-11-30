@@ -340,7 +340,7 @@ describe("Tauri runtime integration", () => {
         token: "keychain-secret-token",
       });
     });
-    expect(await screen.findByText("Saved in Keychain")).toBeInTheDocument();
+    expect(await screen.findByText("Saved securely")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Test Connection" }));
     await waitFor(() => {
