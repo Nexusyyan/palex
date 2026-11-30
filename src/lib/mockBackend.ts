@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  AutoClearSearchMode,
   CancelStreamTaskParams,
   CancelStreamTaskResponse,
   ClearProviderSecretParams,
@@ -1381,11 +1382,22 @@ function buildManualPeerDtos(manualPeers: string[], nowMs: number): LanPeerDto[]
   });
 }
 
+function isAutoClearSearchMode(value: unknown): value is AutoClearSearchMode {
+  return (
+    value === "immediately" ||
+    value === "after_30s" ||
+    value === "after_1m" ||
+    value === "after_5m" ||
+    value === "never"
+  );
+}
+
 function createDefaultSettings(): AppSettings {
   return {
     theme: "light",
     locale: detectInitialLocale(),
     hotkey: "CmdOrCtrl+Shift+Space",
+    autoClearSearch: "immediately",
     maxClipboardItems: 500,
     clipboardRetentionDays: 30,
     denylistApps: [...DEFAULT_DENYLIST_APPS],
@@ -1449,6 +1461,9 @@ function loadPersistedSettings(): AppSettings {
           typeof parsed.hotkey === "string" && parsed.hotkey.trim()
             ? parsed.hotkey
             : defaults.hotkey,
+        autoClearSearch: isAutoClearSearchMode(parsed.autoClearSearch)
+          ? parsed.autoClearSearch
+          : defaults.autoClearSearch,
         maxClipboardItems:
           typeof parsed.maxClipboardItems === "number" && parsed.maxClipboardItems >= 50
             ? Math.min(5000, Math.round(parsed.maxClipboardItems))
@@ -4028,6 +4043,9 @@ class MockPalexBackend {
     );
     this.settings = {
       ...params.settings,
+      autoClearSearch: isAutoClearSearchMode(params.settings.autoClearSearch)
+        ? params.settings.autoClearSearch
+        : "immediately",
       syncMode: nextMode,
       maxClipboardItems: Math.max(50, Math.min(5000, Math.round(params.settings.maxClipboardItems))),
       clipboardRetentionDays: Math.max(

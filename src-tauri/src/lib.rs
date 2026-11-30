@@ -225,11 +225,11 @@ pub fn run() {
 
             // Keep primary palette window hidden instead of destroyed on OS close requests.
             if let Some(palette_window) = app.get_webview_window(PALETTE_WINDOW_LABEL) {
-                let win = palette_window.clone();
+                let close_handle = app.handle().clone();
                 palette_window.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        let _ = win.hide();
+                        commands::hide_palette(&close_handle);
                     }
                 });
             }

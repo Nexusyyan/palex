@@ -105,6 +105,7 @@ function createFallbackSettings(): AppSettings {
     theme: resolveInitialThemeHint(),
     locale: resolveInitialLocaleHint(),
     hotkey: "Alt+Space",
+    autoClearSearch: "immediately",
     maxClipboardItems: 500,
     clipboardRetentionDays: 30,
     denylistApps: [...DEFAULT_DENYLIST_APPS],
@@ -498,6 +499,7 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
           resolvedTheme={resolvedTheme}
           syncStatus={syncStatus}
           extensions={settings.extensions}
+          autoClearSearch={settings.autoClearSearch}
           onToggleTheme={handleToggleTheme}
           onOpenSettings={handleOpenSettings}
           onCheckUpdates={handleCheckForUpdates}

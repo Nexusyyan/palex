@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
 import { useI18n } from "../lib/i18n";
 import {
@@ -16,6 +17,7 @@ import {
   resolveIconSrc,
   searchPalette,
   subscribeClipboardUpdated,
+  subscribePaletteHidden,
   subscribePaletteOpened,
   subscribeSearchPatch,
   subscribeTaskStream,
@@ -24,6 +26,7 @@ import {
 import { normalizeExtensionsSettings } from "../lib/mockBackend";
 import { formatPrimaryShortcut, isMacPlatform } from "../lib/platform";
 import type {
+  AutoClearSearchMode,
   DetailView,
   ExecuteMode,
   ExtensionsSettings,
@@ -72,6 +75,7 @@ import { PaletteDetailPane } from "./PaletteDetailPane";
 
 const TABS: readonly PaletteTab[] = ["all", "apps", "clipboard", "pinned", "commands"];
 const MAX_STREAM_BUFFER_CHARS = 65_536;
+const POINTER_UNLOCK_THRESHOLD_PX = 4;
 
 interface ShortcutItemPayload {
   shortcutKey?: string | null;
@@ -118,6 +122,7 @@ interface CommandPaletteProps {
   resolvedTheme: ResolvedTheme;
   syncStatus: SyncStatusDto;
   extensions?: ExtensionsSettings;
+  autoClearSearch?: AutoClearSearchMode;
   onToggleTheme: () => void;
   onOpenSettings: (section?: SettingsSectionId) => void;
   onCheckUpdates?: () => void;
@@ -266,6 +271,7 @@ export function CommandPalette({
   resolvedTheme,
   syncStatus,
   extensions,
+  autoClearSearch = "immediately",
   onToggleTheme,
   onOpenSettings,
   onCheckUpdates,
@@ -299,6 +305,7 @@ export function CommandPalette({
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmationState | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const listPaneRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const queryIdRef = useRef(0);
   const selectedIdRef = useRef<string | null>(null);
@@ -306,6 +313,72 @@ export function CommandPalette({
   const patchedByProviderRef = useRef<Map<string, PaletteResultItem[]>>(new Map());
   const activeTaskIdRef = useRef<string | null>(null);
   const justCopiedRef = useRef(false);
+  const pointerSelectionEnabledRef = useRef(false);
+  const pointerLockOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const userMovedSelectionRef = useRef(false);
+  const lastSearchKeyRef = useRef<string | null>(null);
+  const autoClearSearchRef = useRef<AutoClearSearchMode>(autoClearSearch);
+  autoClearSearchRef.current = autoClearSearch;
+
+  const lockPointerSelection = useCallback(() => {
+    pointerSelectionEnabledRef.current = false;
+    pointerLockOriginRef.current = null;
+  }, []);
+
+  const resetSelectionToFirst = useCallback(() => {
+    lockPointerSelection();
+    userMovedSelectionRef.current = false;
+    setSelectedIndex(0);
+    if (listPaneRef.current) {
+      listPaneRef.current.scrollTop = 0;
+    }
+  }, [lockPointerSelection]);
+
+  const handleRowMouseMove = useCallback(
+    (idx: number, event: ReactMouseEvent<HTMLDivElement>) => {
+      const pos = { x: event.clientX, y: event.clientY };
+      if (!pointerSelectionEnabledRef.current) {
+        const origin = pointerLockOriginRef.current;
+        if (!origin) {
+          pointerLockOriginRef.current = pos;
+          return;
+        }
+        if (
+          Math.abs(pos.x - origin.x) < POINTER_UNLOCK_THRESHOLD_PX &&
+          Math.abs(pos.y - origin.y) < POINTER_UNLOCK_THRESHOLD_PX
+        ) {
+          return;
+        }
+        pointerSelectionEnabledRef.current = true;
+      }
+      userMovedSelectionRef.current = true;
+      setSelectedIndex((prev) => (prev === idx ? prev : idx));
+    },
+    [],
+  );
+
+  const handleRowMouseEnter = useCallback((idx: number) => {
+    if (!pointerSelectionEnabledRef.current) {
+      return;
+    }
+    userMovedSelectionRef.current = true;
+    setSelectedIndex((prev) => (prev === idx ? prev : idx));
+  }, []);
+
+  const resetPaletteState = useCallback(() => {
+    justCopiedRef.current = false;
+    patchedByProviderRef.current.clear();
+    activeTaskIdRef.current = null;
+    setQuery("");
+    setLockedScope(null);
+    setResponseScope(null);
+    setPendingProviders([]);
+    setTab("all");
+    resetSelectionToFirst();
+    setActiveDetail(null);
+    setPendingConfirm(null);
+    setErrorMsg(null);
+  }, [resetSelectionToFirst]);
 
   const scopeLabels = useMemo(
     () => ({
@@ -320,6 +393,9 @@ export function CommandPalette({
   useEffect(() => {
     let active = true;
     const currentQueryId = ++queryIdRef.current;
+    const searchKey = `${query}\0${lockedScope?.id ?? ""}\0${tab}`;
+    const isNewSearch = lastSearchKeyRef.current !== searchKey;
+    lastSearchKeyRef.current = searchKey;
     patchedByProviderRef.current.clear();
     setErrorMsg(null);
     setPendingConfirm(null);
@@ -362,8 +438,12 @@ export function CommandPalette({
         setPendingProviders(res.pendingProviders ?? []);
         setSelectedIndex((prev) => {
           if (res.items.length === 0) return 0;
+          if (isNewSearch || !userMovedSelectionRef.current) return 0;
           return prev < res.items.length ? prev : 0;
         });
+        if (isNewSearch && listPaneRef.current) {
+          listPaneRef.current.scrollTop = 0;
+        }
       } catch (err) {
         if (!active || currentQueryId !== queryIdRef.current) return;
         setErrorMsg(
@@ -426,6 +506,7 @@ export function CommandPalette({
       setItems(merged);
       setSelectedIndex((prev) => {
         if (merged.length === 0) return 0;
+        if (!userMovedSelectionRef.current) return 0;
         if (prevSelectedId) {
           const stableIdx = merged.findIndex((entry) => entry.id === prevSelectedId);
           if (stableIdx >= 0) return stableIdx;
@@ -491,21 +572,59 @@ export function CommandPalette({
     inputRef.current?.focus();
     const handleWindowFocus = () => {
       justCopiedRef.current = false;
+      lockPointerSelection();
       inputRef.current?.focus();
     };
     const handleWindowBlur = () => {
       justCopiedRef.current = false;
     };
+    const handleWindowMouseMove = (event: globalThis.MouseEvent) => {
+      const pos = { x: event.clientX, y: event.clientY };
+      if (!pointerSelectionEnabledRef.current) {
+        const origin = pointerLockOriginRef.current;
+        if (!origin) {
+          pointerLockOriginRef.current = pos;
+          return;
+        }
+        if (
+          Math.abs(pos.x - origin.x) >= POINTER_UNLOCK_THRESHOLD_PX ||
+          Math.abs(pos.y - origin.y) >= POINTER_UNLOCK_THRESHOLD_PX
+        ) {
+          pointerSelectionEnabledRef.current = true;
+        }
+      }
+    };
     window.addEventListener("focus", handleWindowFocus);
     window.addEventListener("blur", handleWindowBlur);
+    window.addEventListener("mousemove", handleWindowMouseMove, { passive: true });
 
     let mounted = true;
     let unlistenOpened: (() => void) | null = null;
-    void subscribePaletteOpened(() => {
-      if (mounted) {
-        justCopiedRef.current = false;
-        inputRef.current?.focus();
+    let unlistenHidden: (() => void) | null = null;
+
+    void subscribePaletteHidden(() => {
+      if (!mounted) return;
+      justCopiedRef.current = false;
+      lockPointerSelection();
+      if (autoClearSearchRef.current === "immediately") {
+        resetPaletteState();
       }
+    }).then((fn) => {
+      if (mounted) {
+        unlistenHidden = fn;
+      } else {
+        fn();
+      }
+    });
+
+    void subscribePaletteOpened((event) => {
+      if (!mounted) return;
+      justCopiedRef.current = false;
+      lockPointerSelection();
+      if (event.shouldClear) {
+        resetPaletteState();
+      }
+      inputRef.current?.focus();
     }).then((fn) => {
       if (mounted) {
         unlistenOpened = fn;
@@ -518,9 +637,11 @@ export function CommandPalette({
       mounted = false;
       window.removeEventListener("focus", handleWindowFocus);
       window.removeEventListener("blur", handleWindowBlur);
+      window.removeEventListener("mousemove", handleWindowMouseMove);
+      if (unlistenHidden) unlistenHidden();
       if (unlistenOpened) unlistenOpened();
     };
-  }, []);
+  }, [lockPointerSelection, resetPaletteState]);
 
   useEffect(() => {
     const activeRow = rowRefs.current[selectedIndex];
@@ -566,14 +687,14 @@ export function CommandPalette({
         if (detected) {
           setLockedScope(detected.scope);
           setQuery(detected.rest);
-          setSelectedIndex(0);
+          resetSelectionToFirst();
           return;
         }
       }
       setQuery(nextValue);
-      setSelectedIndex(0);
+      resetSelectionToFirst();
     },
-    [lockedScope, normalizedExt, scopeLabels, tab],
+    [lockedScope, normalizedExt, resetSelectionToFirst, scopeLabels, tab],
   );
 
   const handleExitScope = useCallback(() => {
@@ -585,9 +706,9 @@ export function CommandPalette({
     if (!lockedScope) {
       setQuery("");
     }
-    setSelectedIndex(0);
+    resetSelectionToFirst();
     inputRef.current?.focus();
-  }, [lockedScope]);
+  }, [lockedScope, resetSelectionToFirst]);
 
   const handleExecute = useCallback(
     async (
@@ -637,7 +758,7 @@ export function CommandPalette({
           } else {
             setQuery(res.replaceQuery);
           }
-          setSelectedIndex(0);
+          resetSelectionToFirst();
           setActiveDetail(null);
           activeTaskIdRef.current = null;
           inputRef.current?.focus();
@@ -869,6 +990,9 @@ export function CommandPalette({
     if (isTauriRuntime()) {
       void hidePaletteWindow();
     } else {
+      if (autoClearSearchRef.current === "immediately") {
+        resetPaletteState();
+      }
       onNotify(t("toast.paletteHidden"));
     }
   };
@@ -907,12 +1031,12 @@ export function CommandPalette({
       }
       if (query.length > 0) {
         setQuery("");
-        setSelectedIndex(0);
+        resetSelectionToFirst();
         inputRef.current?.focus();
       } else if (lockedScope) {
         setLockedScope(null);
         setResponseScope(null);
-        setSelectedIndex(0);
+        resetSelectionToFirst();
         inputRef.current?.focus();
       } else {
         dismissPalette();
@@ -927,6 +1051,8 @@ export function CommandPalette({
       event.preventDefault();
       justCopiedRef.current = false;
       if (items.length > 0) {
+        lockPointerSelection();
+        userMovedSelectionRef.current = true;
         setPendingConfirm(null);
         setSelectedIndex((prev) => (prev + 1) % items.length);
       }
@@ -940,6 +1066,8 @@ export function CommandPalette({
       event.preventDefault();
       justCopiedRef.current = false;
       if (items.length > 0) {
+        lockPointerSelection();
+        userMovedSelectionRef.current = true;
         setPendingConfirm(null);
         setSelectedIndex((prev) => (prev - 1 + items.length) % items.length);
       }
@@ -1060,13 +1188,13 @@ export function CommandPalette({
       const next = TABS[(currentIdx + 1) % TABS.length];
       setLockedScope(null);
       setTab(next);
-      setSelectedIndex(0);
+      resetSelectionToFirst();
     } else if (event.key === "ArrowLeft") {
       event.preventDefault();
       const prev = TABS[(currentIdx - 1 + TABS.length) % TABS.length];
       setLockedScope(null);
       setTab(prev);
-      setSelectedIndex(0);
+      resetSelectionToFirst();
     }
   };
 
@@ -1544,7 +1672,7 @@ export function CommandPalette({
                 setResponseScope(null);
                 setPendingConfirm(null);
                 setActiveDetail(null);
-                setSelectedIndex(0);
+                resetSelectionToFirst();
                 inputRef.current?.focus();
               }}
             >
@@ -1575,7 +1703,7 @@ export function CommandPalette({
                     justCopiedRef.current = false;
                     setLockedScope(null);
                     setTab(tabId);
-                    setSelectedIndex(0);
+                    resetSelectionToFirst();
                     inputRef.current?.focus();
                   }}
                   onKeyDown={(e) => handleTabKeyDown(e, idx)}
@@ -1656,6 +1784,7 @@ export function CommandPalette({
 
         <div className="palex-body">
           <div
+            ref={listPaneRef}
             id="palex-results-listbox"
             className="palex-list-pane"
             role="listbox"
@@ -1696,8 +1825,10 @@ export function CommandPalette({
                     className={`palex-row${isSelected ? " palex-row--selected" : ""}${
                       isHighlight ? " palex-row--calc" : ""
                     }${item.risk === "destructive" ? " palex-row--destructive" : ""}`}
-                    onMouseEnter={() => setSelectedIndex(idx)}
+                    onMouseEnter={() => handleRowMouseEnter(idx)}
+                    onMouseMove={(e) => handleRowMouseMove(idx, e)}
                     onClick={() => {
+                      userMovedSelectionRef.current = true;
                       setSelectedIndex(idx);
                       const defaultAction = item.actions?.find((a) => a.isDefault);
                       void handleExecute(item, "default", defaultAction?.id);

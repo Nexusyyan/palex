@@ -15,6 +15,7 @@ import {
 import { DEFAULT_DENYLIST_APPS } from "../lib/mockBackend";
 import type {
   AppSettings,
+  AutoClearSearchMode,
   LocaleCode,
   OriginPlatform,
   ResolvedTheme,
@@ -865,6 +866,56 @@ export function SettingsView({
                       <span className="palex-hotkey-badge">
                         {formatDisplayHotkey(settings.hotkey, isMacPlatform())}
                       </span>
+                    </div>
+                  </div>
+
+                  <div className="palex-card-row">
+                    <div className="palex-field-info">
+                      <span className="palex-field-title">
+                        {t("settings.generalFields.autoClearTitle")}
+                      </span>
+                      <span className="palex-field-desc">
+                        {t("settings.generalFields.autoClearDesc")}
+                      </span>
+                    </div>
+                    <div className="palex-field-control">
+                      <SegmentedControl<AutoClearSearchMode>
+                        ariaLabel={t("settings.generalFields.autoClearTitle")}
+                        compact
+                        value={settings.autoClearSearch}
+                        onChange={(nextMode) => {
+                          if (nextMode === settings.autoClearSearch) return;
+                          void onUpdateSettings(
+                            {
+                              ...settings,
+                              autoClearSearch: nextMode,
+                            },
+                            t("toast.settingsSaved"),
+                          );
+                        }}
+                        options={[
+                          {
+                            value: "immediately",
+                            label: t("settings.generalFields.autoClearOptions.immediately"),
+                          },
+                          {
+                            value: "after_30s",
+                            label: t("settings.generalFields.autoClearOptions.after30s"),
+                          },
+                          {
+                            value: "after_1m",
+                            label: t("settings.generalFields.autoClearOptions.after1m"),
+                          },
+                          {
+                            value: "after_5m",
+                            label: t("settings.generalFields.autoClearOptions.after5m"),
+                          },
+                          {
+                            value: "never",
+                            label: t("settings.generalFields.autoClearOptions.never"),
+                          },
+                        ]}
+                      />
                     </div>
                   </div>
 

@@ -33,6 +33,17 @@ export type ResolvedTheme = "light" | "dark";
 
 export type LocaleCode = "en" | "zh-CN";
 
+export type AutoClearSearchMode =
+  | "immediately"
+  | "after_30s"
+  | "after_1m"
+  | "after_5m"
+  | "never";
+
+export interface PaletteOpenedEvent {
+  shouldClear?: boolean;
+}
+
 export type SyncMode = "relay" | "lan_p2p";
 
 export type LanDiscoverySource = "multicast" | "manual";
@@ -300,6 +311,7 @@ export interface AppSettings {
   theme: ThemeMode;
   locale: LocaleCode;
   hotkey: string;
+  autoClearSearch: AutoClearSearchMode;
   maxClipboardItems: number;
   clipboardRetentionDays: number;
   denylistApps: string[];

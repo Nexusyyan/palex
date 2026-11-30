@@ -331,6 +331,15 @@
     "generalFields": {
       "hotkeyTitle": "全局呼出快捷键",
       "hotkeyDesc": "在任意工作区按下此快捷键即可呼出命令面板。",
+      "autoClearTitle": "重新打开时自动清空搜索",
+      "autoClearDesc": "隐藏面板后再次呼出时，自动清空上次搜索词、作用域与详情预览。",
+      "autoClearOptions": {
+        "immediately": "立即",
+        "after30s": "30秒",
+        "after1m": "1分钟",
+        "after5m": "5分钟",
+        "never": "永不"
+      },
       "launchTitle": "登录时自动启动",
       "launchDesc": "进入系统后自动启动轻量化本地服务。",
       "indexTitle": "应用索引",

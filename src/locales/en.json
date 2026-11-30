@@ -331,6 +331,15 @@
     "generalFields": {
       "hotkeyTitle": "Global Command Shortcut",
       "hotkeyDesc": "Press this shortcut from any workspace to summon the command palette.",
+      "autoClearTitle": "Auto-Clear Search on Reopen",
+      "autoClearDesc": "Reset previous query, scope pill, and detail view when summoning the palette again.",
+      "autoClearOptions": {
+        "immediately": "Always",
+        "after30s": "30s",
+        "after1m": "1m",
+        "after5m": "5m",
+        "never": "Never"
+      },
       "launchTitle": "Launch at Login",
       "launchDesc": "Start the lightweight local agent automatically when you sign in.",
       "indexTitle": "Application Index",
