@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
@@ -51,8 +52,18 @@ pub const EVENT_TRAY_OPENED: &str = "palex://tray-opened";
 /// Event emitted whenever the Command Palette window is summoned to focus the search input reliably.
 pub const EVENT_PALETTE_OPENED: &str = "palex://palette-opened";
 
+/// Event emitted whenever the Command Palette window transitions from visible to hidden.
+pub const EVENT_PALETTE_HIDDEN: &str = "palex://palette-hidden";
+
 /// Event emitted whenever the in-app updater status or download progress changes.
 pub const EVENT_UPDATE_STATUS: &str = "palex://update-status";
+
+/// Payload attached to [`EVENT_PALETTE_OPENED`] telling the frontend whether to reset search state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaletteOpenedPayload {
+    pub should_clear: bool,
+}
 
 /// Shows and focuses the primary palette window, or hides it when currently visible.
 pub fn toggle_palette_window(app: &AppHandle) {
@@ -60,7 +71,7 @@ pub fn toggle_palette_window(app: &AppHandle) {
         return;
     };
     if window.is_visible().unwrap_or(false) {
-        let _ = window.hide();
+        hide_palette(app);
     } else {
         show_palette_window(app);
     }
@@ -70,17 +81,32 @@ pub fn toggle_palette_window(app: &AppHandle) {
 pub fn show_palette_window(app: &AppHandle) {
     crate::tray::hide_tray_popup(app);
     if let Some(window) = app.get_webview_window(PALETTE_WINDOW_LABEL) {
+        let was_visible = window.is_visible().unwrap_or(false);
+        let should_clear = if was_visible {
+            false
+        } else {
+            app.try_state::<Arc<DesktopState>>()
+                .map(|state| state.take_should_clear_on_palette_open())
+                .unwrap_or(false)
+        };
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
-        let _ = app.emit(EVENT_PALETTE_OPENED, ());
+        let _ = app.emit(EVENT_PALETTE_OPENED, PaletteOpenedPayload { should_clear });
     }
 }
 
 /// Hides the primary palette window without destroying it.
 pub fn hide_palette(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(PALETTE_WINDOW_LABEL) {
+        let was_visible = window.is_visible().unwrap_or(false);
         let _ = window.hide();
+        if was_visible {
+            if let Some(state) = app.try_state::<Arc<DesktopState>>() {
+                state.mark_palette_hidden();
+            }
+            let _ = app.emit(EVENT_PALETTE_HIDDEN, ());
+        }
     }
 }
 

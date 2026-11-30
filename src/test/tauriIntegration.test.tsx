@@ -47,6 +47,7 @@ function makeDefaultTauriSettings(overrides: Record<string, unknown> = {}) {
     theme: "light",
     locale: "en",
     hotkey: "CmdOrCtrl+Shift+Space",
+    autoClearSearch: "immediately",
     maxClipboardItems: 500,
     clipboardRetentionDays: 30,
     denylistApps: [...DEFAULT_DENYLIST_APPS],
@@ -1068,5 +1069,242 @@ describe("Tauri runtime integration", () => {
     expect(
       await screen.findByRole("button", { name: "Download from GitHub" }),
     ).toBeInTheDocument();
+  });
+
+  it("auto-clears query, scope, and tab according to palette-hidden/palette-opened policy and persists Settings -> General selector", async () => {
+    const user = userEvent.setup();
+    setTauriRuntime(true);
+    window.history.replaceState(null, "", "/");
+
+    let currentSettings = makeDefaultTauriSettings({ autoClearSearch: "immediately" });
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_settings") return currentSettings;
+      if (cmd === "get_sync_status") return makeDefaultTauriSyncStatus();
+      if (cmd === "search_palette") {
+        return {
+          items: [],
+          totalCount: 0,
+          indexedAppCount: 4,
+          clipboardCount: 2,
+          commandCount: 15,
+          queryId: Number(args?.queryId ?? 1),
+          activeScope: null,
+          pendingProviders: [],
+        };
+      }
+      if (cmd === "update_settings") {
+        currentSettings = {
+          ...currentSettings,
+          ...((args?.settings as Record<string, unknown>) ?? {}),
+        };
+        return currentSettings;
+      }
+      return undefined;
+    });
+
+    const { unmount } = render(<App />);
+    const input = (await screen.findByRole("combobox")) as HTMLInputElement;
+
+    // 1. Default "immediately": typing a prefixed scope query and switching tabs clears immediately on palex://palette-hidden.
+    await user.type(input, "tr hello world");
+    expect(screen.getByTestId("palex-scope-pill")).toHaveTextContent("Translate");
+    expect(input.value).toBe("hello world");
+
+    const hiddenHandler = listenHandlers.get("palex://palette-hidden");
+    const openedHandler = listenHandlers.get("palex://palette-opened");
+    const settingsHandler = listenHandlers.get("palex://settings-updated");
+    expect(hiddenHandler).toBeDefined();
+    expect(openedHandler).toBeDefined();
+    expect(settingsHandler).toBeDefined();
+
+    act(() => {
+      hiddenHandler?.({ payload: null });
+    });
+    expect(input.value).toBe("");
+    expect(screen.queryByTestId("palex-scope-pill")).not.toBeInTheDocument();
+
+    // 2. Switch live policy to "after_30s": hiding keeps query/tab; reopening within window (shouldClear=false) preserves them.
+    act(() => {
+      currentSettings = makeDefaultTauriSettings({ autoClearSearch: "after_30s" });
+      settingsHandler?.({ payload: currentSettings });
+    });
+
+    await user.click(screen.getByRole("tab", { name: /Apps/i }));
+    expect(screen.getByRole("tab", { name: /Apps/i })).toHaveAttribute("aria-selected", "true");
+    await user.type(input, "notes");
+    expect(input.value).toBe("notes");
+
+    act(() => {
+      hiddenHandler?.({ payload: null });
+    });
+    expect(input.value).toBe("notes");
+
+    act(() => {
+      openedHandler?.({ payload: { shouldClear: false } });
+    });
+    expect(input.value).toBe("notes");
+    expect(screen.getByRole("tab", { name: /Apps/i })).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(input);
+
+    // 3. Reopening after threshold expires (shouldClear=true) clears query and resets tab back to All.
+    act(() => {
+      openedHandler?.({ payload: { shouldClear: true } });
+    });
+    expect(input.value).toBe("");
+    expect(screen.getByRole("tab", { name: /All/i })).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(input);
+    unmount();
+
+    // 4. Settings -> General segmented control reads current mode and persists updates via update_settings IPC.
+    window.history.replaceState(null, "", "/?view=settings&section=general");
+    render(<App initialView="settings" />);
+    const autoClearGroup = await screen.findByRole("group", {
+      name: "Auto-Clear Search on Reopen",
+    });
+    expect(within(autoClearGroup).getByRole("button", { name: "30s" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    await user.click(within(autoClearGroup).getByRole("button", { name: "1m" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({ autoClearSearch: "after_1m" }),
+        }),
+      );
+    });
+    expect(within(autoClearGroup).getByRole("button", { name: "1m" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
+  it("keeps the first result selected after opening, typing, and async patches while ignoring stationary mouse hover until physical movement", async () => {
+    const user = userEvent.setup();
+    setTauriRuntime(true);
+    window.history.replaceState(null, "", "/");
+
+    let lastSearchQueryId = 0;
+
+    const baseResults = [
+      {
+        id: "app:alpha",
+        title: "Alpha App",
+        subtitle: "/Applications/Alpha.app",
+        category: "app",
+        score: 900,
+        matchIndices: [],
+        appPath: "/Applications/Alpha.app",
+      },
+      {
+        id: "app:beta",
+        title: "Beta App",
+        subtitle: "/Applications/Beta.app",
+        category: "app",
+        score: 800,
+        matchIndices: [],
+        appPath: "/Applications/Beta.app",
+      },
+      {
+        id: "app:gamma",
+        title: "Gamma App",
+        subtitle: "/Applications/Gamma.app",
+        category: "app",
+        score: 700,
+        matchIndices: [],
+        appPath: "/Applications/Gamma.app",
+      },
+    ];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_settings") return makeDefaultTauriSettings();
+      if (cmd === "get_sync_status") return makeDefaultTauriSyncStatus();
+      if (cmd === "search_palette") {
+        lastSearchQueryId = Number(args?.queryId ?? 1);
+        return {
+          items: baseResults,
+          totalCount: baseResults.length,
+          indexedAppCount: 3,
+          clipboardCount: 0,
+          commandCount: 0,
+          queryId: lastSearchQueryId,
+          activeScope: null,
+          pendingProviders: ["file_search"],
+        };
+      }
+      if (cmd === "execute_palette_item") {
+        return { action: "launched_app", message: String(args?.id ?? "") };
+      }
+      return undefined;
+    });
+
+    render(<App />);
+    const input = (await screen.findByRole("combobox")) as HTMLInputElement;
+    const options = await screen.findAllByRole("option");
+    expect(options).toHaveLength(3);
+    expect(options[0]).toHaveAttribute("aria-selected", "true");
+
+    // 1. Stationary mouseEnter right after mount/open must NOT steal selection from the first row.
+    fireEvent.mouseEnter(options[2]);
+    expect(options[0]).toHaveAttribute("aria-selected", "true");
+    expect(options[2]).toHaveAttribute("aria-selected", "false");
+
+    // 2. Deliberate physical pointer movement (>= 4px) unlocks hover selection smoothly.
+    fireEvent.mouseMove(options[2], { clientX: 200, clientY: 220 });
+    fireEvent.mouseMove(options[2], { clientX: 210, clientY: 220 });
+    expect(options[2]).toHaveAttribute("aria-selected", "true");
+    expect(options[0]).toHaveAttribute("aria-selected", "false");
+
+    // 3. Typing immediately snaps selection back to row 0 and ignores stationary pointer events.
+    await user.type(input, "a");
+    await waitFor(() => {
+      const currentOptions = screen.getAllByRole("option");
+      expect(currentOptions[0]).toHaveAttribute("aria-selected", "true");
+    });
+
+    const afterTypeOptions = screen.getAllByRole("option");
+    fireEvent.mouseEnter(afterTypeOptions[2]);
+    fireEvent.mouseMove(afterTypeOptions[2], { clientX: 210, clientY: 220 });
+    expect(afterTypeOptions[0]).toHaveAttribute("aria-selected", "true");
+    expect(afterTypeOptions[2]).toHaveAttribute("aria-selected", "false");
+
+    // 4. Async Phase 2 patch inserting a higher-scoring item at index 0 keeps index 0 selected
+    //    because the user has not manually moved selection since typing.
+    const patchHandler = listenHandlers.get("palex://search-patch");
+    expect(patchHandler).toBeDefined();
+    act(() => {
+      patchHandler?.({
+        payload: {
+          queryId: lastSearchQueryId,
+          providerId: "file_search",
+          items: [
+            {
+              id: "file:top-hit",
+              providerId: "file_search",
+              title: "a-top-match.md",
+              subtitle: "/workspace/a-top-match.md",
+              category: "file",
+              score: 1200,
+              matchIndices: [0],
+            },
+          ],
+          done: true,
+        },
+      });
+    });
+
+    const patchedOptions = await screen.findAllByRole("option");
+    expect(patchedOptions[0]).toHaveTextContent("a-top-match.md");
+    expect(patchedOptions[0]).toHaveAttribute("aria-selected", "true");
+
+    // 5. ArrowDown locks pointer hover so stationary mouseEnter cannot hijack keyboard selection.
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    expect(patchedOptions[1]).toHaveAttribute("aria-selected", "true");
+    fireEvent.mouseEnter(patchedOptions[3]);
+    expect(patchedOptions[1]).toHaveAttribute("aria-selected", "true");
+    expect(patchedOptions[3]).toHaveAttribute("aria-selected", "false");
   });
 });

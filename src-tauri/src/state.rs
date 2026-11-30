@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use palex_clipboard::{
     CaptureOutcome, ClipListOrder, ClipListQuery, ClipboardService, ClipboardWatcher,
@@ -26,7 +27,7 @@ use crate::provider_hub::{
     ExtensionSummaryDto, FileSearchTestDto, ProviderHub, ProviderSearchBatch,
     SaveProviderSecretResponse,
 };
-use crate::settings::{AppSettings, SyncMode, ThemeMode, save_settings};
+use crate::settings::{AppSettings, AutoClearSearchMode, SyncMode, ThemeMode, save_settings};
 use crate::sync_manager::{
     DesktopEventSink, LanPeerDto, NoopEventSink, SaveLanSecretResponse, SaveSyncTokenResponse,
     SyncConnectionTestDto, SyncManager, SyncStatusDto,
@@ -266,6 +267,7 @@ pub struct DesktopState {
     provider_hub: Arc<ProviderHub>,
     updater: Arc<UpdateManager>,
     last_calculator_value: Mutex<Option<String>>,
+    last_palette_hidden: Mutex<Option<(Instant, SystemTime)>>,
     watcher: Mutex<Option<ClipboardWatcher>>,
 }
 
@@ -375,6 +377,7 @@ impl DesktopState {
             provider_hub,
             updater,
             last_calculator_value: Mutex::new(None),
+            last_palette_hidden: Mutex::new(None),
             watcher: Mutex::new(None),
         }
     }
@@ -439,6 +442,58 @@ impl DesktopState {
     pub fn open_release_page(&self) -> Result<(), String> {
         let url = self.updater.release_page_url();
         open_path_or_url(&url).map_err(|err| format!("failed to open release page: {err}"))
+    }
+
+    /// Records when the Command Palette window transitioned from visible to hidden.
+    ///
+    /// Captures both monotonic [`Instant`] (immune to backward wall-clock adjustments)
+    /// and wall-clock [`SystemTime`] (advances across OS sleep) with zero background timers.
+    pub fn mark_palette_hidden(&self) {
+        self.mark_palette_hidden_at(Instant::now(), SystemTime::now());
+    }
+
+    fn mark_palette_hidden_at(&self, now_instant: Instant, now_wall: SystemTime) {
+        if let Ok(mut guard) = self.last_palette_hidden.lock() {
+            *guard = Some((now_instant, now_wall));
+        }
+    }
+
+    /// Consumes the recorded hide timestamp when reopening the palette and decides whether
+    /// the frontend should reset search query, scope, tab, and detail state to blank.
+    pub fn take_should_clear_on_palette_open(&self) -> bool {
+        self.take_should_clear_on_palette_open_at(Instant::now(), SystemTime::now())
+    }
+
+    fn take_should_clear_on_palette_open_at(
+        &self,
+        now_instant: Instant,
+        now_wall: SystemTime,
+    ) -> bool {
+        let mode = self
+            .settings
+            .read()
+            .map(|s| s.auto_clear_search)
+            .unwrap_or(AutoClearSearchMode::Immediately);
+        let hidden_at = self
+            .last_palette_hidden
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+
+        match mode {
+            AutoClearSearchMode::Immediately => true,
+            AutoClearSearchMode::Never => false,
+            timed => {
+                let Some((hidden_instant, hidden_wall)) = hidden_at else {
+                    return false;
+                };
+                let mono_elapsed = now_instant.saturating_duration_since(hidden_instant);
+                let wall_elapsed = now_wall
+                    .duration_since(hidden_wall)
+                    .unwrap_or(Duration::ZERO);
+                timed.should_clear_after(mono_elapsed.max(wall_elapsed))
+            }
+        }
     }
 
     /// Schedules initial manifest discovery of `<data_dir>/plugins` without spawning child processes.
@@ -1716,5 +1771,56 @@ mod tests {
             .execute_palette_item(CMD_QUIT, PaletteCategory::Command, ExecuteMode::Default)
             .expect("quit");
         assert!(quit.request_quit);
+    }
+
+    #[test]
+    fn palette_auto_clear_respects_mode_sleep_and_clock_rollback() {
+        let (_tmp, _backend, state) = build_test_state();
+        let t0_mono = Instant::now();
+        let t0_wall = SystemTime::now();
+
+        // Default mode (Immediately): clears right away and even if hidden timestamp was absent.
+        assert!(state.take_should_clear_on_palette_open_at(t0_mono, t0_wall));
+        state.mark_palette_hidden_at(t0_mono, t0_wall);
+        assert!(state.take_should_clear_on_palette_open_at(t0_mono, t0_wall));
+
+        // Timed mode (After30s): preserves query within window and clears at >= 30s.
+        let mut settings = state.get_settings().expect("get");
+        settings.auto_clear_search = AutoClearSearchMode::After30s;
+        state.update_settings(settings.clone()).expect("update 30s");
+
+        state.mark_palette_hidden_at(t0_mono, t0_wall);
+        assert!(!state.take_should_clear_on_palette_open_at(
+            t0_mono + Duration::from_secs(12),
+            t0_wall + Duration::from_secs(12),
+        ));
+        // Hidden timestamp was consumed on open; calling again without re-hiding stays false.
+        assert!(!state.take_should_clear_on_palette_open_at(
+            t0_mono + Duration::from_secs(120),
+            t0_wall + Duration::from_secs(120),
+        ));
+
+        // OS sleep: monotonic stays short while wall clock advances past threshold -> clears.
+        state.mark_palette_hidden_at(t0_mono, t0_wall);
+        assert!(state.take_should_clear_on_palette_open_at(
+            t0_mono + Duration::from_secs(2),
+            t0_wall + Duration::from_secs(45),
+        ));
+
+        // NTP backward clock jump: wall clock jumps earlier while monotonic passes 30s -> clears.
+        state.mark_palette_hidden_at(t0_mono, t0_wall);
+        assert!(state.take_should_clear_on_palette_open_at(
+            t0_mono + Duration::from_secs(31),
+            t0_wall - Duration::from_secs(600),
+        ));
+
+        // Never mode: always preserves previous input even after long hidden durations.
+        settings.auto_clear_search = AutoClearSearchMode::Never;
+        state.update_settings(settings).expect("update never");
+        state.mark_palette_hidden_at(t0_mono, t0_wall);
+        assert!(!state.take_should_clear_on_palette_open_at(
+            t0_mono + Duration::from_secs(3600),
+            t0_wall + Duration::from_secs(3600),
+        ));
     }
 }

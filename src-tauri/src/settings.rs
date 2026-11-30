@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use palex_clipboard::{DEFAULT_MAX_UNPINNED_ITEMS, DEFAULT_RETENTION_DAYS, PrivacyPolicy};
 use palex_sync::DEFAULT_LAN_PORT;
@@ -66,6 +67,41 @@ impl LocaleCode {
             Self::En => "en",
             Self::ZhCn => "zh-CN",
         }
+    }
+}
+
+/// Delay policy for clearing previous search input when reopening the Command Palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AutoClearSearchMode {
+    #[default]
+    #[serde(rename = "immediately")]
+    Immediately,
+    #[serde(rename = "after_30s")]
+    After30s,
+    #[serde(rename = "after_1m")]
+    After1m,
+    #[serde(rename = "after_5m")]
+    After5m,
+    #[serde(rename = "never")]
+    Never,
+}
+
+impl AutoClearSearchMode {
+    /// Returns the elapsed hide duration after which reopening resets the search bar,
+    /// or `None` when previous input should always be preserved.
+    pub fn threshold(self) -> Option<Duration> {
+        match self {
+            Self::Immediately => Some(Duration::ZERO),
+            Self::After30s => Some(Duration::from_secs(30)),
+            Self::After1m => Some(Duration::from_secs(60)),
+            Self::After5m => Some(Duration::from_secs(300)),
+            Self::Never => None,
+        }
+    }
+
+    /// Evaluates whether a palette reopened after `elapsed` hidden time should reset to blank.
+    pub fn should_clear_after(self, elapsed: Duration) -> bool {
+        self.threshold().is_some_and(|limit| elapsed >= limit)
     }
 }
 
@@ -523,6 +559,8 @@ pub struct AppSettings {
     pub locale: LocaleCode,
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
+    #[serde(default)]
+    pub auto_clear_search: AutoClearSearchMode,
     #[serde(default = "default_max_clipboard_items")]
     pub max_clipboard_items: usize,
     #[serde(default = "default_retention_days")]
@@ -589,6 +627,7 @@ struct PersistedAppSettings<'a> {
     theme: ThemeMode,
     locale: LocaleCode,
     hotkey: &'a str,
+    auto_clear_search: AutoClearSearchMode,
     max_clipboard_items: usize,
     clipboard_retention_days: u32,
     denylist_apps: &'a [String],
@@ -719,6 +758,7 @@ impl Default for AppSettings {
             theme: ThemeMode::Light,
             locale: LocaleCode::En,
             hotkey: default_hotkey(),
+            auto_clear_search: AutoClearSearchMode::Immediately,
             max_clipboard_items: default_max_clipboard_items(),
             clipboard_retention_days: default_retention_days(),
             denylist_apps: default_denylist_apps(),
@@ -873,6 +913,7 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> 
         theme: settings.theme,
         locale: settings.locale,
         hotkey: &settings.hotkey,
+        auto_clear_search: settings.auto_clear_search,
         max_clipboard_items: settings.max_clipboard_items,
         clipboard_retention_days: settings.clipboard_retention_days,
         denylist_apps: &settings.denylist_apps,
@@ -942,6 +983,7 @@ mod tests {
         let loaded = load_settings(&missing);
         assert_eq!(loaded.locale, detect_system_locale());
         assert_eq!(loaded.hotkey, DEFAULT_HOTKEY);
+        assert_eq!(loaded.auto_clear_search, AutoClearSearchMode::Immediately);
         assert!(!loaded.sync_enabled);
         assert_eq!(loaded.sync_mode, SyncMode::Relay);
         assert!(loaded.relay_url.is_empty());
@@ -1415,5 +1457,53 @@ mod tests {
         .sanitized();
         assert_eq!(low_results.extensions.file_search.max_results, 5);
         assert_eq!(low_results.extensions.smart_eval.default_currency, "CNY");
+    }
+
+    #[test]
+    fn auto_clear_search_mode_wire_format_and_thresholds() {
+        let cases = [
+            (AutoClearSearchMode::Immediately, "\"immediately\""),
+            (AutoClearSearchMode::After30s, "\"after_30s\""),
+            (AutoClearSearchMode::After1m, "\"after_1m\""),
+            (AutoClearSearchMode::After5m, "\"after_5m\""),
+            (AutoClearSearchMode::Never, "\"never\""),
+        ];
+        for (mode, expected) in cases {
+            assert_eq!(serde_json::to_string(&mode).expect("serialize"), expected);
+            assert_eq!(
+                serde_json::from_str::<AutoClearSearchMode>(expected).expect("deserialize"),
+                mode
+            );
+        }
+
+        assert!(AutoClearSearchMode::Immediately.should_clear_after(Duration::ZERO));
+        assert!(!AutoClearSearchMode::After30s.should_clear_after(Duration::from_secs(29)));
+        assert!(AutoClearSearchMode::After30s.should_clear_after(Duration::from_secs(30)));
+        assert!(!AutoClearSearchMode::After1m.should_clear_after(Duration::from_secs(59)));
+        assert!(AutoClearSearchMode::After1m.should_clear_after(Duration::from_secs(60)));
+        assert!(!AutoClearSearchMode::After5m.should_clear_after(Duration::from_secs(299)));
+        assert!(AutoClearSearchMode::After5m.should_clear_after(Duration::from_secs(300)));
+        assert!(!AutoClearSearchMode::Never.should_clear_after(Duration::from_secs(86_400)));
+
+        // Legacy settings.json without autoClearSearch defaults cleanly to Immediately.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.json");
+        fs::write(&path, r#"{"theme":"light"}"#).expect("write legacy");
+        assert_eq!(
+            load_settings(&path).auto_clear_search,
+            AutoClearSearchMode::Immediately
+        );
+
+        let updated = AppSettings {
+            auto_clear_search: AutoClearSearchMode::After1m,
+            ..AppSettings::default()
+        };
+        save_settings(&path, &updated).expect("save auto_clear_search");
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("\"autoClearSearch\": \"after_1m\""));
+        assert_eq!(
+            load_settings(&path).auto_clear_search,
+            AutoClearSearchMode::After1m
+        );
     }
 }

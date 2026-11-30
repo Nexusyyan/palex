@@ -16,6 +16,7 @@ import type {
   ExtensionSummaryDto,
   FileSearchTestDto,
   LanPeerDto,
+  PaletteOpenedEvent,
   PaletteSearchResponse,
   RefreshAppIndexResponse,
   SaveLanSecretParams,
@@ -368,10 +369,27 @@ export async function subscribeTrayOpened(
 }
 
 export async function subscribePaletteOpened(
+  handler: (event: PaletteOpenedEvent) => void,
+): Promise<() => void> {
+  if (isTauriRuntime()) {
+    const unlisten = await listen<PaletteOpenedEvent | null>("palex://palette-opened", (event) => {
+      const payload = event.payload;
+      if (payload && typeof payload === "object") {
+        handler(payload);
+      } else {
+        handler({});
+      }
+    });
+    return unlisten;
+  }
+  return () => {};
+}
+
+export async function subscribePaletteHidden(
   handler: () => void,
 ): Promise<() => void> {
   if (isTauriRuntime()) {
-    const unlisten = await listen("palex://palette-opened", () => {
+    const unlisten = await listen("palex://palette-hidden", () => {
       handler();
     });
     return unlisten;
