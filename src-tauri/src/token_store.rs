@@ -398,9 +398,9 @@ impl TokenStore for KeyringTokenStore {
     }
 
     fn has_provider_secret(&self, provider_id: &str, key: &str) -> Result<bool, String> {
-        let account = provider_secret_account(provider_id, key)?;
+        let _account = provider_secret_account(provider_id, key)?;
         #[cfg(target_os = "macos")]
-        if let Some(exists) = self.macos_account_exists(&account) {
+        if let Some(exists) = self.macos_account_exists(&_account) {
             return Ok(exists);
         }
         Ok(self.get_provider_secret(provider_id, key)?.is_some())
