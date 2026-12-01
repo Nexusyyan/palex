@@ -381,6 +381,27 @@ impl BlobStore {
         })
     }
 
+    /// Persists full UTF-8 text payload content-addressed under `blobs/<sha256>.txt`.
+    ///
+    /// Used when locally captured text exceeds the 64 KiB network inline sync cap so
+    /// restoring from local history returns the complete text byte-for-byte.
+    pub fn store_text_bytes(&self, text: &str) -> ClipboardResult<PathBuf> {
+        let bytes = text.as_bytes();
+        let byte_size = bytes.len() as u64;
+        if byte_size > self.max_blob_bytes {
+            return Err(ClipboardError::BlobTooLarge {
+                actual: byte_size,
+                limit: self.max_blob_bytes,
+            });
+        }
+        let sha256 = sha256_hex(bytes);
+        let blob_path = self.blobs_dir.join(format!("{sha256}.txt"));
+        if !blob_path.exists() {
+            write_atomic(&blob_path, bytes)?;
+        }
+        Ok(blob_path)
+    }
+
     /// Reads raw bytes of a persisted blob from disk.
     pub fn read_blob(&self, blob_path: &Path) -> ClipboardResult<Vec<u8>> {
         let bytes = fs::read(blob_path)?;
@@ -391,6 +412,14 @@ impl BlobStore {
             });
         }
         Ok(bytes)
+    }
+
+    /// Reads a persisted full-text UTF-8 blob from disk byte-for-byte.
+    pub fn read_text_blob(&self, blob_path: &Path) -> ClipboardResult<String> {
+        let bytes = self.read_blob(blob_path)?;
+        String::from_utf8(bytes).map_err(|err| {
+            ClipboardError::Backend(format!("stored text blob is not valid UTF-8: {err}"))
+        })
     }
 
     /// Reads an image blob and guarantees PNG bytes for OS clipboard paste.

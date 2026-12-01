@@ -54,7 +54,7 @@ impl StoredClipItem {
             .map(|text| truncate_utf8_bytes(text, MAX_INLINE_TEXT_BYTES));
 
         let thumb_webp_b64 = self.thumb_raw_base64().map(str::to_string);
-        let blob_sha256 = if self.kind == ClipKind::Image || self.blob_path.is_some() {
+        let blob_sha256 = if self.kind == ClipKind::Image {
             Some(self.sha256.clone())
         } else {
             None

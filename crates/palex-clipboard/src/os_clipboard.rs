@@ -7,6 +7,7 @@ use image::ImageFormat;
 use palex_protocol::DevicePlatform;
 
 use crate::error::{ClipboardError, ClipboardResult};
+use crate::privacy::{ClipboardSourceTrust, is_concealed_marker};
 
 /// Clipboard payload extracted from the OS clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub struct ClipboardSnapshot {
     pub markers: Vec<String>,
     pub source_app: Option<String>,
     pub source_bundle_id: Option<String>,
+    pub source_trust: ClipboardSourceTrust,
     pub payload: Option<ClipboardPayload>,
 }
 
@@ -361,6 +363,340 @@ pub fn extract_exe_names(full_path: &str) -> (Option<String>, Option<String>) {
     (Some(exe_name), stem)
 }
 
+const MAX_DWORD_CLIPBOARD_BYTES: usize = 64;
+
+const FMT_EXCLUDE_MONITOR: &str = "ExcludeClipboardContentFromMonitorProcessing";
+const FMT_CAN_INCLUDE_HISTORY: &str = "CanIncludeInClipboardHistory";
+const FMT_CAN_UPLOAD_CLOUD: &str = "CanUploadToCloudClipboard";
+const FMT_PNG: &str = "PNG";
+
+/// Logical Win32 clipboard format identifiers inspected by the Windows snapshot reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Win32ClipboardFormat {
+    ExcludeMonitor,
+    CanIncludeHistory,
+    CanUploadCloud,
+    UnicodeText,
+    Png,
+    DibV5,
+    Dib,
+}
+
+/// Low-level Win32 clipboard operations used by `WindowsClipboardBackend` and synthetic tests.
+///
+/// Source attribution is bound strictly to the clipboard owner window (`GetClipboardOwner`)
+/// and change sequence number (`GetClipboardSequenceNumber`), never the transient foreground
+/// window.
+pub trait Win32ClipboardDriver: Send + Sync {
+    type Lock<'a>
+    where
+        Self: 'a;
+
+    fn sequence_number(&self) -> u64;
+    fn acquire_lock(&self) -> ClipboardResult<Self::Lock<'_>>;
+    fn clipboard_owner(&self, lock: &Self::Lock<'_>) -> usize;
+    fn process_image_path_for_window(&self, hwnd: usize) -> Option<String>;
+    fn is_format_available(&self, lock: &Self::Lock<'_>, format: Win32ClipboardFormat) -> bool;
+    fn read_format_bytes(
+        &self,
+        lock: &Self::Lock<'_>,
+        format: Win32ClipboardFormat,
+        max_bytes: usize,
+    ) -> ClipboardResult<Option<Vec<u8>>>;
+    fn write_text(&self, text: &str) -> ClipboardResult<()>;
+    fn write_image_png(&self, png_bytes: &[u8]) -> ClipboardResult<()>;
+}
+
+/// Adapter exposing any [`Win32ClipboardDriver`] as a [`ClipboardBackend`].
+#[derive(Debug)]
+pub struct Win32DriverBackend<D> {
+    driver: D,
+}
+
+impl<D: Win32ClipboardDriver> Win32DriverBackend<D> {
+    pub fn new(driver: D) -> Self {
+        Self { driver }
+    }
+
+    pub fn driver(&self) -> &D {
+        &self.driver
+    }
+}
+
+impl<D: Win32ClipboardDriver> ClipboardBackend for Win32DriverBackend<D> {
+    fn change_token(&self) -> ClipboardResult<u64> {
+        Ok(self.driver.sequence_number())
+    }
+
+    fn read_snapshot(&self) -> ClipboardResult<Option<ClipboardSnapshot>> {
+        read_windows_snapshot_with(&self.driver)
+    }
+
+    fn write_text(&self, text: &str) -> ClipboardResult<()> {
+        self.driver.write_text(text)
+    }
+
+    fn write_image_png(&self, png_bytes: &[u8]) -> ClipboardResult<()> {
+        self.driver.write_image_png(png_bytes)
+    }
+}
+
+fn read_driver_dword<D: Win32ClipboardDriver>(
+    driver: &D,
+    lock: &D::Lock<'_>,
+    format: Win32ClipboardFormat,
+) -> Option<u32> {
+    let bytes = driver
+        .read_format_bytes(lock, format, MAX_DWORD_CLIPBOARD_BYTES)
+        .ok()??;
+    parse_win32_dword_flag(&bytes)
+}
+
+fn resolve_owner_app_info<D: Win32ClipboardDriver>(
+    driver: &D,
+    owner_hwnd: usize,
+) -> (Option<String>, Option<String>) {
+    if owner_hwnd == 0 {
+        return (None, None);
+    }
+    let Some(full_path) = driver.process_image_path_for_window(owner_hwnd) else {
+        return (None, None);
+    };
+    let (exe_name, app_stem) = extract_exe_names(&full_path);
+    (app_stem.or_else(|| exe_name.clone()), exe_name)
+}
+
+fn verify_owner_attribution<D: Win32ClipboardDriver>(
+    driver: &D,
+    lock: &D::Lock<'_>,
+    seq_before: u64,
+    owner_before: usize,
+    resolved: &(Option<String>, Option<String>),
+) -> (Option<String>, Option<String>, ClipboardSourceTrust) {
+    let seq_after = driver.sequence_number();
+    let owner_after = driver.clipboard_owner(lock);
+    let verified = seq_before != 0
+        && seq_after == seq_before
+        && owner_before != 0
+        && owner_after == owner_before
+        && (resolved.0.is_some() || resolved.1.is_some());
+    if verified {
+        (
+            resolved.0.clone(),
+            resolved.1.clone(),
+            ClipboardSourceTrust::Verified,
+        )
+    } else {
+        (None, None, ClipboardSourceTrust::Unverified)
+    }
+}
+
+/// Reads a Windows clipboard snapshot using `driver`, binding source attribution strictly to
+/// the clipboard owner HWND and sequence number verified before and after reading data.
+pub fn read_windows_snapshot_with<D: Win32ClipboardDriver>(
+    driver: &D,
+) -> ClipboardResult<Option<ClipboardSnapshot>> {
+    let lock = driver.acquire_lock()?;
+    let change_token = driver.sequence_number();
+    let owner_hwnd = driver.clipboard_owner(&lock);
+    let resolved_owner = resolve_owner_app_info(driver, owner_hwnd);
+
+    // Privacy marker pre-check BEFORE reading text or image payloads.
+    let mut markers = Vec::new();
+    if driver.is_format_available(&lock, Win32ClipboardFormat::ExcludeMonitor) {
+        markers.push(FMT_EXCLUDE_MONITOR.to_string());
+    }
+    if driver.is_format_available(&lock, Win32ClipboardFormat::CanIncludeHistory)
+        && matches!(
+            read_driver_dword(driver, &lock, Win32ClipboardFormat::CanIncludeHistory),
+            None | Some(0)
+        )
+    {
+        markers.push(FMT_CAN_INCLUDE_HISTORY.to_string());
+    }
+    if driver.is_format_available(&lock, Win32ClipboardFormat::CanUploadCloud)
+        && read_driver_dword(driver, &lock, Win32ClipboardFormat::CanUploadCloud) == Some(0)
+    {
+        markers.push(FMT_CAN_UPLOAD_CLOUD.to_string());
+    }
+
+    if markers.iter().any(|marker| is_concealed_marker(marker)) {
+        let (source_app, source_bundle_id, source_trust) =
+            verify_owner_attribution(driver, &lock, change_token, owner_hwnd, &resolved_owner);
+        return Ok(Some(ClipboardSnapshot {
+            change_token,
+            markers,
+            source_app,
+            source_bundle_id,
+            source_trust,
+            payload: None,
+        }));
+    }
+
+    if driver.is_format_available(&lock, Win32ClipboardFormat::UnicodeText) {
+        markers.push("CF_UNICODETEXT".to_string());
+        if let Some(raw_bytes) =
+            driver.read_format_bytes(&lock, Win32ClipboardFormat::UnicodeText, MAX_WIN32_TEXT_BYTES)?
+        {
+            let (source_app, source_bundle_id, source_trust) =
+                verify_owner_attribution(driver, &lock, change_token, owner_hwnd, &resolved_owner);
+            drop(lock);
+            let (pairs, _remainder) = raw_bytes.as_chunks::<2>();
+            let utf16: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+            let text = decode_utf16_nul_terminated(&utf16);
+            if !text.is_empty() {
+                return Ok(Some(ClipboardSnapshot {
+                    change_token,
+                    markers,
+                    source_app,
+                    source_bundle_id,
+                    source_trust,
+                    payload: Some(ClipboardPayload::Text(text)),
+                }));
+            }
+            return Ok(Some(ClipboardSnapshot {
+                change_token,
+                markers,
+                source_app,
+                source_bundle_id,
+                source_trust,
+                payload: None,
+            }));
+        }
+    }
+
+    if driver.is_format_available(&lock, Win32ClipboardFormat::Png) {
+        markers.push(FMT_PNG.to_string());
+        let max_png_bytes = usize::try_from(palex_protocol::MAX_BLOB_BYTES).unwrap_or(usize::MAX);
+        if let Some(png_bytes) =
+            driver.read_format_bytes(&lock, Win32ClipboardFormat::Png, max_png_bytes)?
+            && !png_bytes.is_empty()
+        {
+            let (source_app, source_bundle_id, source_trust) =
+                verify_owner_attribution(driver, &lock, change_token, owner_hwnd, &resolved_owner);
+            return Ok(Some(ClipboardSnapshot {
+                change_token,
+                markers,
+                source_app,
+                source_bundle_id,
+                source_trust,
+                payload: Some(ClipboardPayload::Image {
+                    bytes: png_bytes,
+                    mime: "image/png".to_string(),
+                }),
+            }));
+        }
+    }
+
+    let has_dibv5 = driver.is_format_available(&lock, Win32ClipboardFormat::DibV5);
+    let has_dib = driver.is_format_available(&lock, Win32ClipboardFormat::Dib);
+
+    if has_dibv5 {
+        markers.push("CF_DIBV5".to_string());
+        if let Some(raw_dibv5) =
+            driver.read_format_bytes(&lock, Win32ClipboardFormat::DibV5, MAX_RAW_DIB_BYTES)?
+            && !raw_dibv5.is_empty()
+        {
+            let (source_app, source_bundle_id, source_trust) =
+                verify_owner_attribution(driver, &lock, change_token, owner_hwnd, &resolved_owner);
+            // Release global Win32 clipboard lock before CPU-bound DIB -> PNG transcoding.
+            drop(lock);
+            match dib_bytes_to_png(&raw_dibv5) {
+                Ok(png_bytes) => {
+                    return Ok(Some(ClipboardSnapshot {
+                        change_token,
+                        markers,
+                        source_app,
+                        source_bundle_id,
+                        source_trust,
+                        payload: Some(ClipboardPayload::Image {
+                            bytes: png_bytes,
+                            mime: "image/png".to_string(),
+                        }),
+                    }));
+                }
+                Err(err) if matches!(err, ClipboardError::BlobTooLarge { .. }) || !has_dib => {
+                    return Err(err);
+                }
+                Err(dibv5_err) => {
+                    let fallback_lock = driver.acquire_lock()?;
+                    let current_token = driver.sequence_number();
+                    let current_owner = driver.clipboard_owner(&fallback_lock);
+                    if current_token == change_token
+                        && current_owner == owner_hwnd
+                        && driver.is_format_available(&fallback_lock, Win32ClipboardFormat::Dib)
+                    {
+                        markers.push("CF_DIB".to_string());
+                        if let Some(raw_dib) = driver.read_format_bytes(
+                            &fallback_lock,
+                            Win32ClipboardFormat::Dib,
+                            MAX_RAW_DIB_BYTES,
+                        )? && !raw_dib.is_empty()
+                        {
+                            let (fb_app, fb_bundle, fb_trust) = verify_owner_attribution(
+                                driver,
+                                &fallback_lock,
+                                change_token,
+                                owner_hwnd,
+                                &resolved_owner,
+                            );
+                            drop(fallback_lock);
+                            let png_bytes = dib_bytes_to_png(&raw_dib)?;
+                            return Ok(Some(ClipboardSnapshot {
+                                change_token,
+                                markers,
+                                source_app: fb_app,
+                                source_bundle_id: fb_bundle,
+                                source_trust: fb_trust,
+                                payload: Some(ClipboardPayload::Image {
+                                    bytes: png_bytes,
+                                    mime: "image/png".to_string(),
+                                }),
+                            }));
+                        }
+                    }
+                    return Err(dibv5_err);
+                }
+            }
+        }
+    }
+
+    if has_dib {
+        markers.push("CF_DIB".to_string());
+        if let Some(raw_dib) =
+            driver.read_format_bytes(&lock, Win32ClipboardFormat::Dib, MAX_RAW_DIB_BYTES)?
+            && !raw_dib.is_empty()
+        {
+            let (source_app, source_bundle_id, source_trust) =
+                verify_owner_attribution(driver, &lock, change_token, owner_hwnd, &resolved_owner);
+            drop(lock);
+            let png_bytes = dib_bytes_to_png(&raw_dib)?;
+            return Ok(Some(ClipboardSnapshot {
+                change_token,
+                markers,
+                source_app,
+                source_bundle_id,
+                source_trust,
+                payload: Some(ClipboardPayload::Image {
+                    bytes: png_bytes,
+                    mime: "image/png".to_string(),
+                }),
+            }));
+        }
+    }
+
+    let (source_app, source_bundle_id, source_trust) =
+        verify_owner_attribution(driver, &lock, change_token, owner_hwnd, &resolved_owner);
+    Ok(Some(ClipboardSnapshot {
+        change_token,
+        markers,
+        source_app,
+        source_bundle_id,
+        source_trust,
+        payload: None,
+    }))
+}
+
 #[cfg(target_os = "macos")]
 mod macos_impl {
     use std::io::Cursor;
@@ -375,7 +711,7 @@ mod macos_impl {
 
     use crate::error::{ClipboardError, ClipboardResult};
     use crate::os_clipboard::{ClipboardBackend, ClipboardPayload, ClipboardSnapshot};
-    use crate::privacy::is_concealed_marker;
+    use crate::privacy::{ClipboardSourceTrust, is_concealed_marker};
 
     /// Upper safety cap for temporary raw TIFF decoding before PNG transcoding (64 MB).
     const MAX_RAW_TIFF_BYTES: usize = 64 * 1024 * 1024;
@@ -422,6 +758,7 @@ mod macos_impl {
                         markers,
                         source_app,
                         source_bundle_id,
+                        source_trust: ClipboardSourceTrust::Verified,
                         payload: None,
                     }));
                 }
@@ -440,6 +777,7 @@ mod macos_impl {
                             markers,
                             source_app,
                             source_bundle_id,
+                            source_trust: ClipboardSourceTrust::Verified,
                             payload: Some(ClipboardPayload::Text(text)),
                         }));
                     }
@@ -462,6 +800,7 @@ mod macos_impl {
                             markers,
                             source_app,
                             source_bundle_id,
+                            source_trust: ClipboardSourceTrust::Verified,
                             payload: Some(ClipboardPayload::Image {
                                 bytes,
                                 mime: "image/png".to_string(),
@@ -490,6 +829,7 @@ mod macos_impl {
                             markers,
                             source_app,
                             source_bundle_id,
+                            source_trust: ClipboardSourceTrust::Verified,
                             payload: Some(ClipboardPayload::Image {
                                 bytes: png_bytes,
                                 mime: "image/png".to_string(),
@@ -503,6 +843,7 @@ mod macos_impl {
                     markers,
                     source_app,
                     source_bundle_id,
+                    source_trust: ClipboardSourceTrust::Verified,
                     payload: None,
                 }))
             })
@@ -581,10 +922,12 @@ mod windows_impl {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_INSUFFICIENT_BUFFER, FALSE, GetLastError, GlobalFree, HANDLE, HGLOBAL,
+        HWND,
     };
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -594,26 +937,18 @@ mod windows_impl {
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
     use crate::error::{ClipboardError, ClipboardResult};
     use crate::os_clipboard::{
-        ClipboardBackend, ClipboardPayload, ClipboardSnapshot, MAX_RAW_DIB_BYTES,
-        MAX_WIN32_TEXT_BYTES, decode_utf16_nul_terminated, dib_bytes_to_png,
-        encode_utf16_nul_terminated, extract_exe_names, parse_win32_dword_flag, png_bytes_to_dib,
+        ClipboardBackend, ClipboardSnapshot, FMT_CAN_INCLUDE_HISTORY, FMT_CAN_UPLOAD_CLOUD,
+        FMT_EXCLUDE_MONITOR, FMT_PNG, Win32ClipboardDriver, Win32ClipboardFormat,
+        decode_utf16_nul_terminated, encode_utf16_nul_terminated, png_bytes_to_dib,
+        read_windows_snapshot_with,
     };
-    use crate::privacy::is_concealed_marker;
 
     const OPEN_CLIPBOARD_MAX_RETRIES: usize = 5;
     const OPEN_CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(10);
-    const MAX_DWORD_CLIPBOARD_BYTES: usize = 64;
-
-    const FMT_EXCLUDE_MONITOR: &str = "ExcludeClipboardContentFromMonitorProcessing";
-    const FMT_CAN_INCLUDE_HISTORY: &str = "CanIncludeInClipboardHistory";
-    const FMT_CAN_UPLOAD_CLOUD: &str = "CanUploadToCloudClipboard";
-    const FMT_PNG: &str = "PNG";
 
     struct RegisteredFormats {
         exclude_monitor: u32,
@@ -863,38 +1198,37 @@ mod windows_impl {
         Ok(Some(slice.to_vec()))
     }
 
-    fn read_clipboard_dword(lock: &ClipboardLock, format: u32) -> Option<u32> {
-        let bytes = read_clipboard_bytes(lock, format, MAX_DWORD_CLIPBOARD_BYTES).ok()??;
-        parse_win32_dword_flag(&bytes)
+    fn resolve_win32_format_id(format: Win32ClipboardFormat) -> u32 {
+        let formats = registered_formats();
+        match format {
+            Win32ClipboardFormat::ExcludeMonitor => formats.exclude_monitor,
+            Win32ClipboardFormat::CanIncludeHistory => formats.can_include_history,
+            Win32ClipboardFormat::CanUploadCloud => formats.can_upload_cloud,
+            Win32ClipboardFormat::UnicodeText => u32::from(CF_UNICODETEXT),
+            Win32ClipboardFormat::Png => formats.png,
+            Win32ClipboardFormat::DibV5 => u32::from(CF_DIBV5),
+            Win32ClipboardFormat::Dib => u32::from(CF_DIB),
+        }
     }
 
-    fn foreground_app_info() -> (Option<String>, Option<String>) {
-        // SAFETY: `GetForegroundWindow` takes no arguments and returns an HWND or NULL.
-        let hwnd = unsafe { GetForegroundWindow() };
+    fn process_image_path_for_hwnd(hwnd: HWND) -> Option<String> {
         if hwnd.is_null() {
-            return (None, None);
+            return None;
         }
 
         let mut pid: u32 = 0;
         // SAFETY: `hwnd` is non-null and `&mut pid` is a valid writable `u32` pointer.
         let _ = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         if pid == 0 {
-            return (None, None);
+            return None;
         }
 
         // SAFETY: `OpenProcess` returns a process HANDLE or NULL on access denial/exit.
-        let Some(process) = OwnedHandle::from_raw(unsafe {
+        let process = OwnedHandle::from_raw(unsafe {
             OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)
-        }) else {
-            return (None, None);
-        };
+        })?;
 
-        let Some(full_path) = query_process_image_path(&process) else {
-            return (None, None);
-        };
-
-        let (exe_name, app_stem) = extract_exe_names(&full_path);
-        (app_stem.or_else(|| exe_name.clone()), exe_name)
+        query_process_image_path(&process)
     }
 
     fn query_process_image_path(process: &OwnedHandle) -> Option<String> {
@@ -926,194 +1260,40 @@ mod windows_impl {
         None
     }
 
-    /// Native Win32 clipboard backend backed by `user32` / `kernel32` clipboard APIs.
-    ///
-    /// Uses RAII guards for `OpenClipboard`/`CloseClipboard`, `GlobalLock`/`GlobalUnlock`,
-    /// `GlobalAlloc`/`GlobalFree`, and `OpenProcess`/`CloseHandle` to guarantee zero leaks,
-    /// and evaluates Windows privacy clipboard formats BEFORE reading any clipboard payload.
-    #[derive(Debug, Default)]
-    pub struct WindowsClipboardBackend;
+    struct NativeWin32ClipboardDriver;
 
-    impl WindowsClipboardBackend {
-        pub fn new() -> Self {
-            Self
-        }
-    }
+    impl Win32ClipboardDriver for NativeWin32ClipboardDriver {
+        type Lock<'a> = ClipboardLock;
 
-    impl ClipboardBackend for WindowsClipboardBackend {
-        fn change_token(&self) -> ClipboardResult<u64> {
+        fn sequence_number(&self) -> u64 {
             // SAFETY: `GetClipboardSequenceNumber` is O(1), lock-free, and allocation-free.
-            Ok(u64::from(unsafe { GetClipboardSequenceNumber() }))
+            u64::from(unsafe { GetClipboardSequenceNumber() })
         }
 
-        fn read_snapshot(&self) -> ClipboardResult<Option<ClipboardSnapshot>> {
-            // Capture foreground process attribution before locking the global Win32 clipboard.
-            let (source_app, source_bundle_id) = foreground_app_info();
-            let formats = registered_formats();
+        fn acquire_lock(&self) -> ClipboardResult<Self::Lock<'_>> {
+            ClipboardLock::acquire()
+        }
 
-            let lock = ClipboardLock::acquire()?;
-            // SAFETY: `GetClipboardSequenceNumber` is always safe to call.
-            let change_token = u64::from(unsafe { GetClipboardSequenceNumber() });
+        fn clipboard_owner(&self, _lock: &Self::Lock<'_>) -> usize {
+            // SAFETY: `GetClipboardOwner` takes no arguments and returns an HWND or NULL.
+            unsafe { GetClipboardOwner() as usize }
+        }
 
-            // Privacy marker pre-check BEFORE reading text or image payloads.
-            let mut markers = Vec::new();
-            if is_format_available(&lock, formats.exclude_monitor) {
-                markers.push(FMT_EXCLUDE_MONITOR.to_string());
-            }
-            if is_format_available(&lock, formats.can_include_history)
-                && matches!(
-                    read_clipboard_dword(&lock, formats.can_include_history),
-                    None | Some(0)
-                )
-            {
-                markers.push(FMT_CAN_INCLUDE_HISTORY.to_string());
-            }
-            if is_format_available(&lock, formats.can_upload_cloud)
-                && read_clipboard_dword(&lock, formats.can_upload_cloud) == Some(0)
-            {
-                markers.push(FMT_CAN_UPLOAD_CLOUD.to_string());
-            }
+        fn process_image_path_for_window(&self, hwnd: usize) -> Option<String> {
+            process_image_path_for_hwnd(hwnd as HWND)
+        }
 
-            if markers.iter().any(|marker| is_concealed_marker(marker)) {
-                return Ok(Some(ClipboardSnapshot {
-                    change_token,
-                    markers,
-                    source_app,
-                    source_bundle_id,
-                    payload: None,
-                }));
-            }
+        fn is_format_available(&self, lock: &Self::Lock<'_>, format: Win32ClipboardFormat) -> bool {
+            is_format_available(lock, resolve_win32_format_id(format))
+        }
 
-            let cf_unicode_text = u32::from(CF_UNICODETEXT);
-            if is_format_available(&lock, cf_unicode_text) {
-                markers.push("CF_UNICODETEXT".to_string());
-                if let Some(raw_bytes) =
-                    read_clipboard_bytes(&lock, cf_unicode_text, MAX_WIN32_TEXT_BYTES)?
-                {
-                    let (pairs, _remainder) = raw_bytes.as_chunks::<2>();
-                    let utf16: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
-                    let text = decode_utf16_nul_terminated(&utf16);
-                    if !text.is_empty() {
-                        return Ok(Some(ClipboardSnapshot {
-                            change_token,
-                            markers,
-                            source_app,
-                            source_bundle_id,
-                            payload: Some(ClipboardPayload::Text(text)),
-                        }));
-                    }
-                }
-            }
-
-            if formats.png != 0 && is_format_available(&lock, formats.png) {
-                markers.push(FMT_PNG.to_string());
-                let max_png_bytes =
-                    usize::try_from(palex_protocol::MAX_BLOB_BYTES).unwrap_or(usize::MAX);
-                if let Some(png_bytes) = read_clipboard_bytes(&lock, formats.png, max_png_bytes)?
-                    && !png_bytes.is_empty()
-                {
-                    return Ok(Some(ClipboardSnapshot {
-                        change_token,
-                        markers,
-                        source_app,
-                        source_bundle_id,
-                        payload: Some(ClipboardPayload::Image {
-                            bytes: png_bytes,
-                            mime: "image/png".to_string(),
-                        }),
-                    }));
-                }
-            }
-
-            let cf_dibv5 = u32::from(CF_DIBV5);
-            let cf_dib = u32::from(CF_DIB);
-            let has_dibv5 = is_format_available(&lock, cf_dibv5);
-            let has_dib = is_format_available(&lock, cf_dib);
-
-            if has_dibv5 {
-                markers.push("CF_DIBV5".to_string());
-                if let Some(raw_dibv5) = read_clipboard_bytes(&lock, cf_dibv5, MAX_RAW_DIB_BYTES)?
-                    && !raw_dibv5.is_empty()
-                {
-                    // Release global Win32 clipboard lock before CPU-bound DIB -> PNG transcoding.
-                    drop(lock);
-                    match dib_bytes_to_png(&raw_dibv5) {
-                        Ok(png_bytes) => {
-                            return Ok(Some(ClipboardSnapshot {
-                                change_token,
-                                markers,
-                                source_app,
-                                source_bundle_id,
-                                payload: Some(ClipboardPayload::Image {
-                                    bytes: png_bytes,
-                                    mime: "image/png".to_string(),
-                                }),
-                            }));
-                        }
-                        Err(err)
-                            if matches!(err, ClipboardError::BlobTooLarge { .. }) || !has_dib =>
-                        {
-                            return Err(err);
-                        }
-                        Err(dibv5_err) => {
-                            let fallback_lock = ClipboardLock::acquire()?;
-                            // SAFETY: `GetClipboardSequenceNumber` is always safe to call.
-                            let current_token = u64::from(unsafe { GetClipboardSequenceNumber() });
-                            if current_token == change_token
-                                && is_format_available(&fallback_lock, cf_dib)
-                            {
-                                markers.push("CF_DIB".to_string());
-                                if let Some(raw_dib) =
-                                    read_clipboard_bytes(&fallback_lock, cf_dib, MAX_RAW_DIB_BYTES)?
-                                    && !raw_dib.is_empty()
-                                {
-                                    drop(fallback_lock);
-                                    let png_bytes = dib_bytes_to_png(&raw_dib)?;
-                                    return Ok(Some(ClipboardSnapshot {
-                                        change_token,
-                                        markers,
-                                        source_app,
-                                        source_bundle_id,
-                                        payload: Some(ClipboardPayload::Image {
-                                            bytes: png_bytes,
-                                            mime: "image/png".to_string(),
-                                        }),
-                                    }));
-                                }
-                            }
-                            return Err(dibv5_err);
-                        }
-                    }
-                }
-            }
-
-            if has_dib {
-                markers.push("CF_DIB".to_string());
-                if let Some(raw_dib) = read_clipboard_bytes(&lock, cf_dib, MAX_RAW_DIB_BYTES)?
-                    && !raw_dib.is_empty()
-                {
-                    drop(lock);
-                    let png_bytes = dib_bytes_to_png(&raw_dib)?;
-                    return Ok(Some(ClipboardSnapshot {
-                        change_token,
-                        markers,
-                        source_app,
-                        source_bundle_id,
-                        payload: Some(ClipboardPayload::Image {
-                            bytes: png_bytes,
-                            mime: "image/png".to_string(),
-                        }),
-                    }));
-                }
-            }
-
-            Ok(Some(ClipboardSnapshot {
-                change_token,
-                markers,
-                source_app,
-                source_bundle_id,
-                payload: None,
-            }))
+        fn read_format_bytes(
+            &self,
+            lock: &Self::Lock<'_>,
+            format: Win32ClipboardFormat,
+            max_bytes: usize,
+        ) -> ClipboardResult<Option<Vec<u8>>> {
+            read_clipboard_bytes(lock, resolve_win32_format_id(format), max_bytes)
         }
 
         fn write_text(&self, text: &str) -> ClipboardResult<()> {
@@ -1158,6 +1338,39 @@ mod windows_impl {
             let dib_alloc = OwnedGlobalAlloc::from_bytes(&dib_bytes)?;
             dib_alloc.set_clipboard_data(&lock, u32::from(CF_DIB))?;
             Ok(())
+        }
+    }
+
+    /// Native Win32 clipboard backend backed by `user32` / `kernel32` clipboard APIs.
+    ///
+    /// Uses RAII guards for `OpenClipboard`/`CloseClipboard`, `GlobalLock`/`GlobalUnlock`,
+    /// `GlobalAlloc`/`GlobalFree`, and `OpenProcess`/`CloseHandle` to guarantee zero leaks,
+    /// binds source attribution strictly to `GetClipboardOwner` + `GetClipboardSequenceNumber`,
+    /// and evaluates Windows privacy clipboard formats BEFORE reading any clipboard payload.
+    #[derive(Debug, Default)]
+    pub struct WindowsClipboardBackend;
+
+    impl WindowsClipboardBackend {
+        pub fn new() -> Self {
+            Self
+        }
+    }
+
+    impl ClipboardBackend for WindowsClipboardBackend {
+        fn change_token(&self) -> ClipboardResult<u64> {
+            Ok(NativeWin32ClipboardDriver.sequence_number())
+        }
+
+        fn read_snapshot(&self) -> ClipboardResult<Option<ClipboardSnapshot>> {
+            read_windows_snapshot_with(&NativeWin32ClipboardDriver)
+        }
+
+        fn write_text(&self, text: &str) -> ClipboardResult<()> {
+            NativeWin32ClipboardDriver.write_text(text)
+        }
+
+        fn write_image_png(&self, png_bytes: &[u8]) -> ClipboardResult<()> {
+            NativeWin32ClipboardDriver.write_image_png(png_bytes)
         }
     }
 }
@@ -1234,6 +1447,24 @@ impl MemoryClipboardBackend {
         source_app: Option<String>,
         source_bundle_id: Option<String>,
     ) -> u64 {
+        self.push_text_with_trust(
+            text,
+            markers,
+            source_app,
+            source_bundle_id,
+            ClipboardSourceTrust::Verified,
+        )
+    }
+
+    /// Simulates an external application copying text with explicit source verification trust.
+    pub fn push_text_with_trust(
+        &self,
+        text: impl Into<String>,
+        markers: Vec<String>,
+        source_app: Option<String>,
+        source_bundle_id: Option<String>,
+        source_trust: ClipboardSourceTrust,
+    ) -> u64 {
         let mut guard = self.state.lock().expect("memory backend lock");
         guard.token += 1;
         let token = guard.token;
@@ -1242,6 +1473,7 @@ impl MemoryClipboardBackend {
             markers,
             source_app,
             source_bundle_id,
+            source_trust,
             payload: Some(ClipboardPayload::Text(text.into())),
         });
         token
@@ -1256,6 +1488,26 @@ impl MemoryClipboardBackend {
         source_app: Option<String>,
         source_bundle_id: Option<String>,
     ) -> u64 {
+        self.push_image_with_trust(
+            bytes,
+            mime,
+            markers,
+            source_app,
+            source_bundle_id,
+            ClipboardSourceTrust::Verified,
+        )
+    }
+
+    /// Simulates an external application copying an image with explicit source verification trust.
+    pub fn push_image_with_trust(
+        &self,
+        bytes: Vec<u8>,
+        mime: impl Into<String>,
+        markers: Vec<String>,
+        source_app: Option<String>,
+        source_bundle_id: Option<String>,
+        source_trust: ClipboardSourceTrust,
+    ) -> u64 {
         let mut guard = self.state.lock().expect("memory backend lock");
         guard.token += 1;
         let token = guard.token;
@@ -1264,6 +1516,7 @@ impl MemoryClipboardBackend {
             markers,
             source_app,
             source_bundle_id,
+            source_trust,
             payload: Some(ClipboardPayload::Image {
                 bytes,
                 mime: mime.into(),
@@ -1327,6 +1580,7 @@ impl ClipboardBackend for MemoryClipboardBackend {
             markers: vec!["public.utf8-plain-text".to_string()],
             source_app: Some("Palex".to_string()),
             source_bundle_id: Some("com.palex.desktop".to_string()),
+            source_trust: ClipboardSourceTrust::Verified,
             payload: Some(ClipboardPayload::Text(text.to_string())),
         });
         Ok(())
@@ -1345,6 +1599,7 @@ impl ClipboardBackend for MemoryClipboardBackend {
             markers: vec!["public.png".to_string()],
             source_app: Some("Palex".to_string()),
             source_bundle_id: Some("com.palex.desktop".to_string()),
+            source_trust: ClipboardSourceTrust::Verified,
             payload: Some(ClipboardPayload::Image {
                 bytes: png_bytes.to_vec(),
                 mime: "image/png".to_string(),

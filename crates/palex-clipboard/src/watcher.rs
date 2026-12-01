@@ -169,16 +169,24 @@ impl ClipboardService {
         let Some(snapshot) = self.backend.read_snapshot()? else {
             return Ok(CaptureOutcome::Empty);
         };
+        if snapshot.change_token != token {
+            let mut last = self
+                .last_change_token
+                .lock()
+                .map_err(|_| ClipboardError::LockPoisoned)?;
+            *last = Some(snapshot.change_token);
+        }
 
         let decision = {
             let privacy = self
                 .privacy
                 .read()
                 .map_err(|_| ClipboardError::LockPoisoned)?;
-            privacy.inspect(
+            privacy.inspect_with_trust(
                 &snapshot.markers,
                 snapshot.source_app.as_deref(),
                 snapshot.source_bundle_id.as_deref(),
+                snapshot.source_trust,
             )
         };
         if let Some(reason) = decision.reason() {
@@ -208,7 +216,15 @@ impl ClipboardService {
 
                 let byte_size = text.len() as u64;
                 let preview_text = build_preview_text(&text, DEFAULT_PREVIEW_MAX_CHARS);
+                // Keep inline_text bounded to the 64 KiB network sync / fast search limit,
+                // while persisting full >64 KiB text locally in BlobStore for exact restore.
                 let inline_text = Some(truncate_utf8_bytes(&text, MAX_INLINE_TEXT_BYTES));
+                let blob_path = if text.len() > MAX_INLINE_TEXT_BYTES {
+                    let stored_path = self.blob_store.store_text_bytes(&text)?;
+                    Some(stored_path.to_string_lossy().into_owned())
+                } else {
+                    None
+                };
 
                 NewClipItem {
                     id: None,
@@ -219,7 +235,7 @@ impl ClipboardService {
                     preview_text,
                     inline_text,
                     thumb_b64: None,
-                    blob_path: None,
+                    blob_path,
                     image_width: None,
                     image_height: None,
                     origin_device_id: runtime.device_id,
@@ -329,10 +345,10 @@ impl ClipboardService {
 
         match item.kind {
             ClipKind::Text => {
-                let text = item.inline_text.as_deref().unwrap_or(&item.preview_text);
+                let text = self.read_full_text(&item)?;
                 let write_sha = sha256_hex(text.as_bytes());
                 self.record_echo_suppression(&write_sha, now_ms, echo_window_ms)?;
-                self.backend.write_text(text)?;
+                self.backend.write_text(&text)?;
             }
             ClipKind::Image => {
                 let blob_path_str = item.blob_path.as_deref().ok_or_else(|| {
@@ -347,10 +363,11 @@ impl ClipboardService {
                 self.backend.write_image_png(&png_bytes)?;
             }
             ClipKind::FileRef => {
-                if let Some(ref text) = item.inline_text {
+                if item.blob_path.is_some() || item.inline_text.is_some() {
+                    let text = self.read_full_text(&item)?;
                     let write_sha = sha256_hex(text.as_bytes());
                     self.record_echo_suppression(&write_sha, now_ms, echo_window_ms)?;
-                    self.backend.write_text(text)?;
+                    self.backend.write_text(&text)?;
                 } else {
                     return Err(ClipboardError::UnsupportedItem(
                         "file_ref item has no inline path text".to_string(),
@@ -367,6 +384,30 @@ impl ClipboardService {
             store.touch(id, now_ms)?.unwrap_or(item)
         };
         Ok(updated)
+    }
+
+    /// Resolves the complete locally persisted text for a text or file-ref entry.
+    ///
+    /// Reads the full UTF-8 payload from disk when the entry exceeded `MAX_INLINE_TEXT_BYTES`
+    /// and was stored with a local text `blob_path`, guaranteeing byte-exact restore.
+    pub fn read_full_text(&self, item: &StoredClipItem) -> ClipboardResult<String> {
+        if matches!(item.kind, ClipKind::Text | ClipKind::FileRef)
+            && let Some(blob_path) = item.blob_path.as_deref()
+        {
+            return self.blob_store.read_text_blob(Path::new(blob_path));
+        }
+        Ok(item
+            .inline_text
+            .clone()
+            .unwrap_or_else(|| item.preview_text.clone()))
+    }
+
+    /// Fetches the complete locally persisted text for clipboard entry `id`, if present.
+    pub fn get_full_text(&self, id: &str) -> ClipboardResult<Option<String>> {
+        let Some(item) = self.get_item(id)? else {
+            return Ok(None);
+        };
+        self.read_full_text(&item).map(Some)
     }
 
     /// Writes arbitrary plain text (for example a calculator result) to the OS clipboard
