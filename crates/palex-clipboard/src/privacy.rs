@@ -33,6 +33,19 @@ pub fn is_concealed_marker(marker: &str) -> bool {
             .any(|m| m.eq_ignore_ascii_case(trimmed))
 }
 
+/// Indicates how reliably the OS clipboard backend attributed a snapshot to its origin app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardSourceTrust {
+    /// Source identity was bound directly to the clipboard owner and change sequence number
+    /// (or explicitly supplied by a deterministic test backend).
+    #[default]
+    Verified,
+    /// Source identity could not be verified (for example: no clipboard owner window,
+    /// inaccessible/exited owner process, or clipboard sequence changed during inspection).
+    Unverified,
+}
+
 /// Outcome of inspecting clipboard metadata against a [`PrivacyPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrivacyDecision {
@@ -42,6 +55,8 @@ pub enum PrivacyDecision {
     BlockedConcealedMarker(String),
     /// Content originated from a denied application or bundle identifier.
     BlockedDeniedApp(String),
+    /// Source application could not be verified while an application exclusion list is active.
+    BlockedUnverifiedSource(String),
 }
 
 impl PrivacyDecision {
@@ -58,6 +73,9 @@ impl PrivacyDecision {
                 Some(format!("blocked concealed clipboard marker: {marker}"))
             }
             Self::BlockedDeniedApp(app) => Some(format!("blocked denied source app: {app}")),
+            Self::BlockedUnverifiedSource(detail) => {
+                Some(format!("blocked unverified clipboard source: {detail}"))
+            }
         }
     }
 }
@@ -198,12 +216,38 @@ impl PrivacyPolicy {
             .any(|rule| matches_rule(&candidate_lower, rule))
     }
 
-    /// Evaluates clipboard markers and frontmost app identity against this policy.
+    /// Returns true when at least one application exclusion rule is active.
+    pub fn has_denied_apps(&self) -> bool {
+        self.include_defaults || !self.custom_denylist.is_empty()
+    }
+
+    /// Evaluates clipboard markers and source app identity against this policy assuming
+    /// verified source attribution.
     pub fn inspect(
         &self,
         markers: &[String],
         source_app: Option<&str>,
         source_bundle_id: Option<&str>,
+    ) -> PrivacyDecision {
+        self.inspect_with_trust(
+            markers,
+            source_app,
+            source_bundle_id,
+            ClipboardSourceTrust::Verified,
+        )
+    }
+
+    /// Evaluates clipboard markers, source app identity, and attribution trustworthiness.
+    ///
+    /// Applies conservative privacy handling: when the clipboard source cannot be verified
+    /// (`ClipboardSourceTrust::Unverified`) and any app exclusion rules are active, capture
+    /// is blocked so excluded apps can never bypass the denylist.
+    pub fn inspect_with_trust(
+        &self,
+        markers: &[String],
+        source_app: Option<&str>,
+        source_bundle_id: Option<&str>,
+        source_trust: ClipboardSourceTrust,
     ) -> PrivacyDecision {
         for marker in markers {
             if is_concealed_marker(marker) {
@@ -219,6 +263,12 @@ impl PrivacyPolicy {
             && self.is_app_denied(app_name)
         {
             return PrivacyDecision::BlockedDeniedApp(app_name.to_string());
+        }
+        if source_trust == ClipboardSourceTrust::Unverified && self.has_denied_apps() {
+            return PrivacyDecision::BlockedUnverifiedSource(
+                "clipboard owner could not be verified while app exclusion list is active"
+                    .to_string(),
+            );
         }
         PrivacyDecision::Allow
     }

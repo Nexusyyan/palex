@@ -841,9 +841,12 @@ impl DesktopState {
                     .ok_or_else(|| format!("clipboard item not found: {raw_id}"))?;
 
                 if mode == ExecuteMode::CopyPlain && item.kind != ClipKind::Image {
-                    let text = item.inline_text.as_deref().unwrap_or(&item.preview_text);
+                    let text = self
+                        .clipboard
+                        .read_full_text(&item)
+                        .map_err(|err| format!("failed to read full clipboard text: {err}"))?;
                     self.clipboard
-                        .copy_plain_text(text, true)
+                        .copy_plain_text(&text, true)
                         .map_err(|err| format!("failed to copy plain text: {err}"))?;
                     Ok(ExecuteOutcome {
                         response: ExecutePaletteItemResponse::simple(
@@ -1822,5 +1825,54 @@ mod tests {
             t0_mono + Duration::from_secs(3600),
             t0_wall + Duration::from_secs(3600),
         ));
+    }
+
+    #[test]
+    fn execute_palette_item_restores_large_text_byte_exact_in_default_and_copy_plain_modes() {
+        let (_tmp, backend, state) = build_test_state();
+
+        let mut large_text = "a".repeat(palex_protocol::MAX_INLINE_TEXT_BYTES - 1);
+        large_text.push_str("\u{4e2d}\u{6587}-\u{1F680}-");
+        large_text.push_str(&"tail-block-".repeat(1_024));
+        large_text.push_str("FINAL-BYTE-SENTINEL");
+
+        backend.push_text(
+            large_text.clone(),
+            Vec::new(),
+            Some("Notes".to_string()),
+            None,
+        );
+        let captured = match state.clipboard().poll_once_at(10_000).expect("poll large") {
+            palex_clipboard::CaptureOutcome::Captured(item) => *item,
+            other => panic!("expected Captured, got {other:?}"),
+        };
+
+        state
+            .execute_palette_item(
+                &format!("clip:{}", captured.id),
+                PaletteCategory::Clipboard,
+                ExecuteMode::Default,
+            )
+            .expect("default restore");
+        assert_eq!(
+            backend.written_texts().last().expect("default write").as_bytes(),
+            large_text.as_bytes()
+        );
+
+        state
+            .execute_palette_item(
+                &format!("clip:{}", captured.id),
+                PaletteCategory::Clipboard,
+                ExecuteMode::CopyPlain,
+            )
+            .expect("copy_plain restore");
+        assert_eq!(
+            backend
+                .written_texts()
+                .last()
+                .expect("copy_plain write")
+                .as_bytes(),
+            large_text.as_bytes()
+        );
     }
 }

@@ -20,12 +20,14 @@ pub use os_clipboard::StubClipboardBackend;
 pub use os_clipboard::WindowsClipboardBackend;
 pub use os_clipboard::{
     ClipboardBackend, ClipboardPayload, ClipboardSnapshot, MAX_DIB_EDGE_PX, MAX_RAW_DIB_BYTES,
-    MAX_WIN32_TEXT_BYTES, MemoryClipboardBackend, current_platform, decode_utf16_nul_terminated,
-    default_backend, dib_bytes_to_png, encode_utf16_nul_terminated, extract_exe_names,
-    parse_win32_dword_flag, png_bytes_to_dib,
+    MAX_WIN32_TEXT_BYTES, MemoryClipboardBackend, Win32ClipboardDriver, Win32ClipboardFormat,
+    Win32DriverBackend, current_platform, decode_utf16_nul_terminated, default_backend,
+    dib_bytes_to_png, encode_utf16_nul_terminated, extract_exe_names, parse_win32_dword_flag,
+    png_bytes_to_dib, read_windows_snapshot_with,
 };
 pub use privacy::{
-    DEFAULT_DENYLIST_APPS, PrivacyDecision, PrivacyPolicy, is_concealed_marker,
+    ClipboardSourceTrust, DEFAULT_DENYLIST_APPS, PrivacyDecision, PrivacyPolicy,
+    is_concealed_marker,
 };
 pub use store::{
     ClipListOrder, ClipListQuery, ClipboardStore, DEFAULT_PREVIEW_MAX_CHARS, DeleteOutcome,

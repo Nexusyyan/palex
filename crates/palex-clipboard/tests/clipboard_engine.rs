@@ -947,3 +947,365 @@ fn remote_image_upsert_keeps_blob_lazy_until_attached_for_copy() {
     assert_eq!(replayed.image_width, Some(96));
     assert_eq!(replayed.image_height, Some(48));
 }
+
+#[derive(Default)]
+struct MockWin32ClipboardState {
+    seq: u64,
+    owner_hwnd: usize,
+    foreground_hwnd: usize,
+    window_paths: std::collections::HashMap<usize, Option<String>>,
+    unicode_text_bytes: Option<Vec<u8>>,
+    mutate_on_text_read: Option<(u64, usize)>,
+}
+
+struct MockWin32Driver {
+    state: std::sync::Mutex<MockWin32ClipboardState>,
+}
+
+impl MockWin32Driver {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(MockWin32ClipboardState::default()),
+        }
+    }
+
+    fn register_window(&self, hwnd: usize, exe_path: Option<&str>) {
+        self.state
+            .lock()
+            .expect("mock win32 lock")
+            .window_paths
+            .insert(hwnd, exe_path.map(str::to_string));
+    }
+
+    fn set_foreground(&self, hwnd: usize) {
+        self.state.lock().expect("mock win32 lock").foreground_hwnd = hwnd;
+    }
+
+    fn write_as_owner(&self, owner_hwnd: usize, text: &str) -> u64 {
+        let mut guard = self.state.lock().expect("mock win32 lock");
+        guard.seq += 1;
+        guard.owner_hwnd = owner_hwnd;
+        let utf16 = palex_clipboard::encode_utf16_nul_terminated(text);
+        let mut bytes = Vec::with_capacity(utf16.len() * 2);
+        for unit in utf16 {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        guard.unicode_text_bytes = Some(bytes);
+        guard.seq
+    }
+
+    fn arm_mid_read_mutation(&self, next_seq: u64, next_owner: usize) {
+        self.state
+            .lock()
+            .expect("mock win32 lock")
+            .mutate_on_text_read = Some((next_seq, next_owner));
+    }
+}
+
+impl palex_clipboard::Win32ClipboardDriver for MockWin32Driver {
+    type Lock<'a> = ();
+
+    fn sequence_number(&self) -> u64 {
+        self.state.lock().expect("mock win32 lock").seq
+    }
+
+    fn acquire_lock(&self) -> palex_clipboard::ClipboardResult<Self::Lock<'_>> {
+        Ok(())
+    }
+
+    fn clipboard_owner(&self, _lock: &Self::Lock<'_>) -> usize {
+        self.state.lock().expect("mock win32 lock").owner_hwnd
+    }
+
+    fn process_image_path_for_window(&self, hwnd: usize) -> Option<String> {
+        self.state
+            .lock()
+            .expect("mock win32 lock")
+            .window_paths
+            .get(&hwnd)
+            .cloned()
+            .flatten()
+    }
+
+    fn is_format_available(
+        &self,
+        _lock: &Self::Lock<'_>,
+        format: palex_clipboard::Win32ClipboardFormat,
+    ) -> bool {
+        let guard = self.state.lock().expect("mock win32 lock");
+        match format {
+            palex_clipboard::Win32ClipboardFormat::UnicodeText => guard.unicode_text_bytes.is_some(),
+            _ => false,
+        }
+    }
+
+    fn read_format_bytes(
+        &self,
+        _lock: &Self::Lock<'_>,
+        format: palex_clipboard::Win32ClipboardFormat,
+        _max_bytes: usize,
+    ) -> palex_clipboard::ClipboardResult<Option<Vec<u8>>> {
+        let mut guard = self.state.lock().expect("mock win32 lock");
+        if format == palex_clipboard::Win32ClipboardFormat::UnicodeText {
+            let data = guard.unicode_text_bytes.clone();
+            if let Some((next_seq, next_owner)) = guard.mutate_on_text_read.take() {
+                guard.seq = next_seq;
+                guard.owner_hwnd = next_owner;
+            }
+            return Ok(data);
+        }
+        Ok(None)
+    }
+
+    fn write_text(&self, text: &str) -> palex_clipboard::ClipboardResult<()> {
+        let _ = self.write_as_owner(0, text);
+        Ok(())
+    }
+
+    fn write_image_png(&self, _png_bytes: &[u8]) -> palex_clipboard::ClipboardResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn windows_owner_sequence_attribution_blocks_background_writes_rapid_switch_and_unverified_sources()
+{
+    let dir = TempDir::new().expect("tempdir");
+    let driver = MockWin32Driver::new();
+
+    const HWND_NOTEPAD: usize = 0x1001;
+    const HWND_CODE: usize = 0x1002;
+    const HWND_KEEPASS: usize = 0x2001;
+    const HWND_ONEPASSWORD: usize = 0x2002;
+    const HWND_ELEVATED_INACCESSIBLE: usize = 0x2003;
+
+    driver.register_window(HWND_NOTEPAD, Some(r"C:\Windows\System32\notepad.exe"));
+    driver.register_window(HWND_CODE, Some(r"C:\Users\dev\VS Code\Code.exe"));
+    driver.register_window(HWND_KEEPASS, Some(r"C:\Program Files\KeePassXC\KeePassXC.exe"));
+    driver.register_window(HWND_ONEPASSWORD, Some(r"C:\Program Files\1Password\1Password.exe"));
+    // Simulates OpenProcess returning NULL for an elevated/protected process.
+    driver.register_window(HWND_ELEVATED_INACCESSIBLE, None);
+
+    let backend = Arc::new(palex_clipboard::Win32DriverBackend::new(driver));
+    let config = ClipboardConfig::new(dir.path(), "win-owner-test");
+    let service = ClipboardService::new(config, backend.clone()).expect("clipboard service");
+
+    // 1. Background clipboard write by excluded app while foreground is an allowed app (Notepad).
+    backend.driver().set_foreground(HWND_NOTEPAD);
+    backend
+        .driver()
+        .write_as_owner(HWND_KEEPASS, "keepass-background-secret");
+    let bg_outcome = service.poll_once_at(1_000).expect("poll bg write");
+    assert!(
+        matches!(
+            bg_outcome,
+            CaptureOutcome::IgnoredPrivacy { ref reason } if reason.contains("KeePassXC")
+        ),
+        "background write from excluded app must be blocked, got {bg_outcome:?}"
+    );
+    assert_eq!(service.count_items().expect("count after bg"), 0);
+
+    // 2. Rapid window switch: 1Password copies, user immediately Alt-Tabs to VS Code before poll.
+    backend.driver().set_foreground(HWND_ONEPASSWORD);
+    backend
+        .driver()
+        .write_as_owner(HWND_ONEPASSWORD, "onepassword-rapid-switch-secret");
+    backend.driver().set_foreground(HWND_CODE);
+    let switch_denied = service.poll_once_at(2_000).expect("poll rapid switch");
+    assert!(
+        matches!(
+            switch_denied,
+            CaptureOutcome::IgnoredPrivacy { ref reason } if reason.contains("1Password")
+        ),
+        "rapid window switch must still attribute to 1Password owner, got {switch_denied:?}"
+    );
+    assert_eq!(service.count_items().expect("count after rapid switch"), 0);
+
+    // 3. Reverse rapid switch: VS Code copies, user switches foreground to 1Password before poll.
+    backend.driver().set_foreground(HWND_CODE);
+    backend
+        .driver()
+        .write_as_owner(HWND_CODE, "legit-code-snippet");
+    backend.driver().set_foreground(HWND_ONEPASSWORD);
+    let switch_allowed = service
+        .poll_once_at(3_000)
+        .expect("poll allowed rapid switch");
+    match switch_allowed {
+        CaptureOutcome::Captured(item) => {
+            assert_eq!(item.inline_text.as_deref(), Some("legit-code-snippet"));
+            assert_eq!(item.source_app.as_deref(), Some("Code"));
+        }
+        other => panic!("expected allowed VS Code snippet to capture, got {other:?}"),
+    }
+
+    // 4. Unverifiable background writes (NULL owner or inaccessible elevated owner) while
+    //    Notepad is in the foreground MUST NOT be misattributed to Notepad and MUST be
+    //    conservatively blocked when the app exclusion list is active.
+    backend.driver().set_foreground(HWND_NOTEPAD);
+    backend
+        .driver()
+        .write_as_owner(0, "null-owner-secret-payload");
+    let null_owner_outcome = service.poll_once_at(4_000).expect("poll null owner");
+    assert!(
+        matches!(
+            null_owner_outcome,
+            CaptureOutcome::IgnoredPrivacy { ref reason } if reason.contains("unverified")
+        ),
+        "NULL clipboard owner must be conservatively blocked, got {null_owner_outcome:?}"
+    );
+
+    backend
+        .driver()
+        .write_as_owner(HWND_ELEVATED_INACCESSIBLE, "elevated-owner-secret");
+    let elevated_outcome = service.poll_once_at(5_000).expect("poll elevated owner");
+    assert!(
+        matches!(
+            elevated_outcome,
+            CaptureOutcome::IgnoredPrivacy { ref reason } if reason.contains("unverified")
+        ),
+        "inaccessible owner process must be conservatively blocked, got {elevated_outcome:?}"
+    );
+    assert_eq!(service.count_items().expect("count after unverified"), 1);
+
+    // 5. Mid-read sequence/owner race: clipboard mutates from Code -> 1Password during read.
+    //    Snapshot must be treated as unverified and blocked, leaving next seq ready to re-inspect.
+    let seq_race = backend
+        .driver()
+        .write_as_owner(HWND_CODE, "raced-payload");
+    backend
+        .driver()
+        .arm_mid_read_mutation(seq_race + 1, HWND_ONEPASSWORD);
+    let race_outcome = service.poll_once_at(6_000).expect("poll mid-read race");
+    assert!(
+        matches!(
+            race_outcome,
+            CaptureOutcome::IgnoredPrivacy { ref reason } if reason.contains("unverified")
+        ),
+        "mid-read sequence change must be marked unverified and blocked, got {race_outcome:?}"
+    );
+    assert_eq!(service.count_items().expect("count after race"), 1);
+
+    // 6. Explicit policy check: when user clears the entire exclusion list, unverified sources
+    //    are permitted because no app exclusions are active.
+    service
+        .replace_denylist(Vec::<String>::new())
+        .expect("clear denylist");
+    backend
+        .driver()
+        .write_as_owner(0, "allowed-when-denylist-empty");
+    let empty_denylist_outcome = service
+        .poll_once_at(7_000)
+        .expect("poll unverified with empty denylist");
+    match empty_denylist_outcome {
+        CaptureOutcome::Captured(item) => {
+            assert_eq!(
+                item.inline_text.as_deref(),
+                Some("allowed-when-denylist-empty")
+            );
+            assert_eq!(item.source_app, None);
+        }
+        other => panic!("expected capture when denylist is empty, got {other:?}"),
+    }
+}
+
+#[test]
+fn large_text_over_64kib_across_utf8_boundaries_restores_byte_exact_and_keeps_protocol_bounded() {
+    let dir = TempDir::new().expect("tempdir");
+    let backend = Arc::new(MemoryClipboardBackend::new());
+    let config = ClipboardConfig::new(dir.path(), "win-large-text");
+    let service = ClipboardService::new(config, backend.clone()).expect("create service");
+
+    // Position a 4-byte UTF-8 emoji (U+1F680) across byte offset MAX_INLINE_TEXT_BYTES (65536),
+    // followed by 3-byte CJK characters and a distinctive tail well beyond 64 KiB.
+    let mut full_text = "x".repeat(MAX_INLINE_TEXT_BYTES - 2);
+    full_text.push('\u{1F680}'); // bytes 65534..65538 straddle 65536!
+    for _ in 0..4_000 {
+        full_text.push_str("\u{4e2d}\u{6587}-payload-");
+    }
+    full_text.push_str("EXACT-TAIL-MARKER-\u{1F389}-END");
+
+    assert!(full_text.len() > MAX_INLINE_TEXT_BYTES);
+    assert!(
+        !full_text.is_char_boundary(MAX_INLINE_TEXT_BYTES),
+        "test fixture must straddle a multi-byte UTF-8 character at the 64 KiB boundary"
+    );
+
+    backend.push_text(
+        full_text.clone(),
+        vec!["CF_UNICODETEXT".to_string()],
+        Some("Code".to_string()),
+        Some("Code.exe".to_string()),
+    );
+
+    let captured = match service.poll_once_at(10_000).expect("capture large text") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured, got {other:?}"),
+    };
+
+    assert_eq!(captured.kind, ClipKind::Text);
+    assert_eq!(captured.byte_size, full_text.len() as u64);
+    assert_eq!(captured.sha256, sha256_hex(full_text.as_bytes()));
+    let inline = captured.inline_text.as_deref().expect("inline preview");
+    assert_eq!(inline.len(), MAX_INLINE_TEXT_BYTES - 2);
+    assert!(inline.len() <= MAX_INLINE_TEXT_BYTES);
+
+    let text_blob_path = captured
+        .blob_path
+        .as_deref()
+        .expect("large text must persist a full local text blob");
+    assert!(Path::new(text_blob_path).is_file());
+
+    // Network protocol conversion still obeys the 64 KiB inline limit and validates cleanly.
+    let proto = captured
+        .to_protocol_item(1, 999_999)
+        .expect("protocol item must validate within 64 KiB inline cap");
+    assert_eq!(proto.validate(), Ok(()));
+    assert_eq!(proto.inline_text.as_deref(), Some(inline));
+    assert_eq!(proto.blob_sha256, None);
+
+    // Restoring from local history writes the complete >64 KiB text byte-for-byte.
+    service
+        .copy_item_to_clipboard_at(&captured.id, 11_000)
+        .expect("restore large text");
+    let restored = backend
+        .written_texts()
+        .pop()
+        .expect("restored text written to clipboard");
+    assert_eq!(restored.as_bytes(), full_text.as_bytes());
+
+    // Immediate re-poll must suppress echo using the full-text SHA-256.
+    assert!(matches!(
+        service.poll_once_at(11_500).expect("echo check"),
+        CaptureOutcome::SuppressedEcho { ref sha256 } if sha256 == &captured.sha256
+    ));
+
+    // Simulate process restart by reopening ClipboardService on the same data directory.
+    let restarted_backend = Arc::new(MemoryClipboardBackend::new());
+    let restarted = ClipboardService::new(
+        ClipboardConfig::new(dir.path(), "win-large-text"),
+        restarted_backend.clone(),
+    )
+    .expect("reopen service");
+    assert_eq!(
+        restarted
+            .get_full_text(&captured.id)
+            .expect("get_full_text")
+            .as_deref(),
+        Some(full_text.as_str())
+    );
+    restarted
+        .copy_item_to_clipboard_at(&captured.id, 12_000)
+        .expect("restore after restart");
+    assert_eq!(
+        restarted_backend
+            .written_texts()
+            .last()
+            .expect("written after restart")
+            .as_bytes(),
+        full_text.as_bytes()
+    );
+
+    // Deleting the entry cleans up the on-disk full-text blob cleanly.
+    assert!(restarted.delete_item(&captured.id).expect("delete large text"));
+    assert!(!Path::new(text_blob_path).exists());
+}
