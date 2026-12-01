@@ -20,11 +20,12 @@ use palex_relay::{RelayConfig, start_server};
 use tempfile::TempDir;
 
 struct TestDevice {
-    _dir: TempDir,
+    _dir: Option<TempDir>,
     backend: Arc<MemoryClipboardBackend>,
     state: Arc<DesktopState>,
     settings_path: std::path::PathBuf,
     blobs_dir: std::path::PathBuf,
+    clipboard_db_path: std::path::PathBuf,
 }
 
 impl TestDevice {
@@ -37,10 +38,34 @@ impl TestDevice {
         auto_copy_remote_text: bool,
     ) -> Self {
         let dir = tempfile::tempdir().expect("device tempdir");
-        let clip_dir = dir.path().join("clipboard");
+        let base_path = dir.path().to_path_buf();
+        let mut dev = Self::open_in_dir(
+            &base_path,
+            device_id,
+            platform,
+            relay_url,
+            token,
+            sync_enabled,
+            auto_copy_remote_text,
+        );
+        dev._dir = Some(dir);
+        dev
+    }
+
+    fn open_in_dir(
+        dir_path: &Path,
+        device_id: &str,
+        platform: DevicePlatform,
+        relay_url: &str,
+        token: Option<&str>,
+        sync_enabled: bool,
+        auto_copy_remote_text: bool,
+    ) -> Self {
+        let clip_dir = dir_path.join("clipboard");
         let blobs_dir = clip_dir.join("blobs");
-        let settings_path = dir.path().join("settings.json");
-        let sync_state_path = dir.path().join("sync-state.json");
+        let clipboard_db_path = clip_dir.join("clipboard.db");
+        let settings_path = dir_path.join("settings.json");
+        let sync_state_path = dir_path.join("sync-states");
 
         let backend = Arc::new(MemoryClipboardBackend::new());
         let mut clip_cfg = ClipboardConfig::new(&clip_dir, device_id);
@@ -73,11 +98,12 @@ impl TestDevice {
         ));
 
         Self {
-            _dir: dir,
+            _dir: None,
             backend,
             state,
             settings_path,
             blobs_dir,
+            clipboard_db_path,
         }
     }
 }
@@ -474,4 +500,603 @@ async fn two_device_bidirectional_sync_lazy_images_offline_catchup_delete_and_au
     dev_a.state.shutdown_async().await;
     dev_b.state.shutdown_async().await;
     relay.shutdown().await.expect("clean relay shutdown");
+}
+
+#[tokio::test]
+async fn switching_relay_isolates_pending_queue_and_cursor_across_two_independent_relays() {
+    let relay_a_dir = tempfile::tempdir().expect("relay A tempdir");
+    let relay_b_dir = tempfile::tempdir().expect("relay B tempdir");
+    let token_a = "relay-a-e2e-token-2026";
+    let token_b = "relay-b-e2e-token-2026";
+
+    let relay_a = start_server(RelayConfig::for_testing(
+        relay_a_dir.path().to_path_buf(),
+        token_a,
+    ))
+    .await
+    .expect("start relay A");
+    let relay_a_addr = relay_a.addr();
+    let relay_a_url = format!("http://{relay_a_addr}");
+
+    let relay_b = start_server(RelayConfig::for_testing(
+        relay_b_dir.path().to_path_buf(),
+        token_b,
+    ))
+    .await
+    .expect("start relay B");
+    let relay_b_url = format!("http://{}", relay_b.addr());
+
+    // Seed Relay A with 4 items (seq 1..4) via peer_a.
+    let peer_a = TestDevice::new(
+        "peer-on-a",
+        DevicePlatform::Macos,
+        &relay_a_url,
+        Some(token_a),
+        true,
+        false,
+    );
+    peer_a.state.sync_manager().reconcile(false).await;
+    wait_until(Duration::from_secs(5), "peer_a connected", || {
+        peer_a.state.get_sync_status().state == SyncStateKind::Connected
+    })
+    .await;
+    let mut relay_a_ids = Vec::new();
+    for i in 1..=4 {
+        peer_a
+            .backend
+            .push_text(format!("Relay A item #{i}"), Vec::new(), None, None);
+        if let CaptureOutcome::Captured(item) = peer_a
+            .state
+            .poll_clipboard_once_and_sync()
+            .await
+            .expect("seed A")
+        {
+            relay_a_ids.push(item.id);
+        }
+    }
+    wait_until(Duration::from_secs(5), "relay A seeded to seq 4", || {
+        relay_a.server().latest_seq().unwrap_or(0) >= 4
+            && peer_a.state.get_sync_status().pending_count == 0
+    })
+    .await;
+
+    // Seed Relay B with 2 disjoint items (seq 1..2 < Relay A's seq 4!) via peer_b.
+    let peer_b = TestDevice::new(
+        "peer-on-b",
+        DevicePlatform::Macos,
+        &relay_b_url,
+        Some(token_b),
+        true,
+        false,
+    );
+    peer_b.state.sync_manager().reconcile(false).await;
+    wait_until(Duration::from_secs(5), "peer_b connected", || {
+        peer_b.state.get_sync_status().state == SyncStateKind::Connected
+    })
+    .await;
+    let mut relay_b_ids = Vec::new();
+    for i in 1..=2 {
+        peer_b
+            .backend
+            .push_text(format!("Relay B disjoint item #{i}"), Vec::new(), None, None);
+        if let CaptureOutcome::Captured(item) = peer_b
+            .state
+            .poll_clipboard_once_and_sync()
+            .await
+            .expect("seed B")
+        {
+            relay_b_ids.push(item.id);
+        }
+    }
+    wait_until(Duration::from_secs(5), "relay B seeded to seq 2", || {
+        relay_b.server().latest_seq().unwrap_or(0) >= 2
+            && peer_b.state.get_sync_status().pending_count == 0
+    })
+    .await;
+
+    // 1. Connect switcher device to Relay A -> catches up seq 1..4.
+    let switcher = TestDevice::new(
+        "win-switcher",
+        DevicePlatform::Windows,
+        &relay_a_url,
+        Some(token_a),
+        true,
+        false,
+    );
+    switcher.state.sync_manager().reconcile(false).await;
+    wait_until(Duration::from_secs(5), "switcher caught up Relay A", || {
+        switcher.state.get_sync_status().state == SyncStateKind::Connected
+            && switcher.state.get_sync_status().latest_seq >= 4
+            && relay_a_ids.iter().all(|id| {
+                switcher
+                    .state
+                    .clipboard()
+                    .get_item(id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+    })
+    .await;
+
+    // 2. Take Relay A offline and capture a pending text item bound to Relay A.
+    peer_a.state.shutdown_async().await;
+    relay_a.shutdown().await.expect("stop relay A");
+    wait_until(Duration::from_secs(5), "switcher detects Relay A offline", || {
+        switcher.state.get_sync_status().state == SyncStateKind::Reconnecting
+    })
+    .await;
+
+    switcher.backend.push_text(
+        "Pending secret strictly for Relay A",
+        Vec::new(),
+        Some("Notes".to_string()),
+        None,
+    );
+    let pending_a_item = match switcher
+        .state
+        .poll_clipboard_once_and_sync()
+        .await
+        .expect("capture pending item for A")
+    {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured, got {other:?}"),
+    };
+    assert_eq!(switcher.state.get_sync_status().pending_count, 1);
+
+    // 3. Switch switcher device to Relay B (new URL + token):
+    //    - Must start at cursor 0 on Relay B and catch up both disjoint items (seq 1..2).
+    //    - Must NOT send Relay A's pending item to Relay B.
+    let mut next_settings = switcher.state.get_settings().expect("get settings");
+    next_settings.relay_url = relay_b_url.clone();
+    switcher
+        .state
+        .update_settings_async(next_settings.clone())
+        .await
+        .expect("switch url to B");
+    switcher
+        .state
+        .save_sync_token_async(token_b)
+        .await
+        .expect("switch token to B");
+
+    wait_until(
+        Duration::from_secs(5),
+        "switcher connected to Relay B and caught up all disjoint items",
+        || {
+            switcher.state.get_sync_status().state == SyncStateKind::Connected
+                && switcher.state.get_sync_status().pending_count == 0
+                && relay_b_ids.iter().all(|id| {
+                    switcher
+                        .state
+                        .clipboard()
+                        .get_item(id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                })
+        },
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        relay_b.server().latest_seq().expect("relay B latest_seq"),
+        2,
+        "Relay B must NEVER receive pending items queued for Relay A"
+    );
+    assert!(
+        peer_b
+            .state
+            .clipboard()
+            .get_item(&pending_a_item.id)
+            .expect("peer_b get")
+            .is_none(),
+        "peer on Relay B must never see Relay A's pending clipboard item"
+    );
+
+    // 4. Bring Relay A back online and switch back to Relay A -> pending item flushes to Relay A!
+    let mut cfg_a_restart = RelayConfig::for_testing(relay_a_dir.path().to_path_buf(), token_a);
+    cfg_a_restart.bind_addr = relay_a_addr;
+    let relay_a_restarted = start_server(cfg_a_restart)
+        .await
+        .expect("restart relay A on original addr");
+
+    next_settings.relay_url = relay_a_url.clone();
+    switcher
+        .state
+        .update_settings_async(next_settings)
+        .await
+        .expect("switch url back to A");
+    switcher
+        .state
+        .save_sync_token_async(token_a)
+        .await
+        .expect("switch token back to A");
+
+    wait_until(
+        Duration::from_secs(5),
+        "switcher flushed original Relay A pending item back to Relay A",
+        || {
+            switcher.state.get_sync_status().state == SyncStateKind::Connected
+                && switcher.state.get_sync_status().pending_count == 0
+                && relay_a_restarted.server().latest_seq().unwrap_or(0) >= 5
+        },
+    )
+    .await;
+
+    switcher.state.shutdown_async().await;
+    peer_b.state.shutdown_async().await;
+    relay_a_restarted.shutdown().await.expect("shutdown relay A");
+    relay_b.shutdown().await.expect("shutdown relay B");
+}
+
+#[tokio::test]
+async fn sqlite_write_failure_prevents_cursor_advance_and_replays_insert_and_delete_after_restart()
+{
+    let relay_dir = tempfile::tempdir().expect("relay tempdir");
+    let token = "sqlite-fault-token-2026";
+    let relay = start_server(RelayConfig::for_testing(
+        relay_dir.path().to_path_buf(),
+        token,
+    ))
+    .await
+    .expect("start relay");
+    let relay_url = format!("http://{}", relay.addr());
+
+    let dev_a = TestDevice::new(
+        "mac-sender",
+        DevicePlatform::Macos,
+        &relay_url,
+        Some(token),
+        true,
+        false,
+    );
+    let dev_b_dir = tempfile::tempdir().expect("dev B persistent dir");
+    let dev_b = TestDevice::open_in_dir(
+        dev_b_dir.path(),
+        "win-receiver",
+        DevicePlatform::Windows,
+        &relay_url,
+        Some(token),
+        true,
+        false,
+    );
+
+    dev_a.state.sync_manager().reconcile(false).await;
+    dev_b.state.sync_manager().reconcile(false).await;
+    wait_until(Duration::from_secs(5), "both connected", || {
+        dev_a.state.get_sync_status().state == SyncStateKind::Connected
+            && dev_b.state.get_sync_status().state == SyncStateKind::Connected
+    })
+    .await;
+
+    // 1. Sync an initial item (seq=1) to B cleanly before injecting faults.
+    dev_a.backend.push_text("initial-to-be-deleted", Vec::new(), None, None);
+    let initial_item = match dev_a
+        .state
+        .poll_clipboard_once_and_sync()
+        .await
+        .expect("push initial")
+    {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured, got {other:?}"),
+    };
+    wait_until(Duration::from_secs(5), "B committed seq=1", || {
+        dev_b
+            .state
+            .clipboard()
+            .get_item(&initial_item.id)
+            .ok()
+            .flatten()
+            .is_some()
+            && dev_b.state.get_sync_status().latest_seq >= 1
+    })
+    .await;
+    let b_state_path = dev_b
+        .state
+        .sync_manager()
+        .resolved_relay_state_path()
+        .expect("resolved relay state path");
+
+    // 2. Inject REAL SQLite write failures on B's clipboard.db (blocking both INSERT and DELETE).
+    {
+        let conn = rusqlite::Connection::open(&dev_b.clipboard_db_path).expect("open B sqlite");
+        conn.execute_batch(
+            "CREATE TRIGGER inject_fail_insert BEFORE INSERT ON clipboard_items
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated sqlite insert disk full');
+             END;
+             CREATE TRIGGER inject_fail_delete BEFORE DELETE ON clipboard_items
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated sqlite delete disk full');
+             END;",
+        )
+        .expect("install fault triggers");
+    }
+
+    // 3. Device A pushes a new item (seq=2) and deletes the initial item (seq=3).
+    dev_a.backend.push_text("must-replay-insert", Vec::new(), None, None);
+    let new_item = match dev_a
+        .state
+        .poll_clipboard_once_and_sync()
+        .await
+        .expect("push new item")
+    {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured, got {other:?}"),
+    };
+    dev_a
+        .state
+        .delete_clip(&initial_item.id)
+        .expect("delete initial on A");
+    wait_until(Duration::from_secs(5), "relay reached seq 3", || {
+        relay.server().latest_seq().unwrap_or(0) >= 3
+            && dev_a.state.get_sync_status().pending_count == 0
+    })
+    .await;
+
+    // B must fail to apply seq=2, transition to Reconnecting, and keep persisted cursor == 1!
+    wait_until(
+        Duration::from_secs(5),
+        "B transitioned to Reconnecting on SQLite insert failure",
+        || dev_b.state.get_sync_status().state == SyncStateKind::Reconnecting,
+    )
+    .await;
+    assert_eq!(dev_b.state.get_sync_status().latest_seq, 1);
+    assert!(
+        dev_b
+            .state
+            .clipboard()
+            .get_item(&new_item.id)
+            .expect("get new")
+            .is_none()
+    );
+    assert!(
+        dev_b
+            .state
+            .clipboard()
+            .get_item(&initial_item.id)
+            .expect("get initial")
+            .is_some()
+    );
+
+    // Simulate process restart #1: shut down B, drop ONLY the INSERT trigger (DELETE still fails).
+    dev_b.state.shutdown_async().await;
+    drop(dev_b);
+    let persisted_after_insert_fail =
+        palex_sync::SyncStateStore::open(Some(b_state_path.clone())).expect("read state");
+    assert_eq!(persisted_after_insert_fail.last_seq(), 1);
+
+    {
+        let conn = rusqlite::Connection::open(dev_b_dir.path().join("clipboard").join("clipboard.db"))
+            .expect("open B sqlite");
+        conn.execute("DROP TRIGGER inject_fail_insert", [])
+            .expect("drop insert trigger");
+    }
+
+    let dev_b2 = TestDevice::open_in_dir(
+        dev_b_dir.path(),
+        "win-receiver",
+        DevicePlatform::Windows,
+        &relay_url,
+        Some(token),
+        true,
+        false,
+    );
+    dev_b2.state.sync_manager().reconcile(false).await;
+    wait_until(
+        Duration::from_secs(5),
+        "B2 replayed seq=2 insert then paused at seq=2 due to delete failure",
+        || {
+            dev_b2
+                .state
+                .clipboard()
+                .get_item(&new_item.id)
+                .ok()
+                .flatten()
+                .is_some()
+                && dev_b2.state.get_sync_status().state == SyncStateKind::Reconnecting
+        },
+    )
+    .await;
+    assert_eq!(dev_b2.state.get_sync_status().latest_seq, 2);
+    assert!(
+        dev_b2
+            .state
+            .clipboard()
+            .get_item(&initial_item.id)
+            .expect("initial still present")
+            .is_some()
+    );
+
+    // Simulate process restart #2: shut down B2, drop DELETE trigger, boot fresh B3.
+    dev_b2.state.shutdown_async().await;
+    drop(dev_b2);
+    let persisted_after_delete_fail =
+        palex_sync::SyncStateStore::open(Some(b_state_path.clone())).expect("read state");
+    assert_eq!(persisted_after_delete_fail.last_seq(), 2);
+
+    {
+        let conn = rusqlite::Connection::open(dev_b_dir.path().join("clipboard").join("clipboard.db"))
+            .expect("open B sqlite");
+        conn.execute("DROP TRIGGER inject_fail_delete", [])
+            .expect("drop delete trigger");
+    }
+
+    let dev_b3 = TestDevice::open_in_dir(
+        dev_b_dir.path(),
+        "win-receiver",
+        DevicePlatform::Windows,
+        &relay_url,
+        Some(token),
+        true,
+        false,
+    );
+    dev_b3.state.sync_manager().reconcile(false).await;
+    wait_until(
+        Duration::from_secs(5),
+        "B3 replayed seq=3 delete cleanly after restart",
+        || {
+            dev_b3.state.get_sync_status().state == SyncStateKind::Connected
+                && dev_b3.state.get_sync_status().latest_seq >= 3
+                && dev_b3
+                    .state
+                    .clipboard()
+                    .get_item(&initial_item.id)
+                    .ok()
+                    .flatten()
+                    .is_none()
+        },
+    )
+    .await;
+    assert!(
+        dev_b3
+            .state
+            .clipboard()
+            .get_item(&new_item.id)
+            .expect("new_item preserved")
+            .is_some()
+    );
+
+    dev_a.state.shutdown_async().await;
+    dev_b3.state.shutdown_async().await;
+    relay.shutdown().await.expect("shutdown relay");
+}
+
+#[tokio::test]
+async fn offline_image_copy_survives_restart_and_uploads_on_relay_recovery() {
+    let relay_dir = tempfile::tempdir().expect("relay tempdir");
+    let token = "offline-image-e2e-token-2026";
+
+    // Start relay briefly to acquire a guaranteed free local port, then shut it down so it is OFFLINE.
+    let probe_relay = start_server(RelayConfig::for_testing(
+        relay_dir.path().to_path_buf(),
+        token,
+    ))
+    .await
+    .expect("start probe relay");
+    let relay_addr = probe_relay.addr();
+    let relay_url = format!("http://{relay_addr}");
+    probe_relay
+        .shutdown()
+        .await
+        .expect("stop relay to simulate offline");
+
+    // 1. Start Device A while Relay is completely offline.
+    let dev_a_dir = tempfile::tempdir().expect("dev A persistent dir");
+    let dev_a = TestDevice::open_in_dir(
+        dev_a_dir.path(),
+        "win-offline-sender",
+        DevicePlatform::Windows,
+        &relay_url,
+        Some(token),
+        true,
+        false,
+    );
+    dev_a.state.sync_manager().reconcile(false).await;
+
+    // 2. Copy an image while Relay is offline: must durably enqueue without failing/dropping.
+    let png_bytes = encode_test_png(110, 70);
+    dev_a.backend.push_image(
+        png_bytes.clone(),
+        "image/png",
+        Vec::new(),
+        Some("SnippingTool".to_string()),
+        None,
+    );
+    let captured_img = match dev_a
+        .state
+        .poll_clipboard_once_and_sync()
+        .await
+        .expect("offline image capture and durable enqueue must succeed")
+    {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected image Captured, got {other:?}"),
+    };
+    assert_eq!(captured_img.kind, ClipKind::Image);
+    assert_eq!(dev_a.state.get_sync_status().pending_count, 1);
+
+    // 3. Simulate full application restart while Relay is still offline!
+    dev_a.state.shutdown_async().await;
+    drop(dev_a);
+
+    let dev_a_restarted = TestDevice::open_in_dir(
+        dev_a_dir.path(),
+        "win-offline-sender",
+        DevicePlatform::Windows,
+        &relay_url,
+        Some(token),
+        true,
+        false,
+    );
+    assert_eq!(
+        dev_a_restarted.state.get_sync_status().pending_count,
+        1,
+        "pending image task must survive process restart"
+    );
+    dev_a_restarted.state.sync_manager().reconcile(false).await;
+
+    // 4. Bring Relay back online on the original address and connect Device B.
+    let mut recovered_cfg = RelayConfig::for_testing(relay_dir.path().to_path_buf(), token);
+    recovered_cfg.bind_addr = relay_addr;
+    let recovered_relay = start_server(recovered_cfg)
+        .await
+        .expect("restart recovered relay");
+
+    wait_until(
+        Duration::from_secs(10),
+        "restarted Device A uploaded offline image blob and got Ack on Relay recovery",
+        || {
+            dev_a_restarted.state.get_sync_status().state == SyncStateKind::Connected
+                && dev_a_restarted.state.get_sync_status().pending_count == 0
+                && recovered_relay.server().latest_seq().unwrap_or(0) >= 1
+        },
+    )
+    .await;
+
+    // 5. Connect Device B -> receives image metadata AND lazily downloads the exact full PNG!
+    let dev_b = TestDevice::new(
+        "mac-receiver",
+        DevicePlatform::Macos,
+        &relay_url,
+        Some(token),
+        true,
+        false,
+    );
+    dev_b.state.sync_manager().reconcile(false).await;
+    wait_until(
+        Duration::from_secs(5),
+        "Device B received recovered offline image metadata",
+        || {
+            dev_b
+                .state
+                .clipboard()
+                .get_item(&captured_img.id)
+                .ok()
+                .flatten()
+                .is_some()
+        },
+    )
+    .await;
+
+    let exec = dev_b
+        .state
+        .execute_palette_item_async(
+            &format!("clip:{}", captured_img.id),
+            PaletteCategory::Clipboard,
+            ExecuteMode::Default,
+        )
+        .await
+        .expect("lazy fetch and copy recovered image on Device B");
+    assert_eq!(exec.response.action, "copied_clip");
+    assert_eq!(dev_b.backend.written_images().len(), 1);
+    assert_eq!(dev_b.backend.written_images()[0], png_bytes);
+
+    dev_a_restarted.state.shutdown_async().await;
+    dev_b.state.shutdown_async().await;
+    recovered_relay
+        .shutdown()
+        .await
+        .expect("shutdown recovered relay");
 }

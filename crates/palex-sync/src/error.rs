@@ -33,6 +33,8 @@ pub enum SyncError {
     Serialization(String),
     #[error("I/O error: {0}")]
     Io(String),
+    #[error("failed to apply remote sync event: {0}")]
+    Apply(String),
     #[error("sync client is shut down")]
     Shutdown,
 }

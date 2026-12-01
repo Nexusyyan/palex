@@ -282,8 +282,8 @@ impl DesktopState {
         let sync_state_path = settings_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.join("sync-state.json"))
-            .unwrap_or_else(|| PathBuf::from("sync-state.json"));
+            .map(|p| p.join("sync-states"))
+            .unwrap_or_else(|| PathBuf::from("sync-states"));
         Self::with_sync(
             launcher,
             clipboard,
