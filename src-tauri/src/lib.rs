@@ -177,14 +177,14 @@ pub fn run() {
             let _ = clipboard.seed_change_token();
 
             let token_store = create_desktop_token_store(&data_dir);
-            let sync_state_path = data_dir.join("sync-state.json");
+            let sync_state_dir = data_dir.join("sync-states");
             let plugins_dir = data_dir.join("plugins");
             let desktop_state = Arc::new(DesktopState::with_paths(
                 launcher,
                 Arc::clone(&clipboard),
                 loaded_settings.clone(),
                 settings_path,
-                sync_state_path,
+                sync_state_dir,
                 Some(cache_dir.clone()),
                 plugins_dir,
                 token_store,

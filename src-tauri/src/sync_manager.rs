@@ -12,8 +12,8 @@ use palex_plugin_api::{SearchPatchEvent, TaskStreamEvent};
 use palex_protocol::{ClipItem, ClipKind, DevicePlatform};
 use palex_sync::{
     DEFAULT_LAN_DISCOVERY_PORT, LanConfig, LanDiscoverySource, LanEvent, LanHandle, LanNode,
-    LanPeerInfo, LanStatus, LocalBlobProvider, RelayBlobClient, SyncClient, SyncConfig, SyncError,
-    SyncEvent, SyncHandle, SyncStateStore, SyncStatus, is_valid_sha256_hex,
+    LanPeerInfo, LanStatus, LocalBlobProvider, RelayBlobClient, RemoteEventApplier, SyncClient,
+    SyncConfig, SyncError, SyncEvent, SyncHandle, SyncStateStore, SyncStatus, is_valid_sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -280,12 +280,24 @@ impl SyncManager {
         sync_state_path: PathBuf,
         event_sink: Arc<RwLock<Arc<dyn DesktopEventSink>>>,
     ) -> Self {
-        let initial_mode = settings
+        let initial_settings = settings
             .read()
-            .map(|s| s.sync_mode)
-            .unwrap_or(SyncMode::Relay);
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let initial_mode = initial_settings.sync_mode;
+        let platform = clipboard
+            .platform()
+            .unwrap_or_else(|_| palex_clipboard::current_platform());
         let (initial_seq, initial_pending) = match initial_mode {
-            SyncMode::Relay => read_persisted_sync_counters(&sync_state_path),
+            SyncMode::Relay => {
+                let token = token_store.get_token().ok().flatten();
+                read_scoped_relay_counters(
+                    &sync_state_path,
+                    &initial_settings,
+                    token.as_deref(),
+                    platform,
+                )
+            }
             SyncMode::LanP2p => (0, 0),
         };
         let initial_status = SyncStatusDto {
@@ -314,6 +326,26 @@ impl SyncManager {
             lan_bind_addr_override: RwLock::new(None),
             lan_discovery_port_override: RwLock::new(None),
         }
+    }
+
+    /// Resolves the namespace-isolated Relay sync state file path for the currently
+    /// configured Relay URL, device identity, and saved Bearer token (if valid).
+    pub fn resolved_relay_state_path(&self) -> Option<PathBuf> {
+        let settings = self.settings.read().ok()?.clone();
+        let token = self.token_store.get_token().ok().flatten()?;
+        let platform = self
+            .clipboard
+            .platform()
+            .unwrap_or_else(|_| palex_clipboard::current_platform());
+        resolve_relay_state_path(&self.sync_state_path, &settings, Some(&token), platform)
+    }
+
+    fn read_relay_counters_for(&self, settings: &AppSettings, token: Option<&str>) -> (u64, usize) {
+        let platform = self
+            .clipboard
+            .platform()
+            .unwrap_or_else(|_| palex_clipboard::current_platform());
+        read_scoped_relay_counters(&self.sync_state_path, settings, token, platform)
     }
 
     /// Sets a per-instance bind address override for LAN P2P (useful in parallel isolated tests).
@@ -424,7 +456,10 @@ impl SyncManager {
         if !settings.sync_enabled {
             stop_transport(&mut session_guard, &self.active_handle, &self.generation).await;
             let (latest_seq, pending_count) = match settings.sync_mode {
-                SyncMode::Relay => read_persisted_sync_counters(&self.sync_state_path),
+                SyncMode::Relay => {
+                    let token = self.token_store.get_token().ok().flatten();
+                    self.read_relay_counters_for(&settings, token.as_deref())
+                }
                 SyncMode::LanP2p => (0, 0),
             };
             let dto = SyncStatusDto {
@@ -463,13 +498,12 @@ impl SyncManager {
         let relay_url = settings.relay_url.trim().to_string();
         if relay_url.is_empty() {
             stop_transport(session_guard, &self.active_handle, &self.generation).await;
-            let (latest_seq, pending_count) = read_persisted_sync_counters(&self.sync_state_path);
             let dto = SyncStatusDto {
                 mode: SyncMode::Relay,
                 state: SyncStateKind::Disabled,
-                latest_seq,
+                latest_seq: 0,
                 latency_ms: None,
-                pending_count,
+                pending_count: 0,
                 connected_peers: 0,
                 listen_port: None,
                 peers: Vec::new(),
@@ -483,14 +517,12 @@ impl SyncManager {
             Ok(Some(tok)) => tok,
             Ok(None) => {
                 stop_transport(session_guard, &self.active_handle, &self.generation).await;
-                let (latest_seq, pending_count) =
-                    read_persisted_sync_counters(&self.sync_state_path);
                 let dto = SyncStatusDto {
                     mode: SyncMode::Relay,
                     state: SyncStateKind::Disabled,
-                    latest_seq,
+                    latest_seq: 0,
                     latency_ms: None,
-                    pending_count,
+                    pending_count: 0,
                     connected_peers: 0,
                     listen_port: None,
                     peers: Vec::new(),
@@ -501,14 +533,12 @@ impl SyncManager {
             }
             Err(err) => {
                 stop_transport(session_guard, &self.active_handle, &self.generation).await;
-                let (latest_seq, pending_count) =
-                    read_persisted_sync_counters(&self.sync_state_path);
                 let dto = SyncStatusDto {
                     mode: SyncMode::Relay,
                     state: SyncStateKind::AuthError,
-                    latest_seq,
+                    latest_seq: 0,
                     latency_ms: None,
-                    pending_count,
+                    pending_count: 0,
                     connected_peers: 0,
                     listen_port: None,
                     peers: Vec::new(),
@@ -524,8 +554,68 @@ impl SyncManager {
             .platform()
             .unwrap_or_else(|_| palex_clipboard::current_platform());
         let device_id = settings.device_id.clone();
+
+        let mut config = SyncConfig::new(relay_url, token.clone(), device_id.clone(), platform);
+
+        if let Err(err) = config.validate() {
+            stop_transport(session_guard, &self.active_handle, &self.generation).await;
+            let dto = SyncStatusDto {
+                mode: SyncMode::Relay,
+                state: SyncStateKind::Disabled,
+                latest_seq: 0,
+                latency_ms: None,
+                pending_count: 0,
+                connected_peers: 0,
+                listen_port: None,
+                peers: Vec::new(),
+                message: Some(sanitize_message(&err.to_string(), Some(&token))),
+            };
+            self.set_and_emit_status(dto.clone());
+            return dto;
+        }
+
+        let normalized_url = match config.normalized_http_base() {
+            Ok(url) => url,
+            Err(err) => {
+                stop_transport(session_guard, &self.active_handle, &self.generation).await;
+                let dto = SyncStatusDto {
+                    mode: SyncMode::Relay,
+                    state: SyncStateKind::Disabled,
+                    latest_seq: 0,
+                    latency_ms: None,
+                    pending_count: 0,
+                    connected_peers: 0,
+                    listen_port: None,
+                    peers: Vec::new(),
+                    message: Some(sanitize_message(&err.to_string(), Some(&token))),
+                };
+                self.set_and_emit_status(dto.clone());
+                return dto;
+            }
+        };
+
+        let scoped_state_path = match config.scoped_state_path(&self.sync_state_path) {
+            Ok(path) => path,
+            Err(err) => {
+                stop_transport(session_guard, &self.active_handle, &self.generation).await;
+                let dto = SyncStatusDto {
+                    mode: SyncMode::Relay,
+                    state: SyncStateKind::Disabled,
+                    latest_seq: 0,
+                    latency_ms: None,
+                    pending_count: 0,
+                    connected_peers: 0,
+                    listen_port: None,
+                    peers: Vec::new(),
+                    message: Some(sanitize_message(&err.to_string(), Some(&token))),
+                };
+                self.set_and_emit_status(dto.clone());
+                return dto;
+            }
+        };
+
         let fingerprint = SessionFingerprint::Relay {
-            relay_url: relay_url.clone(),
+            relay_url: normalized_url,
             device_id: device_id.clone(),
             token_sha256: sha256_hex(token.as_bytes()),
             platform,
@@ -539,42 +629,31 @@ impl SyncManager {
             return self.status();
         }
 
-        let mut config = SyncConfig::new(relay_url, token.clone(), device_id.clone(), platform);
-        config.state_path = Some(self.sync_state_path.clone());
-
-        if let Err(err) = config.validate() {
-            stop_transport(session_guard, &self.active_handle, &self.generation).await;
-            let (latest_seq, pending_count) = read_persisted_sync_counters(&self.sync_state_path);
-            let dto = SyncStatusDto {
-                mode: SyncMode::Relay,
-                state: SyncStateKind::Disabled,
-                latest_seq,
-                latency_ms: None,
-                pending_count,
-                connected_peers: 0,
-                listen_port: None,
-                peers: Vec::new(),
-                message: Some(sanitize_message(&err.to_string(), Some(&token))),
-            };
-            self.set_and_emit_status(dto.clone());
-            return dto;
-        }
+        config.state_path = Some(scoped_state_path.clone());
 
         // Stop any active LAN or previous Relay transport cleanly before starting the new Relay session.
         stop_transport(session_guard, &self.active_handle, &self.generation).await;
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
 
+        let applier: Arc<dyn RemoteEventApplier> = Arc::new(ClipboardRemoteApplier {
+            local_device_id: device_id.clone(),
+            clipboard: Arc::clone(&self.clipboard),
+            settings: Arc::clone(&self.settings),
+            sink: Arc::clone(&self.event_sink),
+            generation: Arc::clone(&self.generation),
+            expected_gen: next_gen,
+        });
+
         let rt_handle = self.runtime.handle();
         let start_res = {
             let _guard = rt_handle.enter();
-            SyncClient::start(config)
+            SyncClient::start_with_applier(config, applier)
         };
 
         let (handle, mut event_rx) = match start_res {
             Ok(pair) => pair,
             Err(err) => {
-                let (latest_seq, pending_count) =
-                    read_persisted_sync_counters(&self.sync_state_path);
+                let (latest_seq, pending_count) = read_persisted_sync_counters(&scoped_state_path);
                 let dto = SyncStatusDto {
                     mode: SyncMode::Relay,
                     state: SyncStateKind::Disabled,
@@ -600,12 +679,9 @@ impl SyncManager {
         self.set_and_emit_status(initial_dto.clone());
 
         let pump_handle = handle.clone();
-        let pump_clipboard = Arc::clone(&self.clipboard);
-        let pump_settings = Arc::clone(&self.settings);
         let pump_sink = Arc::clone(&self.event_sink);
         let pump_status = Arc::clone(&self.status);
         let pump_gen = Arc::clone(&self.generation);
-        let local_device_id = device_id;
 
         let event_task = rt_handle.spawn(async move {
             while let Some(event) = event_rx.recv().await {
@@ -614,18 +690,9 @@ impl SyncManager {
                 }
 
                 match event {
-                    SyncEvent::RemoteItemReceived(item) => {
-                        handle_remote_item_received(
-                            item,
-                            &local_device_id,
-                            &pump_clipboard,
-                            &pump_settings,
-                            &pump_sink,
-                        );
-                    }
-                    SyncEvent::RemoteItemDeleted { id, .. } => {
-                        handle_remote_item_deleted(&id, &pump_clipboard, &pump_sink);
-                    }
+                    // Remote inserts and deletes are already durably committed to SQLite and
+                    // emitted to the UI by `ClipboardRemoteApplier` BEFORE the cursor advances.
+                    SyncEvent::RemoteItemReceived(_) | SyncEvent::RemoteItemDeleted { .. } => {}
                     SyncEvent::StatusChanged(next_status) => {
                         if pump_gen.load(Ordering::Acquire) == next_gen {
                             let dto = map_relay_status(
@@ -969,22 +1036,28 @@ impl SyncManager {
                     let Some(blob_path) = item.blob_path.as_deref() else {
                         return Err(format!("local image item {} is missing blob_path", item.id));
                     };
-                    let bytes = self
-                        .clipboard
-                        .blob_store()
-                        .read_blob(Path::new(blob_path))
-                        .map_err(|err| format!("failed to read local image blob: {err}"))?;
+                    let blob_path = PathBuf::from(blob_path);
+                    if !blob_path.is_file() {
+                        return Err(format!(
+                            "local image blob for item {} does not exist on disk",
+                            item.id
+                        ));
+                    }
+                    // Durably persist the pending upload task BEFORE attempting network upload so
+                    // offline copies survive restarts and upload -> push -> ack in order on reconnect.
                     handle
-                        .upload_blob(&item.sha256, &bytes, &item.mime)
-                        .await
+                        .push_item_with_blob(protocol_item, blob_path)
                         .map_err(|err| {
-                            sanitize_message(&format!("failed to upload image blob: {err}"), None)
+                            sanitize_message(
+                                &format!("failed to enqueue pending image sync push: {err}"),
+                                None,
+                            )
                         })?;
+                } else {
+                    handle.push_item(protocol_item).map_err(|err| {
+                        sanitize_message(&format!("failed to enqueue sync push: {err}"), None)
+                    })?;
                 }
-
-                handle.push_item(protocol_item).map_err(|err| {
-                    sanitize_message(&format!("failed to enqueue sync push: {err}"), None)
-                })?;
 
                 let dto = map_relay_status(
                     &handle.status(),
@@ -1230,13 +1303,17 @@ impl SyncManager {
     pub async fn shutdown_async(&self) {
         let mut session_guard = self.session_lock.lock().await;
         stop_transport(&mut session_guard, &self.active_handle, &self.generation).await;
-        let mode = self
+        let settings = self
             .settings
             .read()
-            .map(|s| s.sync_mode)
-            .unwrap_or(SyncMode::Relay);
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let mode = settings.sync_mode;
         let (latest_seq, pending_count) = match mode {
-            SyncMode::Relay => read_persisted_sync_counters(&self.sync_state_path),
+            SyncMode::Relay => {
+                let token = self.token_store.get_token().ok().flatten();
+                self.read_relay_counters_for(&settings, token.as_deref())
+            }
             SyncMode::LanP2p => (0, 0),
         };
         let dto = SyncStatusDto {
@@ -1346,6 +1423,89 @@ fn handle_remote_item_deleted(
             eprintln!("[palex] warning: failed to apply remote delete tombstone: {err}");
         }
     }
+}
+
+struct ClipboardRemoteApplier {
+    local_device_id: String,
+    clipboard: Arc<ClipboardService>,
+    settings: Arc<RwLock<AppSettings>>,
+    sink: Arc<RwLock<Arc<dyn DesktopEventSink>>>,
+    generation: Arc<AtomicU64>,
+    expected_gen: u64,
+}
+
+impl RemoteEventApplier for ClipboardRemoteApplier {
+    fn apply_remote_item(&self, item: &ClipItem) -> Result<(), String> {
+        if self.generation.load(Ordering::Acquire) != self.expected_gen {
+            return Err("sync session superseded".to_string());
+        }
+        if item.origin_device_id == self.local_device_id {
+            return Ok(());
+        }
+        self.clipboard
+            .upsert_remote_item(item)
+            .map_err(|err| format!("failed to persist remote clip item: {err}"))?;
+
+        let auto_copy = self
+            .settings
+            .read()
+            .map(|s| s.auto_copy_remote_text)
+            .unwrap_or(false);
+        if auto_copy
+            && item.kind == ClipKind::Text
+            && let Some(text) = item.inline_text.as_deref()
+            && !text.is_empty()
+        {
+            // Arms EchoGuard inside ClipboardService so local watcher never echoes back.
+            if let Err(err) = self.clipboard.copy_plain_text(text, true) {
+                eprintln!("[palex] warning: auto-copy remote text failed: {err}");
+            }
+        }
+        emit_clipboard(&self.sink);
+        Ok(())
+    }
+
+    fn apply_remote_delete(&self, id: &str, _seq: u64) -> Result<(), String> {
+        if self.generation.load(Ordering::Acquire) != self.expected_gen {
+            return Err("sync session superseded".to_string());
+        }
+        self.clipboard
+            .delete_item(id)
+            .map_err(|err| format!("failed to apply remote delete tombstone: {err}"))?;
+        emit_clipboard(&self.sink);
+        Ok(())
+    }
+}
+
+fn resolve_relay_state_path(
+    sync_state_base: &Path,
+    settings: &AppSettings,
+    token: Option<&str>,
+    platform: DevicePlatform,
+) -> Option<PathBuf> {
+    let relay_url = settings.relay_url.trim();
+    if relay_url.is_empty() {
+        return None;
+    }
+    let token = token?.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let cfg = SyncConfig::new(relay_url, token, settings.device_id.clone(), platform);
+    cfg.scoped_state_path(sync_state_base).ok()
+}
+
+fn read_scoped_relay_counters(
+    sync_state_base: &Path,
+    settings: &AppSettings,
+    token: Option<&str>,
+    platform: DevicePlatform,
+) -> (u64, usize) {
+    let Some(scoped_path) = resolve_relay_state_path(sync_state_base, settings, token, platform)
+    else {
+        return (0, 0);
+    };
+    read_persisted_sync_counters(&scoped_path)
 }
 
 fn read_persisted_sync_counters(sync_state_path: &Path) -> (u64, usize) {

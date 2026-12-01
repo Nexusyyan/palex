@@ -2796,6 +2796,7 @@ dependencies = [
  "palex-sync",
  "palex-tools",
  "reqwest 0.12.28",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",

@@ -48,4 +48,5 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 palex-relay = { path = "../crates/palex-relay" }
+rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"

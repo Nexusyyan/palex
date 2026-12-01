@@ -1,7 +1,7 @@
 //! Configuration, URL normalization, digest validation, and TLS initialization.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
 
 use http::HeaderValue;
@@ -190,6 +190,32 @@ impl SyncConfig {
         Ok(format!("{}/v1/blobs/{sha256}", self.normalized_http_base()?))
     }
 
+    /// Computes a deterministic 64-char hex namespace digest isolating persisted sync state
+    /// (cursor + outbound queue) by normalized Relay URL and sync identity (`device_id`,
+    /// `platform`, and SHA-256 of the Bearer token). Raw tokens are never exposed.
+    pub fn sync_namespace(&self) -> Result<String, SyncError> {
+        self.validate()?;
+        let normalized_base = self.normalized_http_base()?;
+        let token_hash = sha256_hex(self.token.as_bytes());
+        let platform = match self.platform {
+            DevicePlatform::Macos => "macos",
+            DevicePlatform::Windows => "windows",
+            DevicePlatform::Ios => "ios",
+            DevicePlatform::Linux => "linux",
+        };
+        let material = format!(
+            "palex-relay-ns-v1\0{normalized_base}\0{}\0{platform}\0{token_hash}",
+            self.device_id.trim()
+        );
+        Ok(sha256_hex(material.as_bytes()))
+    }
+
+    /// Derives a deterministic isolated state file path for this Relay target and identity.
+    pub fn scoped_state_path(&self, base_path: &Path) -> Result<PathBuf, SyncError> {
+        let namespace = self.sync_namespace()?;
+        Ok(derive_scoped_state_path(base_path, &namespace))
+    }
+
     /// Builds a sensitive `Authorization: Bearer <token>` header without leaking the token on error.
     pub(crate) fn authorization_header_value(&self) -> Result<HeaderValue, SyncError> {
         if self.token.is_empty() {
@@ -278,6 +304,33 @@ pub fn validate_sha256_hex(digest: &str) -> Result<(), SyncError> {
         Err(SyncError::InvalidDigest(
             "expected 64 lowercase hexadecimal characters".to_string(),
         ))
+    }
+}
+
+/// Derives a deterministic file path isolated to `namespace` from a base file or directory path.
+///
+/// - If `base_path` ends with `.json`, returns `<parent>/<stem>.<ns32>.json`.
+/// - Otherwise treats `base_path` as a directory and returns `<base_path>/relay-<ns32>.json`.
+pub fn derive_scoped_state_path(base_path: &Path, namespace: &str) -> PathBuf {
+    let digest = if is_valid_sha256_hex(namespace) {
+        namespace.to_string()
+    } else {
+        sha256_hex(namespace.as_bytes())
+    };
+    let short_ns = &digest[..32];
+    let is_json_file = base_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    if is_json_file {
+        let stem = base_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("sync-state");
+        base_path.with_file_name(format!("{stem}.{short_ns}.json"))
+    } else {
+        base_path.join(format!("relay-{short_ns}.json"))
     }
 }
 
@@ -417,5 +470,71 @@ mod tests {
         assert!(!is_valid_sha256_hex(&digest.to_uppercase()));
         assert!(!is_valid_sha256_hex("deadbeef"));
         assert!(!is_valid_sha256_hex(&format!("../{}", &digest[3..])));
+    }
+
+    #[test]
+    fn sync_namespace_normalizes_urls_and_isolates_server_and_identity() {
+        let secret_a = "super-secret-token-alpha";
+        let secret_b = "super-secret-token-beta";
+
+        let base_a1 = SyncConfig::new(
+            "http://127.0.0.1:8787/",
+            secret_a,
+            "dev-1",
+            DevicePlatform::Windows,
+        );
+        let base_a2 = SyncConfig::new(
+            "ws://127.0.0.1:8787/v1/ws",
+            secret_a,
+            "dev-1",
+            DevicePlatform::Windows,
+        );
+        let different_server = SyncConfig::new(
+            "http://127.0.0.1:8788",
+            secret_a,
+            "dev-1",
+            DevicePlatform::Windows,
+        );
+        let different_device = SyncConfig::new(
+            "http://127.0.0.1:8787",
+            secret_a,
+            "dev-2",
+            DevicePlatform::Windows,
+        );
+        let different_token = SyncConfig::new(
+            "http://127.0.0.1:8787",
+            secret_b,
+            "dev-1",
+            DevicePlatform::Windows,
+        );
+
+        let ns_a1 = base_a1.sync_namespace().expect("ns a1");
+        let ns_a2 = base_a2.sync_namespace().expect("ns a2");
+        let ns_srv = different_server.sync_namespace().expect("ns srv");
+        let ns_dev = different_device.sync_namespace().expect("ns dev");
+        let ns_tok = different_token.sync_namespace().expect("ns tok");
+
+        assert_eq!(ns_a1, ns_a2);
+        assert_ne!(ns_a1, ns_srv);
+        assert_ne!(ns_a1, ns_dev);
+        assert_ne!(ns_a1, ns_tok);
+        assert!(!ns_a1.contains(secret_a));
+
+        let json_base = PathBuf::from("data/sync-state.json");
+        let scoped_json_a = base_a1.scoped_state_path(&json_base).expect("scoped json a");
+        let scoped_json_b = different_server
+            .scoped_state_path(&json_base)
+            .expect("scoped json b");
+        assert_ne!(scoped_json_a, scoped_json_b);
+        assert!(scoped_json_a.to_string_lossy().ends_with(".json"));
+        assert!(!scoped_json_a.to_string_lossy().contains(secret_a));
+
+        let dir_base = PathBuf::from("data/sync-states");
+        let scoped_dir_a = base_a1.scoped_state_path(&dir_base).expect("scoped dir a");
+        let scoped_dir_b = different_server
+            .scoped_state_path(&dir_base)
+            .expect("scoped dir b");
+        assert_ne!(scoped_dir_a, scoped_dir_b);
+        assert_eq!(scoped_dir_a.parent(), Some(dir_base.as_path()));
     }
 }

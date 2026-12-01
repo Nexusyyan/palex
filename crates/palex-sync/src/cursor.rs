@@ -3,12 +3,13 @@
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use palex_protocol::ClipItem;
 use serde::{Deserialize, Serialize};
 
+use crate::config::derive_scoped_state_path;
 use crate::error::SyncError;
 
 /// Default maximum number of pending outbound operations retained in the offline queue.
@@ -21,7 +22,13 @@ static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PendingOp {
     Push(ClipItem),
-    Delete { id: String },
+    PushWithBlob {
+        item: ClipItem,
+        blob_path: PathBuf,
+    },
+    Delete {
+        id: String,
+    },
 }
 
 impl PendingOp {
@@ -29,6 +36,7 @@ impl PendingOp {
     pub fn item_id(&self) -> &str {
         match self {
             PendingOp::Push(item) => &item.id,
+            PendingOp::PushWithBlob { item, .. } => &item.id,
             PendingOp::Delete { id } => id,
         }
     }
@@ -37,6 +45,8 @@ impl PendingOp {
 /// On-disk JSON representation of the sync cursor and offline outbound queue.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedSyncState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     #[serde(default)]
     pub last_seq: u64,
     #[serde(default)]
@@ -62,25 +72,95 @@ impl SyncStateStore {
         path: Option<PathBuf>,
         max_pending_ops: usize,
     ) -> Result<Self, SyncError> {
+        Self::open_internal(path, None, max_pending_ops)
+    }
+
+    /// Opens or creates a state store isolated to `namespace`.
+    ///
+    /// If `path` already holds persisted state belonging to a different namespace,
+    /// the existing file is left untouched and this store isolates itself to a
+    /// namespace-derived sibling file so cursors and pending queues never cross destinations.
+    pub fn open_scoped(
+        path: Option<PathBuf>,
+        namespace: impl Into<String>,
+        max_pending_ops: usize,
+    ) -> Result<Self, SyncError> {
+        let ns = namespace.into();
+        if ns.trim().is_empty() {
+            return Err(SyncError::InvalidConfig(
+                "sync state namespace must not be empty".to_string(),
+            ));
+        }
+        Self::open_internal(path, Some(ns), max_pending_ops)
+    }
+
+    fn open_internal(
+        path: Option<PathBuf>,
+        expected_namespace: Option<String>,
+        max_pending_ops: usize,
+    ) -> Result<Self, SyncError> {
         if max_pending_ops == 0 {
             return Err(SyncError::InvalidConfig(
                 "max_pending_ops must be greater than zero".to_string(),
             ));
         }
 
-        let mut state = match &path {
-            Some(file_path) if file_path.exists() => {
-                let bytes = fs::read(file_path)
-                    .map_err(|err| SyncError::Io(format!("failed to read sync state: {err}")))?;
-                if bytes.is_empty() {
-                    PersistedSyncState::default()
+        let (resolved_path, mut state) = match (path, expected_namespace) {
+            (Some(file_path), Some(ns)) => {
+                if file_path.exists() {
+                    let loaded = read_state_file(&file_path)?;
+                    match loaded.namespace.as_deref() {
+                        Some(existing_ns) if existing_ns != ns => {
+                            let isolated_path = derive_scoped_state_path(&file_path, &ns);
+                            let mut isolated_state = if isolated_path.exists() {
+                                let candidate = read_state_file(&isolated_path)?;
+                                if candidate
+                                    .namespace
+                                    .as_deref()
+                                    .is_some_and(|candidate_ns| candidate_ns != ns)
+                                {
+                                    PersistedSyncState::default()
+                                } else {
+                                    candidate
+                                }
+                            } else {
+                                PersistedSyncState::default()
+                            };
+                            isolated_state.namespace = Some(ns);
+                            (Some(isolated_path), isolated_state)
+                        }
+                        _ => {
+                            let mut adopted = loaded;
+                            adopted.namespace = Some(ns);
+                            (Some(file_path), adopted)
+                        }
+                    }
                 } else {
-                    serde_json::from_slice::<PersistedSyncState>(&bytes).map_err(|err| {
-                        SyncError::Serialization(format!("failed to parse sync state JSON: {err}"))
-                    })?
+                    (
+                        Some(file_path),
+                        PersistedSyncState {
+                            namespace: Some(ns),
+                            ..PersistedSyncState::default()
+                        },
+                    )
                 }
             }
-            _ => PersistedSyncState::default(),
+            (Some(file_path), None) => {
+                let loaded = if file_path.exists() {
+                    read_state_file(&file_path)?
+                } else {
+                    PersistedSyncState::default()
+                };
+                (Some(file_path), loaded)
+            }
+            (None, Some(ns)) => (
+                None,
+                PersistedSyncState {
+                    namespace: Some(ns),
+                    ..PersistedSyncState::default()
+                },
+            ),
+            (None, None) => (None, PersistedSyncState::default()),
         };
 
         while state.pending_ops.len() > max_pending_ops {
@@ -88,10 +168,20 @@ impl SyncStateStore {
         }
 
         Ok(Self {
-            path,
+            path: resolved_path,
             state,
             max_pending_ops,
         })
+    }
+
+    /// Returns the bound sync namespace digest, if scoped.
+    pub fn namespace(&self) -> Option<&str> {
+        self.state.namespace.as_deref()
+    }
+
+    /// Returns the resolved on-disk state file path, if persistence is enabled.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Returns the last monotonically persisted relay sequence number.
@@ -125,6 +215,15 @@ impl SyncStateStore {
     /// Enqueues a `Push` operation for `item`.
     pub fn enqueue_push(&mut self, item: ClipItem) -> Result<(), SyncError> {
         self.enqueue(PendingOp::Push(item))
+    }
+
+    /// Enqueues a durable media upload + metadata push operation for `item` and `blob_path`.
+    pub fn enqueue_push_with_blob(
+        &mut self,
+        item: ClipItem,
+        blob_path: PathBuf,
+    ) -> Result<(), SyncError> {
+        self.enqueue(PendingOp::PushWithBlob { item, blob_path })
     }
 
     /// Enqueues a `Delete` operation for `id`.
@@ -277,6 +376,17 @@ impl SyncStateStore {
     }
 }
 
+fn read_state_file(file_path: &Path) -> Result<PersistedSyncState, SyncError> {
+    let bytes = fs::read(file_path)
+        .map_err(|err| SyncError::Io(format!("failed to read sync state: {err}")))?;
+    if bytes.is_empty() {
+        Ok(PersistedSyncState::default())
+    } else {
+        serde_json::from_slice::<PersistedSyncState>(&bytes)
+            .map_err(|err| SyncError::Serialization(format!("failed to parse sync state JSON: {err}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use palex_protocol::{ClipKind, DevicePlatform};
@@ -376,6 +486,101 @@ mod tests {
         assert_eq!(
             store.pending_ops(),
             vec![PendingOp::Delete { id: "x".to_string() }]
+        );
+    }
+
+    #[test]
+    fn open_scoped_isolates_mismatched_namespace_without_touching_original_file() {
+        let dir = tempdir().expect("tempdir");
+        let shared_path = dir.path().join("sync-state.json");
+        let ns_a = "1".repeat(64);
+        let ns_b = "2".repeat(64);
+
+        {
+            let mut store_a = SyncStateStore::open_scoped(
+                Some(shared_path.clone()),
+                ns_a.clone(),
+                DEFAULT_MAX_PENDING_OPS,
+            )
+            .expect("open A");
+            store_a.advance_seq(42).expect("advance A");
+            store_a
+                .enqueue_push(sample_item("only-a", "bound to relay A"))
+                .expect("enqueue A");
+        }
+
+        // Opening the same base path for namespace B must isolate into a separate state file
+        // starting at seq 0 with an empty queue, without touching namespace A's file.
+        {
+            let mut store_b = SyncStateStore::open_scoped(
+                Some(shared_path.clone()),
+                ns_b.clone(),
+                DEFAULT_MAX_PENDING_OPS,
+            )
+            .expect("open B");
+            assert_eq!(store_b.last_seq(), 0);
+            assert!(store_b.is_empty());
+            assert_ne!(store_b.path(), Some(shared_path.as_path()));
+            store_b.advance_seq(3).expect("advance B");
+        }
+
+        // Reopening namespace A still preserves its cursor and pending item intact.
+        let reopened_a = SyncStateStore::open_scoped(
+            Some(shared_path.clone()),
+            ns_a,
+            DEFAULT_MAX_PENDING_OPS,
+        )
+        .expect("reopen A");
+        assert_eq!(reopened_a.last_seq(), 42);
+        assert_eq!(reopened_a.pending_len(), 1);
+        assert_eq!(reopened_a.pending_ops()[0].item_id(), "only-a");
+
+        // Reopening namespace B via the same base path reloads B's isolated cursor.
+        let reopened_b =
+            SyncStateStore::open_scoped(Some(shared_path), ns_b, DEFAULT_MAX_PENDING_OPS)
+                .expect("reopen B");
+        assert_eq!(reopened_b.last_seq(), 3);
+        assert!(reopened_b.is_empty());
+    }
+
+    #[test]
+    fn persists_push_with_blob_and_supersedes_with_delete() {
+        let dir = tempdir().expect("tempdir");
+        let state_path = dir.path().join("media-state.json");
+        let blob_path = dir.path().join("blobs").join("deadbeef.png");
+
+        let mut img_item = sample_item("img-1", "");
+        img_item.kind = ClipKind::Image;
+        img_item.mime = "image/png".to_string();
+        img_item.inline_text = None;
+        img_item.blob_sha256 = Some(img_item.sha256.clone());
+
+        {
+            let mut store = SyncStateStore::open(Some(state_path.clone())).expect("open");
+            store
+                .enqueue_push_with_blob(img_item.clone(), blob_path.clone())
+                .expect("enqueue push_with_blob");
+            assert_eq!(store.pending_len(), 1);
+        }
+
+        let mut reopened = SyncStateStore::open(Some(state_path.clone())).expect("reopen");
+        assert_eq!(
+            reopened.pending_ops(),
+            vec![PendingOp::PushWithBlob {
+                item: img_item,
+                blob_path,
+            }]
+        );
+
+        // Local delete while still offline supersedes pending blob upload cleanly.
+        reopened
+            .enqueue_delete("img-1".to_string())
+            .expect("supersede with delete");
+        assert_eq!(
+            reopened.pending_ops(),
+            vec![PendingOp::Delete {
+                id: "img-1".to_string(),
+            }]
         );
     }
 }

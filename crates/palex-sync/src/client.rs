@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,7 +21,7 @@ use tokio_tungstenite::tungstenite::protocol::Message;
 
 use crate::blob_client::{ConnectionTestReport, RelayBlobClient, UploadResult};
 use crate::config::{SyncConfig, ensure_rustls_crypto_provider};
-use crate::cursor::{PendingOp, SyncStateStore};
+use crate::cursor::{DEFAULT_MAX_PENDING_OPS, PendingOp, SyncStateStore};
 use crate::error::{SyncError, extract_error_message, sanitize_error_text};
 
 const MAX_PONG_TIMEOUT_SECS: u64 = 15;
@@ -54,6 +55,18 @@ pub enum SyncEvent {
     RemoteItemDeleted { id: String, seq: u64 },
     AckReceived { id: String, seq: u64 },
     CursorAdvanced(u64),
+}
+
+/// Durable local event applier invoked before advancing the persisted `last_seq` sync cursor.
+///
+/// Returning `Err` prevents `last_seq` from advancing past the failing event so the relay
+/// will replay the event cleanly after reconnect or process restart.
+pub trait RemoteEventApplier: Send + Sync + 'static {
+    /// Persists a replicated remote clipboard item to durable local storage.
+    fn apply_remote_item(&self, item: &ClipItem) -> Result<(), String>;
+
+    /// Applies a replicated remote tombstone deletion to durable local storage.
+    fn apply_remote_delete(&self, id: &str, seq: u64) -> Result<(), String>;
 }
 
 enum ClientCommand {
@@ -124,6 +137,37 @@ impl SyncHandle {
         {
             let mut guard = lock_store(&self.store)?;
             guard.enqueue_push(item)?;
+        }
+        let _ = self.cmd_tx.send(ClientCommand::Flush);
+        Ok(())
+    }
+
+    /// Validates and durably enqueues a local media item together with its on-disk blob path.
+    ///
+    /// Persists the pending task BEFORE any network I/O; when connected (or after reconnect/restart),
+    /// the worker uploads the blob first, sends metadata, and removes the task only after relay `Ack`.
+    pub fn push_item_with_blob(
+        &self,
+        item: ClipItem,
+        blob_path: PathBuf,
+    ) -> Result<(), SyncError> {
+        if self.shutdown_guard.is_shutting_down() {
+            return Err(SyncError::Shutdown);
+        }
+        if item.id.trim().is_empty() {
+            return Err(SyncError::InvalidConfig(
+                "push item id must not be empty".to_string(),
+            ));
+        }
+        if blob_path.as_os_str().is_empty() {
+            return Err(SyncError::InvalidConfig(
+                "blob_path must not be empty".to_string(),
+            ));
+        }
+        item.validate()?;
+        {
+            let mut guard = lock_store(&self.store)?;
+            guard.enqueue_push_with_blob(item, blob_path)?;
         }
         let _ = self.cmd_tx.send(ClientCommand::Flush);
         Ok(())
@@ -210,6 +254,22 @@ impl SyncClient {
     pub fn start(
         config: SyncConfig,
     ) -> Result<(SyncHandle, mpsc::UnboundedReceiver<SyncEvent>), SyncError> {
+        Self::start_inner(config, None)
+    }
+
+    /// Starts the background WS worker with a durable [`RemoteEventApplier`] that must succeed
+    /// before the client advances and persists `last_seq` for remote inserts and deletes.
+    pub fn start_with_applier(
+        config: SyncConfig,
+        applier: Arc<dyn RemoteEventApplier>,
+    ) -> Result<(SyncHandle, mpsc::UnboundedReceiver<SyncEvent>), SyncError> {
+        Self::start_inner(config, Some(applier))
+    }
+
+    fn start_inner(
+        config: SyncConfig,
+        applier: Option<Arc<dyn RemoteEventApplier>>,
+    ) -> Result<(SyncHandle, mpsc::UnboundedReceiver<SyncEvent>), SyncError> {
         ensure_rustls_crypto_provider();
         config.validate()?;
 
@@ -220,7 +280,12 @@ impl SyncClient {
         })?;
 
         let blob_client = RelayBlobClient::new(&config)?;
-        let store = SyncStateStore::open(config.state_path.clone())?;
+        let namespace = config.sync_namespace()?;
+        let store = SyncStateStore::open_scoped(
+            config.state_path.clone(),
+            namespace,
+            DEFAULT_MAX_PENDING_OPS,
+        )?;
         let initial_seq = store.last_seq();
         let store = Arc::new(Mutex::new(store));
         let last_seq = Arc::new(AtomicU64::new(initial_seq));
@@ -234,6 +299,8 @@ impl SyncClient {
         let worker = SyncWorker {
             config,
             store: Arc::clone(&store),
+            blob_client: blob_client.clone(),
+            applier,
             last_seq: Arc::clone(&last_seq),
             event_tx,
             status_tx,
@@ -315,9 +382,17 @@ enum SessionOutcome {
     Reconnect { message: String, reset_backoff: bool },
 }
 
+enum FlushFailure {
+    Shutdown,
+    AuthError(String),
+    Reconnect { message: String, reset_backoff: bool },
+}
+
 struct SyncWorker {
     config: SyncConfig,
     store: Arc<Mutex<SyncStateStore>>,
+    blob_client: RelayBlobClient,
+    applier: Option<Arc<dyn RemoteEventApplier>>,
     last_seq: Arc<AtomicU64>,
     event_tx: mpsc::UnboundedSender<SyncEvent>,
     status_tx: watch::Sender<SyncStatus>,
@@ -528,12 +603,12 @@ impl SyncWorker {
             }
         };
 
-        // 3. Apply SyncBatch items & advance cursor monotonically.
-        if let Err(err) = self.apply_sync_batch(batch_items, batch_latest_seq) {
+        // 3. Apply SyncBatch items durably & advance cursor monotonically only after commit.
+        if let Err(err) = self.apply_sync_batch(batch_items, batch_latest_seq).await {
             close_ws_gracefully(&mut ws_stream).await;
             return SessionOutcome::Reconnect {
-                message: format!("failed to persist SyncBatch state: {err}"),
-                reset_backoff: true,
+                message: format!("failed to apply SyncBatch state: {err}"),
+                reset_backoff: false,
             };
         }
 
@@ -543,12 +618,28 @@ impl SyncWorker {
             latency_ms,
         });
 
-        // 4. Flush pending offline outbound operations in FIFO order.
+        // 4. Flush pending offline outbound operations in FIFO order (uploading blobs before PushItem).
         let mut in_flight: HashMap<String, PendingOp> = HashMap::new();
-        if let Err(err) = self.flush_pending(&mut ws_stream, &mut in_flight).await {
-            return SessionOutcome::Reconnect {
-                message: format!("failed to flush offline queue: {err}"),
-                reset_backoff: true,
+        if let Err(failure) = self.flush_pending(&mut ws_stream, &mut in_flight).await {
+            return match failure {
+                FlushFailure::Shutdown => {
+                    close_ws_gracefully(&mut ws_stream).await;
+                    SessionOutcome::Shutdown
+                }
+                FlushFailure::AuthError(message) => {
+                    close_ws_gracefully(&mut ws_stream).await;
+                    SessionOutcome::AuthError(message)
+                }
+                FlushFailure::Reconnect {
+                    message,
+                    reset_backoff,
+                } => {
+                    close_ws_gracefully(&mut ws_stream).await;
+                    SessionOutcome::Reconnect {
+                        message,
+                        reset_backoff,
+                    }
+                }
             };
         }
 
@@ -577,10 +668,26 @@ impl SyncWorker {
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         Some(ClientCommand::Flush) => {
-                            if let Err(err) = self.flush_pending(&mut ws_stream, &mut in_flight).await {
-                                return SessionOutcome::Reconnect {
-                                    message: format!("failed to send outbound frame: {err}"),
-                                    reset_backoff: true,
+                            if let Err(failure) = self.flush_pending(&mut ws_stream, &mut in_flight).await {
+                                return match failure {
+                                    FlushFailure::Shutdown => {
+                                        close_ws_gracefully(&mut ws_stream).await;
+                                        SessionOutcome::Shutdown
+                                    }
+                                    FlushFailure::AuthError(message) => {
+                                        close_ws_gracefully(&mut ws_stream).await;
+                                        SessionOutcome::AuthError(message)
+                                    }
+                                    FlushFailure::Reconnect {
+                                        message,
+                                        reset_backoff,
+                                    } => {
+                                        close_ws_gracefully(&mut ws_stream).await;
+                                        SessionOutcome::Reconnect {
+                                            message,
+                                            reset_backoff,
+                                        }
+                                    }
                                 };
                             }
                         }
@@ -630,21 +737,21 @@ impl SyncWorker {
 
                             match parsed {
                                 ServerFrame::SyncBatch { items, latest_seq } => {
-                                    if let Err(err) = self.apply_sync_batch(items, latest_seq) {
+                                    if let Err(err) = self.apply_sync_batch(items, latest_seq).await {
                                         close_ws_gracefully(&mut ws_stream).await;
                                         return SessionOutcome::Reconnect {
-                                            message: format!("failed to persist SyncBatch: {err}"),
-                                            reset_backoff: true,
+                                            message: format!("failed to apply SyncBatch: {err}"),
+                                            reset_backoff: false,
                                         };
                                     }
                                     self.update_connected_seq(latency_ms);
                                 }
                                 ServerFrame::ItemEvent { item } => {
-                                    if let Err(err) = self.apply_item_event(item) {
+                                    if let Err(err) = self.apply_item_event(item).await {
                                         close_ws_gracefully(&mut ws_stream).await;
                                         return SessionOutcome::Reconnect {
-                                            message: format!("failed to persist cursor: {err}"),
-                                            reset_backoff: true,
+                                            message: format!("failed to apply ItemEvent: {err}"),
+                                            reset_backoff: false,
                                         };
                                     }
                                     self.update_connected_seq(latency_ms);
@@ -679,13 +786,29 @@ impl SyncWorker {
                                             // flush it immediately now that the id slot is free.
                                             if expected_op.is_some()
                                                 && !removed
-                                                && let Err(err) = self
+                                                && let Err(failure) = self
                                                     .flush_pending(&mut ws_stream, &mut in_flight)
                                                     .await
                                             {
-                                                return SessionOutcome::Reconnect {
-                                                    message: format!("failed to flush superseded op: {err}"),
-                                                    reset_backoff: true,
+                                                return match failure {
+                                                    FlushFailure::Shutdown => {
+                                                        close_ws_gracefully(&mut ws_stream).await;
+                                                        SessionOutcome::Shutdown
+                                                    }
+                                                    FlushFailure::AuthError(message) => {
+                                                        close_ws_gracefully(&mut ws_stream).await;
+                                                        SessionOutcome::AuthError(message)
+                                                    }
+                                                    FlushFailure::Reconnect {
+                                                        message,
+                                                        reset_backoff,
+                                                    } => {
+                                                        close_ws_gracefully(&mut ws_stream).await;
+                                                        SessionOutcome::Reconnect {
+                                                            message,
+                                                            reset_backoff,
+                                                        }
+                                                    }
                                                 };
                                             }
                                         }
@@ -744,65 +867,109 @@ impl SyncWorker {
         }
     }
 
-    fn apply_sync_batch(&self, items: Vec<ClipItem>, latest_seq: u64) -> Result<(), SyncError> {
+    async fn apply_sync_batch(
+        &self,
+        mut items: Vec<ClipItem>,
+        latest_seq: u64,
+    ) -> Result<(), SyncError> {
+        // Apply items strictly in ascending sequence order so cursor advancement never
+        // skips past an item whose durable local persistence failed.
+        items.sort_by_key(|item| item.seq);
+
         let mut max_seq = latest_seq;
         for item in items {
-            max_seq = max_seq.max(item.seq);
+            let item_seq = item.seq;
+            max_seq = max_seq.max(item_seq);
             if item.deleted {
+                self.apply_remote_delete_durable(&item.id, item_seq).await?;
+                self.persist_advanced_seq(item_seq)?;
                 self.emit(SyncEvent::RemoteItemDeleted {
                     id: item.id,
-                    seq: item.seq,
+                    seq: item_seq,
                 });
             } else if item.origin_device_id != self.config.device_id {
+                self.apply_remote_item_durable(&item).await?;
+                self.persist_advanced_seq(item_seq)?;
                 self.emit(SyncEvent::RemoteItemReceived(item));
+            } else {
+                self.persist_advanced_seq(item_seq)?;
             }
         }
 
-        let advanced = {
-            let mut guard = lock_store(&self.store)?;
-            let changed = guard.advance_seq(max_seq)?;
-            self.last_seq.store(guard.last_seq(), Ordering::Release);
-            changed
-        };
-        if advanced {
-            self.emit(SyncEvent::CursorAdvanced(self.last_seq.load(Ordering::Acquire)));
-        }
+        self.persist_advanced_seq(max_seq)?;
         Ok(())
     }
 
-    fn apply_item_event(&self, item: ClipItem) -> Result<(), SyncError> {
+    async fn apply_item_event(&self, item: ClipItem) -> Result<(), SyncError> {
         let item_seq = item.seq;
         if item.deleted {
+            self.apply_remote_delete_durable(&item.id, item_seq).await?;
+            self.persist_advanced_seq(item_seq)?;
             self.emit(SyncEvent::RemoteItemDeleted {
                 id: item.id,
                 seq: item_seq,
             });
         } else if item.origin_device_id != self.config.device_id {
+            self.apply_remote_item_durable(&item).await?;
+            self.persist_advanced_seq(item_seq)?;
             self.emit(SyncEvent::RemoteItemReceived(item));
+        } else {
+            self.persist_advanced_seq(item_seq)?;
         }
+        Ok(())
+    }
 
-        let advanced = {
+    async fn apply_remote_item_durable(&self, item: &ClipItem) -> Result<(), SyncError> {
+        let Some(ref applier) = self.applier else {
+            return Ok(());
+        };
+        let applier = Arc::clone(applier);
+        let item_clone = item.clone();
+        tokio::task::spawn_blocking(move || applier.apply_remote_item(&item_clone))
+            .await
+            .map_err(|err| SyncError::Apply(format!("remote apply task failed: {err}")))?
+            .map_err(SyncError::Apply)
+    }
+
+    async fn apply_remote_delete_durable(&self, id: &str, seq: u64) -> Result<(), SyncError> {
+        let Some(ref applier) = self.applier else {
+            return Ok(());
+        };
+        let applier = Arc::clone(applier);
+        let id_owned = id.to_string();
+        tokio::task::spawn_blocking(move || applier.apply_remote_delete(&id_owned, seq))
+            .await
+            .map_err(|err| SyncError::Apply(format!("remote delete apply task failed: {err}")))?
+            .map_err(SyncError::Apply)
+    }
+
+    fn persist_advanced_seq(&self, seq: u64) -> Result<(), SyncError> {
+        let (advanced, current_seq) = {
             let mut guard = lock_store(&self.store)?;
-            let changed = guard.advance_seq(item_seq)?;
-            self.last_seq.store(guard.last_seq(), Ordering::Release);
-            changed
+            let changed = guard.advance_seq(seq)?;
+            let current = guard.last_seq();
+            self.last_seq.store(current, Ordering::Release);
+            (changed, current)
         };
         if advanced {
-            self.emit(SyncEvent::CursorAdvanced(self.last_seq.load(Ordering::Acquire)));
+            self.emit(SyncEvent::CursorAdvanced(current_seq));
         }
         Ok(())
     }
 
     async fn flush_pending<S>(
-        &self,
+        &mut self,
         ws_stream: &mut S,
         in_flight: &mut HashMap<String, PendingOp>,
-    ) -> Result<(), SyncError>
+    ) -> Result<(), FlushFailure>
     where
         S: SinkExt<Message, Error = WsError> + Unpin,
     {
         let pending = {
-            let guard = lock_store(&self.store)?;
+            let guard = lock_store(&self.store).map_err(|err| FlushFailure::Reconnect {
+                message: format!("failed to read offline queue: {err}"),
+                reset_backoff: false,
+            })?;
             guard.pending_ops()
         };
 
@@ -812,12 +979,138 @@ impl SyncWorker {
             if in_flight.contains_key(op.item_id()) {
                 continue;
             }
-            let frame = match &op {
-                PendingOp::Push(item) => ClientFrame::PushItem { item: item.clone() },
-                PendingOp::Delete { id } => ClientFrame::DeleteItem { id: id.clone() },
-            };
-            send_client_frame(ws_stream, &frame).await?;
-            in_flight.insert(op.item_id().to_string(), op);
+            match &op {
+                PendingOp::Push(item) => {
+                    let frame = ClientFrame::PushItem { item: item.clone() };
+                    send_client_frame(ws_stream, &frame).await.map_err(|err| {
+                        FlushFailure::Reconnect {
+                            message: format!("failed to send outbound PushItem: {err}"),
+                            reset_backoff: true,
+                        }
+                    })?;
+                    in_flight.insert(item.id.clone(), op);
+                }
+                PendingOp::PushWithBlob { item, blob_path } => {
+                    let blob_sha = item
+                        .blob_sha256
+                        .as_deref()
+                        .unwrap_or(&item.sha256)
+                        .to_string();
+                    let read_path = blob_path.clone();
+                    let read_res = tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut self.shutdown_rx) => {
+                            return Err(FlushFailure::Shutdown);
+                        }
+                        res = tokio::task::spawn_blocking(move || std::fs::read(&read_path)) => res,
+                    };
+
+                    match read_res {
+                        Ok(Ok(bytes)) => {
+                            let upload_res = tokio::select! {
+                                biased;
+                                _ = wait_for_shutdown(&mut self.shutdown_rx) => {
+                                    return Err(FlushFailure::Shutdown);
+                                }
+                                res = self.blob_client.upload_blob(&blob_sha, &bytes, &item.mime) => res,
+                            };
+                            match upload_res {
+                                Ok(_) => {}
+                                Err(SyncError::Unauthorized(msg)) => {
+                                    return Err(FlushFailure::AuthError(msg));
+                                }
+                                Err(SyncError::BlobTooLarge { .. })
+                                | Err(SyncError::InvalidDigest(_)) => {
+                                    // Permanently invalid local blob; drop only if op was not superseded.
+                                    if let Ok(mut guard) = lock_store(&self.store)
+                                        && guard.pending_ops().iter().any(|p| p == &op)
+                                    {
+                                        let _ = guard.remove_by_id(&item.id);
+                                    }
+                                    continue;
+                                }
+                                Err(err) => {
+                                    return Err(FlushFailure::Reconnect {
+                                        message: format!("failed to upload pending blob: {err}"),
+                                        reset_backoff: false,
+                                    });
+                                }
+                            }
+                        }
+                        Ok(Err(io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                            let exists_res = tokio::select! {
+                                biased;
+                                _ = wait_for_shutdown(&mut self.shutdown_rx) => {
+                                    return Err(FlushFailure::Shutdown);
+                                }
+                                res = self.blob_client.blob_exists(&blob_sha) => res,
+                            };
+                            match exists_res {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    // Local file was deleted and relay does not hold it; drop stale task
+                                    // so later queued operations are never blocked indefinitely.
+                                    if let Ok(mut guard) = lock_store(&self.store)
+                                        && guard.pending_ops().iter().any(|p| p == &op)
+                                    {
+                                        let _ = guard.remove_by_id(&item.id);
+                                    }
+                                    continue;
+                                }
+                                Err(SyncError::Unauthorized(msg)) => {
+                                    return Err(FlushFailure::AuthError(msg));
+                                }
+                                Err(err) => {
+                                    return Err(FlushFailure::Reconnect {
+                                        message: format!("failed to check pending blob on relay: {err}"),
+                                        reset_backoff: false,
+                                    });
+                                }
+                            }
+                        }
+                        Ok(Err(io_err)) => {
+                            return Err(FlushFailure::Reconnect {
+                                message: format!("failed to read local pending blob: {io_err}"),
+                                reset_backoff: false,
+                            });
+                        }
+                        Err(join_err) => {
+                            return Err(FlushFailure::Reconnect {
+                                message: format!("local blob read task failed: {join_err}"),
+                                reset_backoff: false,
+                            });
+                        }
+                    }
+
+                    // Ensure this PushWithBlob was not superseded (for example by a local Delete)
+                    // while the HTTP blob upload was in flight.
+                    let still_queued = lock_store(&self.store)
+                        .map(|guard| guard.pending_ops().iter().any(|p| p == &op))
+                        .unwrap_or(false);
+                    if !still_queued {
+                        continue;
+                    }
+
+                    let frame = ClientFrame::PushItem { item: item.clone() };
+                    send_client_frame(ws_stream, &frame).await.map_err(|err| {
+                        FlushFailure::Reconnect {
+                            message: format!("failed to send outbound media PushItem: {err}"),
+                            reset_backoff: true,
+                        }
+                    })?;
+                    in_flight.insert(item.id.clone(), op);
+                }
+                PendingOp::Delete { id } => {
+                    let frame = ClientFrame::DeleteItem { id: id.clone() };
+                    send_client_frame(ws_stream, &frame).await.map_err(|err| {
+                        FlushFailure::Reconnect {
+                            message: format!("failed to send outbound DeleteItem: {err}"),
+                            reset_backoff: true,
+                        }
+                    })?;
+                    in_flight.insert(id.clone(), op);
+                }
+            }
         }
         Ok(())
     }
