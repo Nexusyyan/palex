@@ -14,6 +14,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   APP_DISPLAY_NAME: 'Palex'
@@ -110,11 +114,12 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "palex-win-release"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Verify pure 7-bit ASCII source files
         shell: bash
@@ -163,16 +168,14 @@ jobs:
           pnpm install --frozen-lockfile '--config.strict-dep-builds=false'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run quality gates
+      - name: Run fast pre-release checks
+        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
+        # keep release.yml lean so hosted runners compile only the Release target graph.
         run: |
           $ErrorActionPreference = 'Stop'
           pnpm typecheck
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --workspace --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --workspace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows release binaries
@@ -266,16 +269,19 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "palex-macos-arm64"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
 
-      - name: Run quality gates
+      - name: Run fast pre-release checks
+        # Full cargo clippy --all-targets and cargo test --workspace are enforced by ci.yml on main;
+        # keep release.yml lean so hosted runners compile only the Release target graph.
         run: |
           set -euo pipefail
           node - <<'EOF'
@@ -316,8 +322,6 @@ jobs:
 
           pnpm typecheck
           pnpm test
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
 
       - name: Import macOS code signing certificate (optional)
         id: codesign
@@ -447,17 +451,18 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "palex-linux-relay"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Test and build palex-relay
+      - name: Build palex-relay release binary
+        # Full relay/sync clippy and tests are enforced by ci.yml on main;
+        # keep release.yml lean so hosted runners compile only the Release target graph.
         run: |
           set -euo pipefail
-          cargo clippy -p palex-protocol -p palex-sync -p palex-relay --all-targets -- -D warnings
-          cargo test -p palex-protocol -p palex-sync -p palex-relay
           cargo build -p palex-relay --release
           test -f target/release/palex-relay
 
