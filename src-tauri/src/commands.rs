@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use palex_clipboard::{MergedTextCopyOutcome, MergedTextPlan};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
@@ -400,6 +401,24 @@ pub fn clear_unpinned_clips(
         let _ = app.emit(EVENT_CLIPBOARD_UPDATED, ());
     }
     Ok(response)
+}
+
+#[tauri::command]
+pub fn preview_merged_clips(
+    state: State<'_, Arc<DesktopState>>,
+    ids: Vec<String>,
+    separator: String,
+) -> Result<MergedTextPlan, String> {
+    state.preview_merged_clips(&ids, &separator)
+}
+
+#[tauri::command]
+pub fn copy_merged_clips(
+    state: State<'_, Arc<DesktopState>>,
+    ids: Vec<String>,
+    separator: String,
+) -> Result<MergedTextCopyOutcome, String> {
+    state.copy_merged_clips(&ids, &separator)
 }
 
 #[tauri::command]

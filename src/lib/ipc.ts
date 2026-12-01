@@ -8,6 +8,7 @@ import type {
   ClearProviderSecretParams,
   ClearProviderSecretResponse,
   ClearUnpinnedClipsResponse,
+  CopyMergedClipsResponse,
   CurrencyRatesRefreshDto,
   DeleteClipParams,
   DeleteClipResponse,
@@ -16,6 +17,8 @@ import type {
   ExtensionSummaryDto,
   FileSearchTestDto,
   LanPeerDto,
+  MergeClipsParams,
+  MergeClipsPreviewDto,
   PaletteOpenedEvent,
   PaletteSearchResponse,
   RefreshAppIndexResponse,
@@ -200,6 +203,30 @@ export async function clearUnpinnedClips(): Promise<ClearUnpinnedClipsResponse> 
     return invoke<ClearUnpinnedClipsResponse>("clear_unpinned_clips", {});
   }
   return mockBackend.clearUnpinnedClips();
+}
+
+export async function previewMergedClips(
+  params: MergeClipsParams,
+): Promise<MergeClipsPreviewDto> {
+  if (isTauriRuntime()) {
+    return invoke<MergeClipsPreviewDto>("preview_merged_clips", {
+      ids: params.ids,
+      separator: params.separator,
+    });
+  }
+  return mockBackend.previewMergedClips(params);
+}
+
+export async function copyMergedClips(
+  params: MergeClipsParams,
+): Promise<CopyMergedClipsResponse> {
+  if (isTauriRuntime()) {
+    return invoke<CopyMergedClipsResponse>("copy_merged_clips", {
+      ids: params.ids,
+      separator: params.separator,
+    });
+  }
+  return mockBackend.copyMergedClips(params);
 }
 
 export async function refreshAppIndex(): Promise<RefreshAppIndexResponse> {

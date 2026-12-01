@@ -87,7 +87,42 @@
       "delete": "Delete",
       "openSettings": "Settings",
       "toggleTheme": "Switch theme",
-      "retry": "Retry"
+      "retry": "Retry",
+      "selectForMerge": "Add to merge selection",
+      "removeFromMerge": "Remove from merge selection"
+    },
+    "merge": {
+      "toggle": "Multi-Select",
+      "toggleActive": "Merge ({count})",
+      "toggleAria": "Toggle multi-select merge mode",
+      "panelTitle": "Ordered Merge & Copy",
+      "selectedCount": "{count} selected",
+      "orderListLabel": "Selected text entries in merge order",
+      "emptyTitle": "Pick text entries in order",
+      "emptyHint": "Click text clips or press Shift+Space to build an ordered merge list.",
+      "selectItemAria": "Select text clip for merge: {title}",
+      "selectedItemAria": "Selected #{order} for merge: {title}",
+      "moveUpAria": "Move item {order} up",
+      "moveDownAria": "Move item {order} down",
+      "removeItemAria": "Remove item {order} from merge",
+      "separatorLabel": "Separator",
+      "separators": {
+        "newline": "Newline",
+        "blankLine": "Blank line",
+        "space": "Space",
+        "custom": "Custom"
+      },
+      "customSeparatorLabel": "Custom delimiter",
+      "customSeparatorPlaceholder": "e.g. , or | ",
+      "previewLabel": "Merged Preview",
+      "previewStats": "{bytes} / {chars} chars",
+      "loadingPreview": "Loading full local text...",
+      "truncatedBadge": "Incomplete",
+      "blockedTitle": "Cannot merge incomplete or restricted entries",
+      "blockedHint": "Remove the highlighted entry below so truncated or excluded text is never copied silently as complete.",
+      "copyMerged": "Copy Merged",
+      "cancel": "Cancel",
+      "exitAria": "Exit multi-select mode"
     },
     "preview": {
       "title": "Clipboard Preview",
@@ -228,7 +263,11 @@
       "open": "Open",
       "copy": "Copy",
       "pin": "Pin",
-      "dismiss": "Dismiss"
+      "dismiss": "Dismiss",
+      "select": "Select",
+      "reorder": "Reorder",
+      "copyMerged": "Copy Merged",
+      "cancelMerge": "Cancel"
     }
   },
   "time": {
@@ -282,7 +321,10 @@
     "updateAvailable": "Palex v{version} is available",
     "updateUpToDate": "Palex v{version} is up to date",
     "updateInstalling": "Installing v{version} and restarting Palex...",
-    "updateError": "Unable to check for updates"
+    "updateError": "Unable to check for updates",
+    "mergedCopied": "Copied {count} merged text entries",
+    "mergeNonTextIgnored": "Only plain text clipboard entries can be merged",
+    "mergeIncompleteBlocked": "Resolve incomplete or restricted items before copying merged text"
   },
   "sync": {
     "connected": "Synced",

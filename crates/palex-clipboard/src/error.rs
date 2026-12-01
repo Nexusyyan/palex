@@ -32,6 +32,18 @@ pub enum ClipboardError {
     #[error("unsupported clipboard item operation: {0}")]
     UnsupportedItem(String),
 
+    #[error("clipboard text item `{id}` is incomplete: {reason}")]
+    IncompleteText { id: String, reason: String },
+
+    #[error("clipboard item `{id}` is blocked by privacy exclusion list ({source_app})")]
+    PrivacyBlocked { id: String, source_app: String },
+
+    #[error("at least one text clipboard item must be selected to merge")]
+    EmptySelection,
+
+    #[error("merged text size {actual} bytes exceeds maximum allowed {limit} bytes")]
+    MergedPayloadTooLarge { actual: u64, limit: u64 },
+
     #[error("internal synchronization lock poisoned")]
     LockPoisoned,
 }

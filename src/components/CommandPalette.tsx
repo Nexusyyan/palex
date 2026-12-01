@@ -10,10 +10,12 @@ import {
 import { useI18n } from "../lib/i18n";
 import {
   cancelStreamTask,
+  copyMergedClips,
   deleteClip,
   executePaletteItem,
   hidePaletteWindow,
   isTauriRuntime,
+  previewMergedClips,
   resolveIconSrc,
   searchPalette,
   subscribeClipboardUpdated,
@@ -27,9 +29,12 @@ import { normalizeExtensionsSettings } from "../lib/mockBackend";
 import { formatPrimaryShortcut, isMacPlatform } from "../lib/platform";
 import type {
   AutoClearSearchMode,
+  ClipboardEntryDto,
   DetailView,
   ExecuteMode,
   ExtensionsSettings,
+  MergeClipsPreviewDto,
+  MergeSeparatorPreset,
   PaletteResultItem,
   PaletteTab,
   PastelTone,
@@ -38,6 +43,7 @@ import type {
   SettingsSectionId,
   SyncStatusDto,
 } from "../types/ipc";
+import { ClipboardMergePane, resolveMergeSeparator } from "./ClipboardMergePane";
 import { platformTagClass } from "./ClipboardPreviewPane";
 import { HighlightedText } from "./HighlightedText";
 import {
@@ -55,6 +61,7 @@ import {
   FolderIcon,
   GlobeIcon,
   ImageIcon,
+  ListChecksIcon,
   MoonIcon,
   PinFilledIcon,
   PinIcon,
@@ -303,6 +310,25 @@ export function CommandPalette({
   const [brokenIcons, setBrokenIcons] = useState<Record<string, true>>({});
   const [activeDetail, setActiveDetail] = useState<DetailView | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmationState | null>(null);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>([]);
+  const [clipMetaById, setClipMetaById] = useState<Record<string, ClipboardEntryDto>>({});
+  const [separatorPreset, setSeparatorPreset] = useState<MergeSeparatorPreset>("newline");
+  const [customSeparator, setCustomSeparator] = useState(", ");
+  const [mergePreview, setMergePreview] = useState<MergeClipsPreviewDto | null>(null);
+  const [mergeLoading, setMergeLoading] = useState(false);
+  const [mergeError, setMergeError] = useState<string | null>(null);
+  const [mergeCopying, setMergeCopying] = useState(false);
+
+  const isMergeActive = multiSelectMode || selectedClipIds.length > 0;
+  const effectiveSeparator = resolveMergeSeparator(separatorPreset, customSeparator);
+  const selectedOrderByClipId = useMemo(() => {
+    const map = new Map<string, number>();
+    selectedClipIds.forEach((id, idx) => {
+      map.set(id, idx + 1);
+    });
+    return map;
+  }, [selectedClipIds]);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listPaneRef = useRef<HTMLDivElement | null>(null);
@@ -377,6 +403,11 @@ export function CommandPalette({
     resetSelectionToFirst();
     setActiveDetail(null);
     setPendingConfirm(null);
+    setMultiSelectMode(false);
+    setSelectedClipIds([]);
+    setMergePreview(null);
+    setMergeError(null);
+    setMergeLoading(false);
     setErrorMsg(null);
   }, [resetSelectionToFirst]);
 
@@ -412,6 +443,17 @@ export function CommandPalette({
         if (!active || currentQueryId !== queryIdRef.current) return;
         baseItemsRef.current = res.items;
         setItems(res.items);
+        setClipMetaById((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const entry of res.items) {
+            if (entry.clip) {
+              next[entry.clip.id] = entry.clip;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
         setIndexedAppCount(res.indexedAppCount);
         setClipboardCount(res.clipboardCount);
         if (typeof res.commandCount === "number") {
@@ -935,6 +977,137 @@ export function CommandPalette({
     [lockedScope, onNotify, query, responseScope, t, tab],
   );
 
+  useEffect(() => {
+    if (selectedClipIds.length === 0) {
+      setMergePreview(null);
+      setMergeError(null);
+      setMergeLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setMergeLoading(true);
+    setMergeError(null);
+
+    void previewMergedClips({
+      ids: selectedClipIds,
+      separator: effectiveSeparator,
+    })
+      .then((plan) => {
+        if (!cancelled) {
+          setMergePreview(plan);
+          setMergeLoading(false);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setMergePreview(null);
+          setMergeError(
+            err instanceof Error && err.message
+              ? err.message
+              : t("palette.errorFallback"),
+          );
+          setMergeLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveSeparator, refreshTick, selectedClipIds, t]);
+
+  const handleCancelMultiSelect = useCallback(() => {
+    justCopiedRef.current = false;
+    setMultiSelectMode(false);
+    setSelectedClipIds([]);
+    setMergePreview(null);
+    setMergeError(null);
+    setMergeLoading(false);
+    inputRef.current?.focus();
+  }, []);
+
+  const handleToggleMultiSelectMode = useCallback(() => {
+    justCopiedRef.current = false;
+    if (isMergeActive) {
+      handleCancelMultiSelect();
+    } else {
+      setMultiSelectMode(true);
+      setActiveDetail(null);
+    }
+  }, [handleCancelMultiSelect, isMergeActive]);
+
+  const handleToggleClipSelection = useCallback(
+    (clip: ClipboardEntryDto) => {
+      justCopiedRef.current = false;
+      if (clip.kind !== "text") {
+        onNotify(t("toast.mergeNonTextIgnored"));
+        return;
+      }
+      setMultiSelectMode(true);
+      setActiveDetail(null);
+      setClipMetaById((prev) => ({ ...prev, [clip.id]: clip }));
+      setSelectedClipIds((prev) => {
+        if (prev.includes(clip.id)) {
+          return prev.filter((id) => id !== clip.id);
+        }
+        return [...prev, clip.id];
+      });
+    },
+    [onNotify, t],
+  );
+
+  const handleMoveSelectedClip = useCallback((index: number, delta: -1 | 1) => {
+    setSelectedClipIds((prev) => {
+      const target = index + delta;
+      if (index < 0 || index >= prev.length || target < 0 || target >= prev.length) {
+        return prev;
+      }
+      const next = [...prev];
+      const moved = next[index];
+      next[index] = next[target];
+      next[target] = moved;
+      return next;
+    });
+  }, []);
+
+  const handleRemoveSelectedClip = useCallback((clipId: string) => {
+    setSelectedClipIds((prev) => prev.filter((id) => id !== clipId));
+  }, []);
+
+  const handleCopyMerged = useCallback(async () => {
+    if (selectedClipIds.length === 0 || mergeCopying) {
+      return;
+    }
+    if (mergePreview && !mergePreview.complete) {
+      onNotify(t("toast.mergeIncompleteBlocked"));
+      return;
+    }
+    setMergeCopying(true);
+    setMergeError(null);
+    try {
+      const res = await copyMergedClips({
+        ids: selectedClipIds,
+        separator: effectiveSeparator,
+      });
+      justCopiedRef.current = true;
+      onNotify(t("toast.mergedCopied", { count: res.itemCount }));
+      setMultiSelectMode(false);
+      setSelectedClipIds([]);
+      setMergePreview(null);
+      setMergeError(null);
+      inputRef.current?.focus();
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : t("toast.mergeIncompleteBlocked");
+      setMergeError(message);
+      onNotify(t("toast.mergeIncompleteBlocked"));
+    } finally {
+      setMergeCopying(false);
+    }
+  }, [effectiveSeparator, mergeCopying, mergePreview, onNotify, selectedClipIds, t]);
+
   const handleDeleteClip = useCallback(
     async (clipId: string) => {
       try {
@@ -944,6 +1117,7 @@ export function CommandPalette({
         );
         const res = await deleteClip({ id: clipId });
         if (res.deleted) {
+          setSelectedClipIds((prev) => prev.filter((id) => id !== clipId));
           if (
             wasPinned &&
             (query.trim().length > 0 ||
@@ -1011,6 +1185,12 @@ export function CommandPalette({
       return;
     }
 
+    if (mod && event.key.toLowerCase() === "m") {
+      event.preventDefault();
+      handleToggleMultiSelectMode();
+      return;
+    }
+
     if (event.key === "Escape") {
       event.preventDefault();
       if (pendingConfirm) {
@@ -1029,6 +1209,10 @@ export function CommandPalette({
         inputRef.current?.focus();
         return;
       }
+      if (isMergeActive) {
+        handleCancelMultiSelect();
+        return;
+      }
       if (query.length > 0) {
         setQuery("");
         resetSelectionToFirst();
@@ -1044,8 +1228,51 @@ export function CommandPalette({
       return;
     }
 
+    const isSecondaryTextInput =
+      (activeEl instanceof HTMLInputElement && activeEl !== inputRef.current) ||
+      activeEl instanceof HTMLTextAreaElement ||
+      activeEl instanceof HTMLSelectElement;
+
+    if (
+      (event.key === " " || event.code === "Space") &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !isSecondaryTextInput &&
+      !(activeEl instanceof HTMLButtonElement) &&
+      !(activeEl instanceof HTMLAnchorElement)
+    ) {
+      const toggleByShiftSpace = event.shiftKey;
+      const toggleByBareSpace =
+        isMergeActive &&
+        query.length === 0 &&
+        (!activeEl ||
+          activeEl === inputRef.current ||
+          activeEl === document.body ||
+          activeEl === document.documentElement);
+      if ((toggleByShiftSpace || toggleByBareSpace) && selectedClip) {
+        event.preventDefault();
+        handleToggleClipSelection(selectedClip);
+        return;
+      }
+    }
+
+    if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      if (isMergeActive && selectedClip && !isSecondaryTextInput) {
+        const currentOrderIdx = selectedClipIds.indexOf(selectedClip.id);
+        if (currentOrderIdx >= 0) {
+          event.preventDefault();
+          handleMoveSelectedClip(
+            currentOrderIdx,
+            event.key === "ArrowUp" ? -1 : 1,
+          );
+          return;
+        }
+      }
+    }
+
     if (event.key === "ArrowDown") {
-      if (activeEl instanceof HTMLSelectElement || activeEl instanceof HTMLTextAreaElement) {
+      if (isSecondaryTextInput) {
         return;
       }
       event.preventDefault();
@@ -1060,7 +1287,7 @@ export function CommandPalette({
     }
 
     if (event.key === "ArrowUp") {
-      if (activeEl instanceof HTMLSelectElement || activeEl instanceof HTMLTextAreaElement) {
+      if (isSecondaryTextInput) {
         return;
       }
       event.preventDefault();
@@ -1086,6 +1313,11 @@ export function CommandPalette({
           pendingConfirm.actionId,
           true,
         );
+        return;
+      }
+      if (isMergeActive && selectedClipIds.length > 0) {
+        event.preventDefault();
+        void handleCopyMerged();
         return;
       }
       if (selectedItem) {
@@ -1716,6 +1948,24 @@ export function CommandPalette({
               );
             })}
           </div>
+          {(tab === "all" || tab === "clipboard" || tab === "pinned" || isMergeActive) && (
+            <button
+              type="button"
+              aria-pressed={isMergeActive}
+              aria-label={t("palette.merge.toggleAria")}
+              className={`palex-multiselect-toggle${
+                isMergeActive ? " palex-multiselect-toggle--active" : ""
+              }`}
+              onClick={handleToggleMultiSelectMode}
+            >
+              <ListChecksIcon size={13} />
+              <span className="ui-tabular">
+                {selectedClipIds.length > 0
+                  ? t("palette.merge.toggleActive", { count: selectedClipIds.length })
+                  : t("palette.merge.toggle")}
+              </span>
+            </button>
+          )}
         </div>
 
         {pendingConfirm && (
@@ -1812,6 +2062,13 @@ export function CommandPalette({
                 const displaySubtitle = renderDisplaySubtitle(item);
                 const useMatchHighlight =
                   item.matchIndices.length > 0 && displayTitle === item.title;
+                const isTextClip =
+                  item.category === "clipboard" && item.clip?.kind === "text";
+                const mergeOrder =
+                  isTextClip && item.clip
+                    ? selectedOrderByClipId.get(item.clip.id)
+                    : undefined;
+                const isMergeSelected = mergeOrder !== undefined;
 
                 return (
                   <div
@@ -1823,18 +2080,61 @@ export function CommandPalette({
                     role="option"
                     aria-selected={isSelected}
                     className={`palex-row${isSelected ? " palex-row--selected" : ""}${
-                      isHighlight ? " palex-row--calc" : ""
-                    }${item.risk === "destructive" ? " palex-row--destructive" : ""}`}
+                      isMergeSelected ? " palex-row--merge-selected" : ""
+                    }${isHighlight ? " palex-row--calc" : ""}${
+                      item.risk === "destructive" ? " palex-row--destructive" : ""
+                    }`}
                     onMouseEnter={() => handleRowMouseEnter(idx)}
                     onMouseMove={(e) => handleRowMouseMove(idx, e)}
-                    onClick={() => {
+                    onClick={(e) => {
                       userMovedSelectionRef.current = true;
                       setSelectedIndex(idx);
+                      if (
+                        isTextClip &&
+                        item.clip &&
+                        (isMergeActive || e.metaKey || e.ctrlKey || e.shiftKey)
+                      ) {
+                        handleToggleClipSelection(item.clip);
+                        return;
+                      }
+                      if (isMergeActive && item.clip && item.clip.kind !== "text") {
+                        onNotify(t("toast.mergeNonTextIgnored"));
+                        return;
+                      }
                       const defaultAction = item.actions?.find((a) => a.isDefault);
                       void handleExecute(item, "default", defaultAction?.id);
                       inputRef.current?.focus();
                     }}
                   >
+                    {isMergeActive && isTextClip && item.clip && (
+                      <button
+                        type="button"
+                        aria-pressed={isMergeSelected}
+                        aria-label={
+                          isMergeSelected
+                            ? t("palette.merge.selectedItemAria", {
+                                order: mergeOrder,
+                                title: displayTitle,
+                              })
+                            : t("palette.merge.selectItemAria", {
+                                title: displayTitle,
+                              })
+                        }
+                        className={`palex-row-order-btn ui-tabular${
+                          isMergeSelected ? " palex-row-order-btn--selected" : ""
+                        }`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedIndex(idx);
+                          handleToggleClipSelection(item.clip!);
+                        }}
+                      >
+                        <span className="palex-row-order-pill">
+                          {isMergeSelected ? mergeOrder : ""}
+                        </span>
+                      </button>
+                    )}
+
                     {renderRowIcon(item)}
 
                     <div className="palex-row-main">
@@ -1868,6 +2168,30 @@ export function CommandPalette({
                     <div className="palex-row-trail">
                       {item.clip && (
                         <div className="palex-row-actions">
+                          {isTextClip && (
+                            <button
+                              type="button"
+                              className={`palex-icon-btn${
+                                isMergeSelected ? " palex-icon-btn--active" : ""
+                              }`}
+                              aria-label={
+                                isMergeSelected
+                                  ? t("palette.actions.removeFromMerge")
+                                  : t("palette.actions.selectForMerge")
+                              }
+                              title={
+                                isMergeSelected
+                                  ? t("palette.actions.removeFromMerge")
+                                  : t("palette.actions.selectForMerge")
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleToggleClipSelection(item.clip!);
+                              }}
+                            >
+                              <ListChecksIcon size={13} />
+                            </button>
+                          )}
                           <button
                             type="button"
                             className={`palex-icon-btn${
@@ -1927,6 +2251,12 @@ export function CommandPalette({
                         </kbd>
                       )}
 
+                      {isTextClip && item.clip?.isTextComplete === false && (
+                        <span className="palex-tag palex-tag--rose">
+                          {t("palette.merge.truncatedBadge")}
+                        </span>
+                      )}
+
                       {item.category === "calculator" && !item.badge ? (
                         <kbd className="palex-kbd">Enter</kbd>
                       ) : (
@@ -1939,17 +2269,36 @@ export function CommandPalette({
             )}
           </div>
 
-          <PaletteDetailPane
-            item={selectedItemForDetail}
-            overrideDetail={activeDetail}
-            onPinClip={(id) => void handleTogglePin(id)}
-            onCopyClip={(id) => void handleCopyClip(id)}
-            onDeleteClip={(id) => void handleDeleteClip(id)}
-            onExecuteAction={(item, actionId) => void handleExecute(item, "default", actionId)}
-            onCopyText={(text, label) => void handleCopyTextDirect(text, label)}
-            onCancelTask={(taskId) => void handleCancelTask(taskId)}
-            onOpenInTerminal={handleOpenInTerminal}
-          />
+          {!activeDetail && isMergeActive ? (
+            <ClipboardMergePane
+              selectedIds={selectedClipIds}
+              clipMetaById={clipMetaById}
+              separatorPreset={separatorPreset}
+              customSeparator={customSeparator}
+              preview={mergePreview}
+              loading={mergeLoading}
+              copying={mergeCopying}
+              errorMsg={mergeError}
+              onMoveItem={handleMoveSelectedClip}
+              onRemoveItem={handleRemoveSelectedClip}
+              onChangeSeparatorPreset={setSeparatorPreset}
+              onChangeCustomSeparator={setCustomSeparator}
+              onCopyMerged={() => void handleCopyMerged()}
+              onCancel={handleCancelMultiSelect}
+            />
+          ) : (
+            <PaletteDetailPane
+              item={selectedItemForDetail}
+              overrideDetail={activeDetail}
+              onPinClip={(id) => void handleTogglePin(id)}
+              onCopyClip={(id) => void handleCopyClip(id)}
+              onDeleteClip={(id) => void handleDeleteClip(id)}
+              onExecuteAction={(item, actionId) => void handleExecute(item, "default", actionId)}
+              onCopyText={(text, label) => void handleCopyTextDirect(text, label)}
+              onCancelTask={(taskId) => void handleCancelTask(taskId)}
+              onOpenInTerminal={handleOpenInTerminal}
+            />
+          )}
         </div>
 
         <footer className="palex-footer" data-tauri-drag-region>
@@ -1983,42 +2332,61 @@ export function CommandPalette({
 
           <div className="palex-footer-right">
             <div className="palex-hints" aria-hidden="true">
-              <span className="palex-hint">
-                <kbd className="palex-kbd">Enter</kbd>
-                <span>{t("palette.hints.open")}</span>
-              </span>
-              {secondaryAction && !selectedClip && (
-                <span
-                  className="palex-hint palex-hint--secondary"
-                  title={
-                    secondaryAction.id === "open_settings"
-                      ? t("palette.detail.configure")
-                      : secondaryAction.label
-                  }
-                >
-                  <kbd className="palex-kbd">Shift+Enter</kbd>
-                  <span className="palex-hint-label">
-                    {secondaryAction.id === "open_settings"
-                      ? t("palette.detail.configure")
-                      : secondaryAction.label}
+              {isMergeActive ? (
+                <>
+                  <span className="palex-hint">
+                    <kbd className="palex-kbd">Shift+Space</kbd>
+                    <span>{t("palette.hints.select")}</span>
                   </span>
-                </span>
-              )}
-              <span className="palex-hint">
-                <kbd className="palex-kbd">{copyShortcut}</kbd>
-                <span>{t("palette.hints.copy")}</span>
-              </span>
-              {selectedClip && (
-                <span className="palex-hint">
-                  <kbd className="palex-kbd">{pinShortcut}</kbd>
-                  <span>{t("palette.hints.pin")}</span>
-                </span>
-              )}
-              {!(secondaryAction && !selectedClip) && (
-                <span className="palex-hint">
-                  <kbd className="palex-kbd">Esc</kbd>
-                  <span>{t("palette.hints.dismiss")}</span>
-                </span>
+                  <span className="palex-hint">
+                    <kbd className="palex-kbd">Enter</kbd>
+                    <span>{t("palette.hints.copyMerged")}</span>
+                  </span>
+                  <span className="palex-hint">
+                    <kbd className="palex-kbd">Esc</kbd>
+                    <span>{t("palette.hints.cancelMerge")}</span>
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="palex-hint">
+                    <kbd className="palex-kbd">Enter</kbd>
+                    <span>{t("palette.hints.open")}</span>
+                  </span>
+                  {secondaryAction && !selectedClip && (
+                    <span
+                      className="palex-hint palex-hint--secondary"
+                      title={
+                        secondaryAction.id === "open_settings"
+                          ? t("palette.detail.configure")
+                          : secondaryAction.label
+                      }
+                    >
+                      <kbd className="palex-kbd">Shift+Enter</kbd>
+                      <span className="palex-hint-label">
+                        {secondaryAction.id === "open_settings"
+                          ? t("palette.detail.configure")
+                          : secondaryAction.label}
+                      </span>
+                    </span>
+                  )}
+                  <span className="palex-hint">
+                    <kbd className="palex-kbd">{copyShortcut}</kbd>
+                    <span>{t("palette.hints.copy")}</span>
+                  </span>
+                  {selectedClip && (
+                    <span className="palex-hint">
+                      <kbd className="palex-kbd">{pinShortcut}</kbd>
+                      <span>{t("palette.hints.pin")}</span>
+                    </span>
+                  )}
+                  {!(secondaryAction && !selectedClip) && (
+                    <span className="palex-hint">
+                      <kbd className="palex-kbd">Esc</kbd>
+                      <span>{t("palette.hints.dismiss")}</span>
+                    </span>
+                  )}
+                </>
               )}
             </div>
 
