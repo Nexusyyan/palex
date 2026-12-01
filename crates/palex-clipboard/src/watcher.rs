@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use palex_protocol::{ClipItem, ClipKind, DevicePlatform, EchoGuard, MAX_INLINE_TEXT_BYTES};
+use serde::{Deserialize, Serialize};
 
 use crate::blob_store::{BlobStore, DEFAULT_THUMB_LRU_MAX_BYTES, GcReport, sha256_hex};
 use crate::error::{ClipboardError, ClipboardResult};
@@ -28,6 +29,86 @@ pub const DEFAULT_MAX_UNPINNED_ITEMS: usize = 500;
 
 /// Default retention window (days) for unpinned clipboard entries.
 pub const DEFAULT_RETENTION_DAYS: u32 = 30;
+
+/// Maximum combined UTF-8 byte length permitted for an ordered merged copy (20 MiB).
+pub const MAX_MERGED_TEXT_BYTES: usize = palex_protocol::MAX_BLOB_BYTES as usize;
+
+/// Reason why a selected clipboard entry cannot be merged safely as complete plain text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeClipIssueKind {
+    NotFound,
+    UnsupportedKind,
+    TruncatedLegacy,
+    MissingBlob,
+    IntegrityMismatch,
+    PrivacyBlocked,
+}
+
+/// Structured warning/blocker describing why a selected clip cannot be merged cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeClipIssue {
+    pub id: String,
+    pub preview_text: Option<String>,
+    pub kind: MergeClipIssueKind,
+    pub stored_bytes: Option<u64>,
+    pub expected_bytes: Option<u64>,
+    pub source_app: Option<String>,
+    pub message: String,
+}
+
+/// Summary metadata for a single entry participating in an ordered merge plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergedClipEntrySummary {
+    pub id: String,
+    pub preview_text: String,
+    pub byte_size: u64,
+    pub complete: bool,
+    pub source_app: Option<String>,
+}
+
+/// Preview and completeness verification plan for an ordered text merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergedTextPlan {
+    pub entries: Vec<MergedClipEntrySummary>,
+    pub separator: String,
+    pub merged_text: String,
+    pub total_bytes: u64,
+    pub total_chars: usize,
+    pub complete: bool,
+    pub issues: Vec<MergeClipIssue>,
+}
+
+/// Result returned after writing a validated merged payload to the OS clipboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergedTextCopyOutcome {
+    pub item_count: usize,
+    pub byte_size: u64,
+    pub char_count: usize,
+    pub sha256: String,
+}
+
+/// Fast O(1) completeness check used when projecting search results into DTOs.
+///
+/// For `ClipKind::Text`, verifies either that the referenced local full-text blob file exists
+/// with matching length, or that `inline_text` holds all `byte_size` bytes.
+pub fn is_text_entry_complete_fast(item: &StoredClipItem) -> bool {
+    if item.kind != ClipKind::Text {
+        return true;
+    }
+    if let Some(blob_path) = item.blob_path.as_deref() {
+        return std::fs::metadata(blob_path)
+            .map(|meta| meta.is_file() && meta.len() == item.byte_size)
+            .unwrap_or(false);
+    }
+    item.inline_text
+        .as_ref()
+        .is_some_and(|inline| inline.len() as u64 == item.byte_size)
+}
 
 /// Configuration for [`ClipboardService`].
 #[derive(Debug, Clone)]
@@ -408,6 +489,306 @@ impl ClipboardService {
             return Ok(None);
         };
         self.read_full_text(&item).map(Some)
+    }
+
+    /// Reads and cryptographically verifies the full local text for each selected entry in
+    /// order, enforcing active privacy exclusion rules and detecting legacy truncated or
+    /// missing-blob entries before joining with `separator`.
+    ///
+    /// Never modifies the OS clipboard.
+    pub fn prepare_merged_text(
+        &self,
+        ids: &[String],
+        separator: &str,
+    ) -> ClipboardResult<MergedTextPlan> {
+        if ids.is_empty() {
+            return Ok(MergedTextPlan {
+                entries: Vec::new(),
+                separator: separator.to_string(),
+                merged_text: String::new(),
+                total_bytes: 0,
+                total_chars: 0,
+                complete: true,
+                issues: Vec::new(),
+            });
+        }
+
+        let privacy = self
+            .privacy
+            .read()
+            .map_err(|_| ClipboardError::LockPoisoned)?
+            .clone();
+
+        let mut entries = Vec::with_capacity(ids.len());
+        let mut issues = Vec::new();
+        let mut resolved_parts: Vec<String> = Vec::with_capacity(ids.len());
+
+        for id in ids {
+            let Some(item) = self.get_item(id)? else {
+                issues.push(MergeClipIssue {
+                    id: id.clone(),
+                    preview_text: None,
+                    kind: MergeClipIssueKind::NotFound,
+                    stored_bytes: None,
+                    expected_bytes: None,
+                    source_app: None,
+                    message: format!("Clipboard item `{id}` was not found in local history."),
+                });
+                continue;
+            };
+
+            if item.kind != ClipKind::Text {
+                issues.push(MergeClipIssue {
+                    id: item.id.clone(),
+                    preview_text: Some(item.preview_text.clone()),
+                    kind: MergeClipIssueKind::UnsupportedKind,
+                    stored_bytes: None,
+                    expected_bytes: Some(item.byte_size),
+                    source_app: item.source_app.clone(),
+                    message: format!(
+                        "Entry `{}` is not a plain text item and cannot be merged.",
+                        item.preview_text
+                    ),
+                });
+                entries.push(MergedClipEntrySummary {
+                    id: item.id,
+                    preview_text: item.preview_text,
+                    byte_size: item.byte_size,
+                    complete: false,
+                    source_app: item.source_app,
+                });
+                continue;
+            }
+
+            if let Some(ref source_app) = item.source_app
+                && privacy.is_app_denied(source_app)
+            {
+                issues.push(MergeClipIssue {
+                    id: item.id.clone(),
+                    preview_text: Some(item.preview_text.clone()),
+                    kind: MergeClipIssueKind::PrivacyBlocked,
+                    stored_bytes: None,
+                    expected_bytes: Some(item.byte_size),
+                    source_app: Some(source_app.clone()),
+                    message: format!(
+                        "Entry from `{source_app}` is blocked by the active privacy exclusion list."
+                    ),
+                });
+                entries.push(MergedClipEntrySummary {
+                    id: item.id,
+                    preview_text: item.preview_text,
+                    byte_size: item.byte_size,
+                    complete: false,
+                    source_app: Some(source_app.clone()),
+                });
+                continue;
+            }
+
+            match self.resolve_verified_text_for_merge(&item) {
+                Ok(full_text) => {
+                    entries.push(MergedClipEntrySummary {
+                        id: item.id,
+                        preview_text: item.preview_text,
+                        byte_size: item.byte_size,
+                        complete: true,
+                        source_app: item.source_app,
+                    });
+                    resolved_parts.push(full_text);
+                }
+                Err(issue) => {
+                    issues.push(*issue);
+                    entries.push(MergedClipEntrySummary {
+                        id: item.id,
+                        preview_text: item.preview_text,
+                        byte_size: item.byte_size,
+                        complete: false,
+                        source_app: item.source_app,
+                    });
+                }
+            }
+        }
+
+        let sep_bytes = separator.len() as u64;
+        let mut projected_bytes: u64 = 0;
+        for (idx, part) in resolved_parts.iter().enumerate() {
+            if idx > 0 {
+                projected_bytes = projected_bytes.saturating_add(sep_bytes);
+            }
+            projected_bytes = projected_bytes.saturating_add(part.len() as u64);
+            if projected_bytes > MAX_MERGED_TEXT_BYTES as u64 {
+                return Err(ClipboardError::MergedPayloadTooLarge {
+                    actual: projected_bytes,
+                    limit: MAX_MERGED_TEXT_BYTES as u64,
+                });
+            }
+        }
+
+        let merged_text = resolved_parts.join(separator);
+        let total_bytes = merged_text.len() as u64;
+        let total_chars = merged_text.chars().count();
+        let complete = issues.is_empty();
+
+        Ok(MergedTextPlan {
+            entries,
+            separator: separator.to_string(),
+            merged_text,
+            total_bytes,
+            total_chars,
+            complete,
+            issues,
+        })
+    }
+
+    fn resolve_verified_text_for_merge(
+        &self,
+        item: &StoredClipItem,
+    ) -> Result<String, Box<MergeClipIssue>> {
+        if let Some(blob_path) = item.blob_path.as_deref() {
+            let full_text = match self.blob_store.read_text_blob(Path::new(blob_path)) {
+                Ok(text) => text,
+                Err(_) => {
+                    return Err(Box::new(MergeClipIssue {
+                        id: item.id.clone(),
+                        preview_text: Some(item.preview_text.clone()),
+                        kind: MergeClipIssueKind::MissingBlob,
+                        stored_bytes: Some(
+                            item.inline_text.as_ref().map_or(0, |t| t.len() as u64),
+                        ),
+                        expected_bytes: Some(item.byte_size),
+                        source_app: item.source_app.clone(),
+                        message: format!(
+                            "Full local text file for `{}` is missing or unreadable ({} bytes expected).",
+                            item.preview_text, item.byte_size
+                        ),
+                    }));
+                }
+            };
+            if full_text.len() as u64 != item.byte_size
+                || sha256_hex(full_text.as_bytes()) != item.sha256
+            {
+                return Err(Box::new(MergeClipIssue {
+                    id: item.id.clone(),
+                    preview_text: Some(item.preview_text.clone()),
+                    kind: MergeClipIssueKind::IntegrityMismatch,
+                    stored_bytes: Some(full_text.len() as u64),
+                    expected_bytes: Some(item.byte_size),
+                    source_app: item.source_app.clone(),
+                    message: format!(
+                        "Full local text for `{}` failed length or SHA-256 verification ({} stored vs {} expected).",
+                        item.preview_text,
+                        full_text.len(),
+                        item.byte_size
+                    ),
+                }));
+            }
+            return Ok(full_text);
+        }
+
+        let Some(inline) = item.inline_text.as_deref() else {
+            return Err(Box::new(MergeClipIssue {
+                id: item.id.clone(),
+                preview_text: Some(item.preview_text.clone()),
+                kind: MergeClipIssueKind::TruncatedLegacy,
+                stored_bytes: Some(0),
+                expected_bytes: Some(item.byte_size),
+                source_app: item.source_app.clone(),
+                message: format!(
+                    "Entry `{}` has no complete local text payload ({} bytes expected).",
+                    item.preview_text, item.byte_size
+                ),
+            }));
+        };
+
+        if (inline.len() as u64) < item.byte_size {
+            return Err(Box::new(MergeClipIssue {
+                id: item.id.clone(),
+                preview_text: Some(item.preview_text.clone()),
+                kind: MergeClipIssueKind::TruncatedLegacy,
+                stored_bytes: Some(inline.len() as u64),
+                expected_bytes: Some(item.byte_size),
+                source_app: item.source_app.clone(),
+                message: format!(
+                    "Entry `{}` is truncated ({} of {} bytes stored locally without full text blob).",
+                    item.preview_text,
+                    inline.len(),
+                    item.byte_size
+                ),
+            }));
+        }
+
+        if (inline.len() as u64) != item.byte_size || sha256_hex(inline.as_bytes()) != item.sha256 {
+            return Err(Box::new(MergeClipIssue {
+                id: item.id.clone(),
+                preview_text: Some(item.preview_text.clone()),
+                kind: MergeClipIssueKind::IntegrityMismatch,
+                stored_bytes: Some(inline.len() as u64),
+                expected_bytes: Some(item.byte_size),
+                source_app: item.source_app.clone(),
+                message: format!(
+                    "Entry `{}` failed length or SHA-256 verification.",
+                    item.preview_text
+                ),
+            }));
+        }
+
+        Ok(inline.to_string())
+    }
+
+    /// Merges the ordered text entries using `separator` and writes the exact byte-for-byte
+    /// result to the OS clipboard with [`EchoGuard`] armed.
+    ///
+    /// Refuses and leaves the OS clipboard untouched if any selected item is missing,
+    /// non-text, privacy-blocked, or incomplete/truncated.
+    pub fn copy_merged_texts(
+        &self,
+        ids: &[String],
+        separator: &str,
+    ) -> ClipboardResult<MergedTextCopyOutcome> {
+        self.copy_merged_texts_at(ids, separator, now_epoch_ms())
+    }
+
+    /// Deterministic-clock variant of [`Self::copy_merged_texts`].
+    pub fn copy_merged_texts_at(
+        &self,
+        ids: &[String],
+        separator: &str,
+        now_ms: i64,
+    ) -> ClipboardResult<MergedTextCopyOutcome> {
+        if ids.is_empty() {
+            return Err(ClipboardError::EmptySelection);
+        }
+
+        let plan = self.prepare_merged_text(ids, separator)?;
+        if !plan.complete
+            && let Some(first_issue) = plan.issues.into_iter().next()
+        {
+            return Err(match first_issue.kind {
+                MergeClipIssueKind::NotFound => ClipboardError::NotFound(first_issue.id),
+                MergeClipIssueKind::UnsupportedKind => {
+                    ClipboardError::UnsupportedItem(first_issue.message)
+                }
+                MergeClipIssueKind::PrivacyBlocked => ClipboardError::PrivacyBlocked {
+                    id: first_issue.id,
+                    source_app: first_issue.source_app.unwrap_or_default(),
+                },
+                MergeClipIssueKind::TruncatedLegacy
+                | MergeClipIssueKind::MissingBlob
+                | MergeClipIssueKind::IntegrityMismatch => ClipboardError::IncompleteText {
+                    id: first_issue.id,
+                    reason: first_issue.message,
+                },
+            });
+        }
+
+        let sha256 = sha256_hex(plan.merged_text.as_bytes());
+        self.copy_plain_text_at(&plan.merged_text, true, now_ms)?;
+
+        Ok(MergedTextCopyOutcome {
+            item_count: plan.entries.len(),
+            byte_size: plan.total_bytes,
+            char_count: plan.total_chars,
+            sha256,
+        })
     }
 
     /// Writes arbitrary plain text (for example a calculator result) to the OS clipboard

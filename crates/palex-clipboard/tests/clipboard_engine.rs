@@ -10,9 +10,10 @@ use palex_clipboard::{
     BlobStore, CaptureOutcome, ClipListOrder, ClipListQuery, ClipboardConfig, ClipboardError,
     ClipboardService, ClipboardStore, ClipboardWatcher, DEFAULT_DENYLIST_APPS,
     DEFAULT_ECHO_WINDOW_MS, DEFAULT_POLL_INTERVAL, DEFAULT_THUMB_LRU_MAX_BYTES,
-    MAX_THUMB_ENCODED_BYTES, MemoryClipboardBackend, NewClipItem, PrivacyDecision, PrivacyPolicy,
-    StoredClipItem, THUMB_MAX_EDGE_PX, ThumbnailLruCache, build_preview_text, is_concealed_marker,
-    sha256_hex, truncate_utf8_bytes,
+    MAX_THUMB_ENCODED_BYTES, MemoryClipboardBackend, MergeClipIssueKind, NewClipItem,
+    PrivacyDecision, PrivacyPolicy, StoredClipItem, THUMB_MAX_EDGE_PX, ThumbnailLruCache,
+    build_preview_text, is_concealed_marker, is_text_entry_complete_fast, sha256_hex,
+    truncate_utf8_bytes,
 };
 use palex_protocol::{
     ClipKind, DevicePlatform, MACOS_CONCEALED_MARKERS, MAX_BLOB_BYTES, MAX_INLINE_TEXT_BYTES,
@@ -1308,4 +1309,287 @@ fn large_text_over_64kib_across_utf8_boundaries_restores_byte_exact_and_keeps_pr
     // Deleting the entry cleans up the on-disk full-text blob cleanly.
     assert!(restarted.delete_item(&captured.id).expect("delete large text"));
     assert!(!Path::new(text_blob_path).exists());
+}
+
+#[test]
+fn ordered_merge_reads_full_large_utf8_text_reorders_separators_and_preserves_clipboard_on_cancel() {
+    let dir = TempDir::new().expect("tempdir");
+    let backend = Arc::new(MemoryClipboardBackend::new());
+    let config = ClipboardConfig::new(dir.path(), "win-merge-test");
+    let service = ClipboardService::new(config, backend.clone()).expect("create service");
+
+    let text_a = "Alpha header \u{4e00}\u{53f7}".to_string();
+
+    // Entry B exceeds 64 KiB and straddles a 4-byte UTF-8 codepoint across byte offset 65536.
+    let mut text_b = "b".repeat(MAX_INLINE_TEXT_BYTES - 2);
+    text_b.push('\u{1F680}');
+    for i in 0..2_500 {
+        text_b.push_str("\u{4e2d}\u{6587}-");
+        if i % 500 == 0 {
+            text_b.push('\n');
+        }
+    }
+    text_b.push_str("LARGE-TAIL-SENTINEL-\u{1F389}");
+    assert!(text_b.len() > MAX_INLINE_TEXT_BYTES);
+    assert!(!text_b.is_char_boundary(MAX_INLINE_TEXT_BYTES));
+
+    let text_c = "Gamma line 1\nGamma line 2".to_string();
+
+    backend.push_text(
+        text_a.clone(),
+        vec!["CF_UNICODETEXT".to_string()],
+        Some("Notes".to_string()),
+        None,
+    );
+    let clip_a = match service.poll_once_at(1_000).expect("poll a") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured for A, got {other:?}"),
+    };
+
+    backend.push_text(
+        text_b.clone(),
+        vec!["CF_UNICODETEXT".to_string()],
+        Some("Code".to_string()),
+        None,
+    );
+    let clip_b = match service.poll_once_at(2_000).expect("poll b") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured for B, got {other:?}"),
+    };
+    assert!(clip_b.blob_path.is_some());
+    assert!(is_text_entry_complete_fast(&clip_b));
+
+    backend.push_text(
+        text_c.clone(),
+        vec!["CF_UNICODETEXT".to_string()],
+        Some("Terminal".to_string()),
+        None,
+    );
+    let clip_c = match service.poll_once_at(3_000).expect("poll c") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured for C, got {other:?}"),
+    };
+
+    // Place a sentinel on the OS clipboard before starting preview/cancel checks.
+    backend.push_text(
+        "ORIGINAL-CLIPBOARD-UNTOUCHED",
+        vec!["CF_UNICODETEXT".to_string()],
+        Some("Notes".to_string()),
+        None,
+    );
+    let writes_before = backend.written_texts().len();
+
+    // Reorder selected items to [C, A, B] and verify newline, blank line, space, and custom separators.
+    let reordered_ids = vec![clip_c.id.clone(), clip_a.id.clone(), clip_b.id.clone()];
+    for sep in ["\n", "\n\n", " ", " ||| "] {
+        let plan = service
+            .prepare_merged_text(&reordered_ids, sep)
+            .expect("prepare merged preview");
+        let expected = format!("{text_c}{sep}{text_a}{sep}{text_b}");
+        assert!(plan.complete, "expected complete plan for separator {sep:?}");
+        assert!(plan.issues.is_empty());
+        assert_eq!(plan.entries.len(), 3);
+        assert_eq!(plan.entries[0].id, clip_c.id);
+        assert_eq!(plan.entries[1].id, clip_a.id);
+        assert_eq!(plan.entries[2].id, clip_b.id);
+        assert_eq!(plan.merged_text.as_bytes(), expected.as_bytes());
+        assert_eq!(plan.total_bytes, expected.len() as u64);
+        assert_eq!(plan.total_chars, expected.chars().count());
+    }
+
+    // Cancel path: previewing without committing copy leaves OS clipboard untouched.
+    assert_eq!(backend.written_texts().len(), writes_before);
+
+    // Commit copy with custom separator and verify final clipboard content matches preview byte-for-byte.
+    let final_sep = "\n---\n";
+    let expected_plan = service
+        .prepare_merged_text(&reordered_ids, final_sep)
+        .expect("final preview");
+    let outcome = service
+        .copy_merged_texts_at(&reordered_ids, final_sep, 5_000)
+        .expect("copy merged texts");
+
+    assert_eq!(outcome.item_count, 3);
+    assert_eq!(outcome.byte_size, expected_plan.total_bytes);
+    assert_eq!(outcome.char_count, expected_plan.total_chars);
+    assert_eq!(
+        outcome.sha256,
+        sha256_hex(expected_plan.merged_text.as_bytes())
+    );
+
+    let copied = backend
+        .written_texts()
+        .pop()
+        .expect("merged text written to OS clipboard");
+    assert_eq!(copied.as_bytes(), expected_plan.merged_text.as_bytes());
+
+    // Immediate re-poll must be echo-suppressed so merged copy does not loop.
+    assert!(matches!(
+        service.poll_once_at(5_400).expect("echo check"),
+        CaptureOutcome::SuppressedEcho { ref sha256 } if sha256 == &outcome.sha256
+    ));
+}
+
+#[test]
+fn ordered_merge_blocks_legacy_truncated_missing_blob_non_text_and_privacy_denied_entries() {
+    let dir = TempDir::new().expect("tempdir");
+    let backend = Arc::new(MemoryClipboardBackend::new());
+    let config = ClipboardConfig::new(dir.path(), "win-merge-guard");
+    let service = ClipboardService::new(config, backend.clone()).expect("create service");
+
+    // 1. Capture one valid short text clip and one valid >64 KiB text clip (whose blob we will delete).
+    backend.push_text(
+        "Complete clip",
+        vec!["CF_UNICODETEXT".to_string()],
+        Some("Notes".to_string()),
+        None,
+    );
+    let complete_clip = match service.poll_once_at(1_000).expect("poll complete") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured, got {other:?}"),
+    };
+
+    let huge_text = "z".repeat(MAX_INLINE_TEXT_BYTES + 2_048);
+    backend.push_text(
+        huge_text,
+        vec!["CF_UNICODETEXT".to_string()],
+        Some("Editor".to_string()),
+        None,
+    );
+    let missing_blob_clip = match service.poll_once_at(2_000).expect("poll huge") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured, got {other:?}"),
+    };
+    let blob_path = missing_blob_clip
+        .blob_path
+        .as_deref()
+        .expect("large text blob path");
+    std::fs::remove_file(blob_path).expect("remove text blob to simulate missing file");
+    assert!(!is_text_entry_complete_fast(&missing_blob_clip));
+
+    // 2. Capture one image clip to verify non-text rejection.
+    let img_bytes = encode_gradient_image(16, 16, ImageFormat::Png);
+    backend.push_image(
+        img_bytes,
+        "image/png",
+        Vec::new(),
+        Some("Preview".to_string()),
+        None,
+    );
+    let image_clip = match service.poll_once_at(3_000).expect("poll image") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured image, got {other:?}"),
+    };
+
+    // 3. Capture a text clip from an app that the user later adds to the privacy denylist.
+    backend.push_text(
+        "Sensitive note from VaultApp",
+        vec!["CF_UNICODETEXT".to_string()],
+        Some("VaultApp".to_string()),
+        None,
+    );
+    let later_denied_clip = match service.poll_once_at(4_000).expect("poll vault") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected Captured vault clip, got {other:?}"),
+    };
+
+    // 4. Insert a legacy truncated >64 KiB text item directly in SQLite (no blob_path, inline < byte_size).
+    let legacy_full = "legacy-".repeat(12_000);
+    let legacy_truncated = truncate_utf8_bytes(&legacy_full, MAX_INLINE_TEXT_BYTES);
+    assert!(legacy_truncated.len() < legacy_full.len());
+    let legacy_clip = {
+        let store = ClipboardStore::open(dir.path().join("clipboard.db")).expect("open store");
+        store
+            .insert_or_bump(NewClipItem {
+                id: Some("legacy-truncated-1".to_string()),
+                kind: ClipKind::Text,
+                mime: "text/plain".to_string(),
+                sha256: sha256_hex(legacy_full.as_bytes()),
+                byte_size: legacy_full.len() as u64,
+                preview_text: "Legacy truncated entry".to_string(),
+                inline_text: Some(legacy_truncated.clone()),
+                thumb_b64: None,
+                blob_path: None,
+                image_width: None,
+                image_height: None,
+                origin_device_id: "old-device".to_string(),
+                origin_platform: DevicePlatform::Windows,
+                source_app: Some("Notepad".to_string()),
+                now_ms: 5_000,
+                pinned: false,
+            })
+            .expect("insert legacy truncated clip")
+    };
+    assert!(!is_text_entry_complete_fast(&legacy_clip));
+
+    // Legacy truncated entry: preview flags TruncatedLegacy, copy fails and does NOT write to clipboard.
+    let legacy_ids = vec![complete_clip.id.clone(), legacy_clip.id.clone()];
+    let legacy_plan = service
+        .prepare_merged_text(&legacy_ids, "\n")
+        .expect("prepare legacy plan");
+    assert!(!legacy_plan.complete);
+    assert_eq!(legacy_plan.issues.len(), 1);
+    assert_eq!(
+        legacy_plan.issues[0].kind,
+        MergeClipIssueKind::TruncatedLegacy
+    );
+    assert_eq!(
+        legacy_plan.issues[0].stored_bytes,
+        Some(legacy_truncated.len() as u64)
+    );
+    assert_eq!(
+        legacy_plan.issues[0].expected_bytes,
+        Some(legacy_full.len() as u64)
+    );
+    assert!(matches!(
+        service.copy_merged_texts_at(&legacy_ids, "\n", 6_000),
+        Err(ClipboardError::IncompleteText { ref id, .. }) if id == &legacy_clip.id
+    ));
+    assert!(backend.written_texts().is_empty());
+
+    // Missing disk blob file: preview flags MissingBlob, copy fails and does NOT write to clipboard.
+    let missing_blob_ids = vec![complete_clip.id.clone(), missing_blob_clip.id.clone()];
+    let missing_plan = service
+        .prepare_merged_text(&missing_blob_ids, "\n")
+        .expect("prepare missing blob plan");
+    assert!(!missing_plan.complete);
+    assert_eq!(missing_plan.issues[0].kind, MergeClipIssueKind::MissingBlob);
+    assert!(matches!(
+        service.copy_merged_texts_at(&missing_blob_ids, "\n", 6_100),
+        Err(ClipboardError::IncompleteText { ref id, .. }) if id == &missing_blob_clip.id
+    ));
+    assert!(backend.written_texts().is_empty());
+
+    // Non-text image entry: preview flags UnsupportedKind, copy fails cleanly.
+    let img_ids = vec![complete_clip.id.clone(), image_clip.id.clone()];
+    let img_plan = service
+        .prepare_merged_text(&img_ids, "\n")
+        .expect("prepare image plan");
+    assert!(!img_plan.complete);
+    assert_eq!(img_plan.issues[0].kind, MergeClipIssueKind::UnsupportedKind);
+    assert!(matches!(
+        service.copy_merged_texts_at(&img_ids, "\n", 6_200),
+        Err(ClipboardError::UnsupportedItem(_))
+    ));
+    assert!(backend.written_texts().is_empty());
+
+    // Active privacy denylist updated to block VaultApp: preview flags PrivacyBlocked and omits text.
+    service
+        .replace_denylist(["VaultApp"])
+        .expect("update denylist");
+    let denied_ids = vec![complete_clip.id.clone(), later_denied_clip.id.clone()];
+    let denied_plan = service
+        .prepare_merged_text(&denied_ids, "\n")
+        .expect("prepare denied plan");
+    assert!(!denied_plan.complete);
+    assert_eq!(
+        denied_plan.issues[0].kind,
+        MergeClipIssueKind::PrivacyBlocked
+    );
+    assert!(!denied_plan.merged_text.contains("Sensitive note from VaultApp"));
+    assert!(matches!(
+        service.copy_merged_texts_at(&denied_ids, "\n", 6_300),
+        Err(ClipboardError::PrivacyBlocked { ref source_app, .. }) if source_app == "VaultApp"
+    ));
+    assert!(backend.written_texts().is_empty());
 }

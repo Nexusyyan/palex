@@ -460,3 +460,31 @@ export function DownloadIcon(props: IconProps) {
     </BaseSvg>
   );
 }
+
+export function ChevronUpIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="m6 15 6-6 6 6" />
+    </BaseSvg>
+  );
+}
+
+export function ChevronDownIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="m6 9 6 6 6-6" />
+    </BaseSvg>
+  );
+}
+
+export function ListChecksIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="m3.5 6.5 1.8 1.8 3.2-3.4" />
+      <path d="m3.5 12.5 1.8 1.8 3.2-3.4" />
+      <path d="M12 6.5h8.5" />
+      <path d="M12 12.5h8.5" />
+      <path d="M4 18.5h16.5" />
+    </BaseSvg>
+  );
+}

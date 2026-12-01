@@ -35,5 +35,7 @@ pub use store::{
 };
 pub use watcher::{
     CaptureOutcome, ClipboardConfig, ClipboardService, ClipboardWatcher, DEFAULT_ECHO_WINDOW_MS,
-    DEFAULT_MAX_UNPINNED_ITEMS, DEFAULT_POLL_INTERVAL, DEFAULT_RETENTION_DAYS, now_epoch_ms,
+    DEFAULT_MAX_UNPINNED_ITEMS, DEFAULT_POLL_INTERVAL, DEFAULT_RETENTION_DAYS,
+    MAX_MERGED_TEXT_BYTES, MergeClipIssue, MergeClipIssueKind, MergedClipEntrySummary,
+    MergedTextCopyOutcome, MergedTextPlan, is_text_entry_complete_fast, now_epoch_ms,
 };

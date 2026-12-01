@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use palex_clipboard::{
     CaptureOutcome, ClipListOrder, ClipListQuery, ClipboardService, ClipboardWatcher,
-    StoredClipItem,
+    MergedTextCopyOutcome, MergedTextPlan, StoredClipItem, is_text_entry_complete_fast,
 };
 use palex_core::{
     CMD_CHECK_UPDATES, CMD_CLEAR_CLIPBOARD, CMD_QUIT, CMD_REFRESH_APPS, CMD_SETTINGS,
@@ -74,6 +74,10 @@ pub enum ExecuteMode {
     CopyPlain,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// CamelCase clipboard entry DTO matching `ClipboardEntryDto` in `src/types/ipc.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,10 +98,13 @@ pub struct ClipboardEntryDto {
     pub source_app: Option<String>,
     pub created_at_ms: i64,
     pub pinned: bool,
+    #[serde(default = "default_true")]
+    pub is_text_complete: bool,
 }
 
 impl From<StoredClipItem> for ClipboardEntryDto {
     fn from(item: StoredClipItem) -> Self {
+        let is_text_complete = is_text_entry_complete_fast(&item);
         let thumb_data_url = item.thumb_b64.map(|raw| {
             if raw.starts_with("data:") {
                 raw
@@ -122,6 +129,7 @@ impl From<StoredClipItem> for ClipboardEntryDto {
             source_app: item.source_app,
             created_at_ms: item.last_used_at_ms.max(item.created_at_ms),
             pinned: item.pinned,
+            is_text_complete,
         }
     }
 }
@@ -1057,6 +1065,38 @@ impl DesktopState {
         Ok(ClearUnpinnedClipsResponse { removed_count })
     }
 
+    /// Builds a verified, byte-exact merged text preview from ordered clipboard entry IDs
+    /// (accepting raw IDs or `"clip:<id>"`) without touching the OS clipboard.
+    pub fn preview_merged_clips(
+        &self,
+        ids: &[String],
+        separator: &str,
+    ) -> Result<MergedTextPlan, String> {
+        let raw_ids: Vec<String> = ids
+            .iter()
+            .map(|id| strip_clip_prefix(id).to_string())
+            .collect();
+        self.clipboard
+            .prepare_merged_text(&raw_ids, separator)
+            .map_err(|err| format!("failed to preview merged clips: {err}"))
+    }
+
+    /// Validates completeness and privacy policy, then writes the ordered merged text
+    /// byte-for-byte to the OS clipboard with EchoGuard armed.
+    pub fn copy_merged_clips(
+        &self,
+        ids: &[String],
+        separator: &str,
+    ) -> Result<MergedTextCopyOutcome, String> {
+        let raw_ids: Vec<String> = ids
+            .iter()
+            .map(|id| strip_clip_prefix(id).to_string())
+            .collect();
+        self.clipboard
+            .copy_merged_texts(&raw_ids, separator)
+            .map_err(|err| format!("failed to copy merged clips: {err}"))
+    }
+
     fn stamp_secret_flags(&self, settings: AppSettings) -> AppSettings {
         let has_token = self.token_store.has_token().unwrap_or(false);
         let has_lan_secret = self.token_store.has_lan_secret().unwrap_or(false);
@@ -1874,5 +1914,117 @@ mod tests {
                 .as_bytes(),
             large_text.as_bytes()
         );
+    }
+
+    #[test]
+    fn preview_and_copy_merged_clips_support_prefixed_ids_large_utf8_and_incomplete_guard() {
+        let (tmp, backend, state) = build_test_state();
+
+        backend.push_text("First item", Vec::new(), Some("Notes".to_string()), None);
+        let first = match state.clipboard().poll_once_at(1_000).expect("poll 1") {
+            palex_clipboard::CaptureOutcome::Captured(item) => *item,
+            other => panic!("expected Captured, got {other:?}"),
+        };
+
+        let mut large_text = "m".repeat(palex_protocol::MAX_INLINE_TEXT_BYTES - 1);
+        large_text.push_str("\u{4e2d}\u{6587}-\u{1F680}-");
+        large_text.push_str(&"chunk-".repeat(600));
+        large_text.push_str("MERGE-END");
+        backend.push_text(
+            large_text.clone(),
+            Vec::new(),
+            Some("Code".to_string()),
+            None,
+        );
+        let second = match state.clipboard().poll_once_at(2_000).expect("poll 2") {
+            palex_clipboard::CaptureOutcome::Captured(item) => *item,
+            other => panic!("expected Captured, got {other:?}"),
+        };
+
+        backend.push_text("Third item", Vec::new(), Some("Terminal".to_string()), None);
+        let third = match state.clipboard().poll_once_at(3_000).expect("poll 3") {
+            palex_clipboard::CaptureOutcome::Captured(item) => *item,
+            other => panic!("expected Captured, got {other:?}"),
+        };
+
+        // Preview reordered prefixed IDs without modifying the OS clipboard.
+        let ordered = vec![
+            format!("clip:{}", third.id),
+            format!("clip:{}", first.id),
+            format!("clip:{}", second.id),
+        ];
+        let plan = state
+            .preview_merged_clips(&ordered, "\n\n")
+            .expect("preview merged");
+        let expected = format!("Third item\n\nFirst item\n\n{large_text}");
+        assert!(plan.complete);
+        assert_eq!(plan.merged_text.as_bytes(), expected.as_bytes());
+        assert!(backend.written_texts().is_empty());
+
+        // Copy merged clips writes byte-exact payload to OS clipboard.
+        let outcome = state
+            .copy_merged_clips(&ordered, "\n\n")
+            .expect("copy merged");
+        assert_eq!(outcome.item_count, 3);
+        assert_eq!(outcome.byte_size, expected.len() as u64);
+        assert_eq!(
+            backend
+                .written_texts()
+                .last()
+                .expect("written merged text")
+                .as_bytes(),
+            expected.as_bytes()
+        );
+
+        // Insert a legacy truncated entry and verify search_palette marks it incomplete and copy fails.
+        let legacy_full = "legacy-body-".repeat(7_000);
+        let legacy_inline = palex_clipboard::truncate_utf8_bytes(
+            &legacy_full,
+            palex_protocol::MAX_INLINE_TEXT_BYTES,
+        );
+        {
+            let store =
+                palex_clipboard::ClipboardStore::open(tmp.path().join("clipboard").join("clipboard.db"))
+                    .expect("open db");
+            store
+                .insert_or_bump(palex_clipboard::NewClipItem {
+                    id: Some("legacy-state-1".to_string()),
+                    kind: ClipKind::Text,
+                    mime: "text/plain".to_string(),
+                    sha256: palex_clipboard::sha256_hex(legacy_full.as_bytes()),
+                    byte_size: legacy_full.len() as u64,
+                    preview_text: "Legacy truncated state entry".to_string(),
+                    inline_text: Some(legacy_inline),
+                    thumb_b64: None,
+                    blob_path: None,
+                    image_width: None,
+                    image_height: None,
+                    origin_device_id: "legacy-win".to_string(),
+                    origin_platform: DevicePlatform::Windows,
+                    source_app: Some("Notes".to_string()),
+                    now_ms: 4_000,
+                    pinned: false,
+                })
+                .expect("insert legacy");
+        }
+
+        let search = state
+            .search_palette("", PaletteTab::Clipboard, 20)
+            .expect("search clipboard");
+        let legacy_dto = search
+            .items
+            .iter()
+            .find_map(|i| i.clip.as_ref().filter(|c| c.id == "legacy-state-1"))
+            .expect("legacy clip present in search");
+        assert!(!legacy_dto.is_text_complete);
+
+        let writes_before_blocked = backend.written_texts().len();
+        let blocked_ids = vec![format!("clip:{}", first.id), "clip:legacy-state-1".to_string()];
+        let blocked_plan = state
+            .preview_merged_clips(&blocked_ids, "\n")
+            .expect("preview blocked");
+        assert!(!blocked_plan.complete);
+        assert!(state.copy_merged_clips(&blocked_ids, "\n").is_err());
+        assert_eq!(backend.written_texts().len(), writes_before_blocked);
     }
 }

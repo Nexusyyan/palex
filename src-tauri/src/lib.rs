@@ -273,6 +273,8 @@ pub fn run() {
             commands::toggle_pin_clip,
             commands::delete_clip,
             commands::clear_unpinned_clips,
+            commands::preview_merged_clips,
+            commands::copy_merged_clips,
             commands::refresh_app_index,
             commands::get_settings,
             commands::update_settings,

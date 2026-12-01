@@ -166,6 +166,7 @@ export interface ClipboardEntryDto {
   sourceApp?: string | null;
   createdAtMs: number;
   pinned: boolean;
+  isTextComplete?: boolean;
 }
 
 export interface PaletteResultItem {
@@ -518,4 +519,54 @@ export interface DeleteClipParams {
 
 export interface UpdateSettingsParams {
   settings: AppSettings;
+}
+
+export type MergeSeparatorPreset = "newline" | "blank_line" | "space" | "custom";
+
+export type MergeClipIssueKind =
+  | "not_found"
+  | "unsupported_kind"
+  | "truncated_legacy"
+  | "missing_blob"
+  | "integrity_mismatch"
+  | "privacy_blocked";
+
+export interface MergeClipIssueDto {
+  id: string;
+  previewText?: string | null;
+  kind: MergeClipIssueKind;
+  storedBytes?: number | null;
+  expectedBytes?: number | null;
+  sourceApp?: string | null;
+  message: string;
+}
+
+export interface MergedClipEntrySummaryDto {
+  id: string;
+  previewText: string;
+  byteSize: number;
+  complete: boolean;
+  sourceApp?: string | null;
+}
+
+export interface MergeClipsPreviewDto {
+  entries: MergedClipEntrySummaryDto[];
+  separator: string;
+  mergedText: string;
+  totalBytes: number;
+  totalChars: number;
+  complete: boolean;
+  issues: MergeClipIssueDto[];
+}
+
+export interface CopyMergedClipsResponse {
+  itemCount: number;
+  byteSize: number;
+  charCount: number;
+  sha256: string;
+}
+
+export interface MergeClipsParams {
+  ids: string[];
+  separator: string;
 }

@@ -730,6 +730,91 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   color: var(--ui-accent-text);
 }
 
+.palex-multiselect-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--ui-radius-pill);
+  border: 1px solid var(--ui-border-subtle);
+  background-color: var(--ui-bg-surface);
+  color: var(--ui-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.palex-multiselect-toggle:hover {
+  background-color: var(--ui-bg-hover);
+  border-color: var(--ui-border-control);
+  color: var(--ui-text-primary);
+}
+
+.palex-multiselect-toggle--active {
+  background-color: var(--ui-accent);
+  border-color: var(--ui-accent);
+  color: var(--ui-on-accent);
+  box-shadow: var(--ui-shadow-control);
+}
+
+.palex-multiselect-toggle--active:hover {
+  background-color: var(--ui-accent-hover, var(--ui-accent));
+  border-color: var(--ui-accent-hover, var(--ui-accent));
+  color: var(--ui-on-accent);
+}
+
+.palex-row--merge-selected {
+  background-color: var(--ui-accent-soft);
+}
+
+.palex-row--merge-selected.palex-row--selected {
+  background-color: var(--ui-accent-soft);
+  box-shadow: inset 0 0 0 1px var(--ui-border-control);
+}
+
+.palex-row-order-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: var(--ui-radius-xs);
+}
+
+.palex-row-order-pill {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1.5px solid var(--ui-border-control);
+  background-color: var(--ui-bg-surface);
+  color: var(--ui-on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  transition: background-color 120ms ease, border-color 120ms ease, transform 120ms ease;
+}
+
+.palex-row-order-btn:hover .palex-row-order-pill {
+  border-color: var(--ui-accent);
+}
+
+.palex-row-order-btn--selected .palex-row-order-pill {
+  background-color: var(--ui-accent);
+  border-color: var(--ui-accent);
+  color: var(--ui-on-accent);
+  box-shadow: var(--ui-shadow-control);
+}
+
 .palex-body {
   flex: 1;
   min-height: 0;
@@ -1017,6 +1102,319 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
 
 .palex-preview-actions .palex-btn {
   flex: 1;
+}
+
+/* Ordered Multi-Select Clipboard Merge Pane */
+.palex-merge-pane {
+  width: 286px;
+}
+
+.palex-merge-header {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--ui-border-subtle);
+}
+
+.palex-merge-heading {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ui-text-primary);
+}
+
+.palex-merge-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 7px 10px 8px;
+}
+
+.palex-merge-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 6px;
+  padding: 20px 10px;
+}
+
+.palex-merge-empty-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 2px;
+}
+
+.palex-merge-empty-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ui-text-primary);
+}
+
+.palex-merge-empty-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ui-text-secondary);
+  text-wrap: pretty;
+}
+
+.palex-merge-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 106px;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+
+.palex-merge-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 5px;
+  border-radius: 9px;
+  background-color: var(--ui-bg-surface);
+  border: 1px solid var(--ui-border-subtle);
+  box-shadow: var(--ui-shadow-card);
+}
+
+.palex-merge-item--blocked {
+  border-color: var(--ui-danger);
+  background-color: var(--ui-danger-soft);
+}
+
+.palex-merge-order-badge {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  background-color: var(--ui-accent);
+  color: var(--ui-on-accent);
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.palex-merge-item--blocked .palex-merge-order-badge {
+  background-color: var(--ui-danger);
+}
+
+.palex-merge-item-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.palex-merge-item-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ui-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.palex-merge-item-size {
+  font-size: 10px;
+  color: var(--ui-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.palex-merge-item-flag {
+  font-size: 9.5px;
+  height: 16px;
+  padding: 0 5px;
+  flex-shrink: 0;
+}
+
+.palex-merge-item-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.palex-merge-ctrl-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
+
+.palex-merge-ctrl-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.palex-merge-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.palex-merge-section-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--ui-text-muted);
+}
+
+.palex-merge-sep-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.palex-merge-sep-btn {
+  flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 25px;
+  padding: 0 6px;
+  border-radius: 8px;
+  border: 1px solid var(--ui-border-subtle);
+  background-color: var(--ui-bg-surface);
+  color: var(--ui-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.palex-merge-sep-btn:hover {
+  background-color: var(--ui-bg-hover);
+  border-color: var(--ui-border-control);
+  color: var(--ui-text-primary);
+}
+
+.palex-merge-sep-btn--active {
+  background-color: var(--ui-accent-soft);
+  border-color: var(--ui-accent);
+  color: var(--ui-accent-text);
+}
+
+.palex-merge-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.palex-merge-custom-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ui-text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.palex-merge-custom-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--ui-border-control);
+  background-color: var(--ui-bg-surface);
+  color: var(--ui-text-primary);
+  font-family: var(--ui-font-mono);
+  font-size: 11.5px;
+}
+
+.palex-merge-custom-input:focus {
+  outline: none;
+  border-color: var(--ui-accent);
+  box-shadow: 0 0 0 2px var(--ui-accent-soft);
+}
+
+.palex-merge-alert {
+  padding: 7px 9px;
+  border-radius: 9px;
+  background-color: var(--notion-rose-bg);
+  color: var(--notion-rose-fg);
+  border: 1px solid var(--ui-danger);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.38;
+}
+
+.palex-merge-alert-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+}
+
+.palex-merge-alert-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.palex-merge-alert-detail,
+.palex-merge-alert-hint {
+  margin: 0;
+  opacity: 0.92;
+}
+
+.palex-merge-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.palex-merge-preview-stats {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ui-text-muted);
+}
+
+.palex-merge-preview-box {
+  margin: 0;
+  padding: 7px 9px;
+  max-height: 86px;
+  min-height: 44px;
+  overflow-y: auto;
+  font-family: var(--ui-font-mono);
+  font-size: 11px;
+  line-height: 1.42;
+}
+
+.palex-merge-footer {
+  gap: 6px;
+  padding: 7px 10px 8px;
+}
+
+.palex-merge-footer .palex-btn:first-child {
+  flex: 0 0 auto;
+}
+
+.palex-merge-footer .palex-btn--primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
 }
 
 /* Unified Detail Pane Variants (FileMeta, Translation, ColorSwatch, RichText, TerminalStream) */

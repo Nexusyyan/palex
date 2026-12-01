@@ -7,6 +7,7 @@ import type {
   ClearProviderSecretResponse,
   ClearUnpinnedClipsResponse,
   ClipboardEntryDto,
+  CopyMergedClipsResponse,
   CurrencyRatesRefreshDto,
   DeleteClipParams,
   DeleteClipResponse,
@@ -18,6 +19,10 @@ import type {
   FileSearchTestDto,
   LanPeerDto,
   LocaleCode,
+  MergeClipIssueDto,
+  MergeClipsParams,
+  MergeClipsPreviewDto,
+  MergedClipEntrySummaryDto,
   PaletteResultItem,
   PaletteSearchResponse,
   QuicklinkConfig,
@@ -1208,21 +1213,64 @@ function decodeBase64UrlJson(segment: string): string {
   }
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).byteLength;
+}
+
+function mockSha256Hex(text: string): string {
+  const bytes = UTF8_ENCODER.encode(text);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < bytes.length; i += 1) {
+    h1 ^= bytes[i];
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= bytes[i] ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const partA = (h1 >>> 0).toString(16).padStart(8, "0");
+  const partB = (h2 >>> 0).toString(16).padStart(8, "0");
+  return `${partA}${partB}`.repeat(4);
+}
+
+function isSourceAppDenied(sourceApp: string | null | undefined, denylist: readonly string[]): boolean {
+  const candidate = sourceApp?.trim().toLowerCase();
+  if (!candidate) return false;
+  return denylist.some((rule) => {
+    const normalized = rule.trim().toLowerCase();
+    return normalized.length > 0 && candidate.includes(normalized);
+  });
+}
+
 function createInitialClips(nowMs: number): ClipboardEntryDto[] {
+  const rustLintText = "cargo clippy --workspace --all-targets -- -D warnings";
+  const tauriUrlText = "https://v2.tauri.app/develop/calling-rust/";
+  const releaseNotesText = [
+    "Phase 1 launch checklist:",
+    "- Verify < 1.5 idle wakeups/s on macOS and Windows",
+    "- Enforce ConcealedType / TransientType privacy guard",
+    "- Confirm 64px icon disk cache cap and <= 16 MB thumbnail LRU",
+    "- Run dual-theme contrast review in Light and Dark",
+  ].join("\n");
+  const colorTokensText =
+    "Warm Paper Studio accents: Terracotta #cf4529 (Light) and Coral #f0785d (Dark) over warm linen #f5f3ef and espresso charcoal #1f1e1c.";
+
   return [
     {
       id: "clip:rust-lint",
       kind: "text",
       mime: "text/plain",
       sha256: "9b4a2f7e81d0c35e4a1c8b92f0d7e3148a9c61b0e2f3a7d5c8910e4b7a2c6f11",
-      byteSize: 54,
-      previewText: "cargo clippy --workspace --all-targets -- -D warnings",
-      inlineText: "cargo clippy --workspace --all-targets -- -D warnings",
+      byteSize: utf8ByteLength(rustLintText),
+      previewText: rustLintText,
+      inlineText: rustLintText,
       originDeviceId: "studio-macbook",
       originPlatform: "macos",
       sourceApp: "Visual Studio Code",
       createdAtMs: nowMs - 3 * 60 * 1000,
       pinned: true,
+      isTextComplete: true,
     },
     {
       id: "clip:palette-spec-img",
@@ -1245,41 +1293,38 @@ function createInitialClips(nowMs: number): ClipboardEntryDto[] {
       sourceApp: "Photos",
       createdAtMs: nowMs - 14 * 60 * 1000,
       pinned: true,
+      isTextComplete: true,
     },
     {
       id: "clip:tauri-ipc-url",
       kind: "text",
       mime: "text/plain",
       sha256: "7c29e1b5a4d0f8362e91c4b7a805d3f16e2a9c4b7d10e5f83a2c6b9d0e4f1a83",
-      byteSize: 44,
-      previewText: "https://v2.tauri.app/develop/calling-rust/",
-      inlineText: "https://v2.tauri.app/develop/calling-rust/",
+      byteSize: utf8ByteLength(tauriUrlText),
+      previewText: tauriUrlText,
+      inlineText: tauriUrlText,
       originDeviceId: "studio-macbook",
       originPlatform: "macos",
       sourceApp: "Arc",
       createdAtMs: nowMs - 28 * 60 * 1000,
       pinned: false,
+      isTextComplete: true,
     },
     {
       id: "clip:release-notes",
       kind: "text",
       mime: "text/plain",
       sha256: "3a6c8e1f5b2d9047c1e3a5b8d2f46091a7c3e5b8d1f2a4c6e8b0d2f4a6c8e012",
-      byteSize: 218,
+      byteSize: utf8ByteLength(releaseNotesText),
       previewText:
         "Phase 1 launch checklist: verify <1.5 idle wakeups/s, enforce ConcealedType privacy guard, confirm 64px icon disk cache cap, and run dual-theme contrast review.",
-      inlineText: [
-        "Phase 1 launch checklist:",
-        "- Verify < 1.5 idle wakeups/s on macOS and Windows",
-        "- Enforce ConcealedType / TransientType privacy guard",
-        "- Confirm 64px icon disk cache cap and <= 16 MB thumbnail LRU",
-        "- Run dual-theme contrast review in Light and Dark",
-      ].join("\n"),
+      inlineText: releaseNotesText,
       originDeviceId: "workstation-win",
       originPlatform: "windows",
       sourceApp: "Windows Terminal",
       createdAtMs: nowMs - 2 * 60 * 60 * 1000,
       pinned: false,
+      isTextComplete: true,
     },
     {
       id: "clip:figma-card-img",
@@ -1302,22 +1347,22 @@ function createInitialClips(nowMs: number): ClipboardEntryDto[] {
       sourceApp: "Figma",
       createdAtMs: nowMs - 5 * 60 * 60 * 1000,
       pinned: false,
+      isTextComplete: true,
     },
     {
       id: "clip:color-tokens",
       kind: "text",
       mime: "text/plain",
       sha256: "6d2e4f8a1c3b5079e2d4f6a8c0b13579d2e4f6a8c0b1d3e5f7a9c1b3d5e7f901",
-      byteSize: 132,
-      previewText:
-        "Warm Paper Studio accents: Terracotta #cf4529 (Light) and Coral #f0785d (Dark) over warm linen #f5f3ef and espresso charcoal #1f1e1c.",
-      inlineText:
-        "Warm Paper Studio accents: Terracotta #cf4529 (Light) and Coral #f0785d (Dark) over warm linen #f5f3ef and espresso charcoal #1f1e1c.",
+      byteSize: utf8ByteLength(colorTokensText),
+      previewText: colorTokensText,
+      inlineText: colorTokensText,
       originDeviceId: "iphone-studio",
       originPlatform: "ios",
       sourceApp: "Notes",
       createdAtMs: nowMs - 26 * 60 * 60 * 1000,
       pinned: false,
+      isTextComplete: true,
     },
   ];
 }
@@ -1801,6 +1846,7 @@ function resolveInitialPreviewUpdateStatus(): UpdateStatusDto {
 
 class MockPalexBackend {
   private clips: ClipboardEntryDto[] = createInitialClips(Date.now());
+  private fullTextBlobs = new Map<string, string>();
   private settings: AppSettings = loadPersistedSettings();
   private syncToken: string | null =
     typeof window !== "undefined" &&
@@ -1849,6 +1895,7 @@ class MockPalexBackend {
   reset(overrides?: {
     settings?: Partial<AppSettings>;
     clips?: ClipboardEntryDto[];
+    fullTexts?: Record<string, string>;
     syncToken?: string | null;
     lanSecret?: string | null;
     syncStatus?: SyncStatusDto;
@@ -1859,6 +1906,12 @@ class MockPalexBackend {
     this.clips = overrides?.clips
       ? overrides.clips.map((c) => ({ ...c }))
       : createInitialClips(Date.now());
+    this.fullTextBlobs.clear();
+    if (overrides?.fullTexts) {
+      for (const [id, fullText] of Object.entries(overrides.fullTexts)) {
+        this.fullTextBlobs.set(id, fullText);
+      }
+    }
     const defaults = createDefaultSettings();
     this.syncToken = overrides?.syncToken ?? null;
     this.lanSecret = overrides?.lanSecret ?? null;
@@ -3351,7 +3404,7 @@ class MockPalexBackend {
             category: "clipboard",
             score: baseScore + pinnedBoost - idx * 10,
             matchIndices: [],
-            clip: { ...clip },
+            clip: { ...clip, isTextComplete: this.isClipTextComplete(clip) },
           });
         } else {
           const titleMatch = fuzzyScoreText(query, clip.previewText);
@@ -3373,7 +3426,7 @@ class MockPalexBackend {
               category: "clipboard",
               score: bestScore,
               matchIndices: titleMatch ? titleMatch.matchIndices : [],
-              clip: { ...clip },
+              clip: { ...clip, isTextComplete: this.isClipTextComplete(clip) },
             });
           }
         }
@@ -3697,7 +3750,8 @@ class MockPalexBackend {
       if (!clip) {
         return { action: "noop", message: "Clipboard item not found" };
       }
-      const copyPayload = clip.inlineText ?? clip.previewText;
+      const copyPayload =
+        this.fullTextBlobs.get(clip.id) ?? clip.inlineText ?? clip.previewText;
       await this.tryWriteBrowserClipboard(copyPayload);
       return {
         action: params.mode === "copy_plain" ? "copied_plain" : "copied_clip",
@@ -3991,6 +4045,7 @@ class MockPalexBackend {
   deleteClip(params: DeleteClipParams): DeleteClipResponse {
     const before = this.clips.length;
     this.clips = this.clips.filter((c) => c.id !== params.id);
+    this.fullTextBlobs.delete(params.id);
     const deleted = this.clips.length < before;
     if (deleted) {
       this.emitClipboardUpdated();
@@ -4000,12 +4055,287 @@ class MockPalexBackend {
 
   clearUnpinnedClips(): ClearUnpinnedClipsResponse {
     const before = this.clips.length;
+    const removedIds = this.clips.filter((c) => !c.pinned).map((c) => c.id);
     this.clips = this.clips.filter((c) => c.pinned);
+    for (const id of removedIds) {
+      this.fullTextBlobs.delete(id);
+    }
     const removedCount = before - this.clips.length;
     if (removedCount > 0) {
       this.emitClipboardUpdated();
     }
     return { removedCount };
+  }
+
+  private findClipById(rawOrPrefixedId: string): ClipboardEntryDto | undefined {
+    const stripped = rawOrPrefixedId.startsWith("clip:")
+      ? rawOrPrefixedId.slice(5)
+      : rawOrPrefixedId;
+    return this.clips.find(
+      (c) =>
+        c.id === rawOrPrefixedId ||
+        c.id === stripped ||
+        c.id === `clip:${stripped}`,
+    );
+  }
+
+  private getFullTextBlobFor(clip: ClipboardEntryDto): string | undefined {
+    const stripped = clip.id.startsWith("clip:") ? clip.id.slice(5) : clip.id;
+    return (
+      this.fullTextBlobs.get(clip.id) ??
+      this.fullTextBlobs.get(stripped) ??
+      this.fullTextBlobs.get(`clip:${stripped}`)
+    );
+  }
+
+  private isClipTextComplete(clip: ClipboardEntryDto): boolean {
+    if (clip.kind !== "text") {
+      return true;
+    }
+    const blob = this.getFullTextBlobFor(clip);
+    if (typeof blob === "string") {
+      return utf8ByteLength(blob) === clip.byteSize;
+    }
+    if (clip.blobPath) {
+      return false;
+    }
+    if (typeof clip.inlineText !== "string") {
+      return false;
+    }
+    return utf8ByteLength(clip.inlineText) === clip.byteSize;
+  }
+
+  previewMergedClips(params: MergeClipsParams): MergeClipsPreviewDto {
+    const separator = params.separator ?? "\n";
+    if (!params.ids || params.ids.length === 0) {
+      return {
+        entries: [],
+        separator,
+        mergedText: "",
+        totalBytes: 0,
+        totalChars: 0,
+        complete: true,
+        issues: [],
+      };
+    }
+
+    const entries: MergedClipEntrySummaryDto[] = [];
+    const issues: MergeClipIssueDto[] = [];
+    const resolvedParts: string[] = [];
+
+    for (const reqId of params.ids) {
+      const clip = this.findClipById(reqId);
+      if (!clip) {
+        issues.push({
+          id: reqId,
+          previewText: null,
+          kind: "not_found",
+          storedBytes: null,
+          expectedBytes: null,
+          sourceApp: null,
+          message: `Clipboard item "${reqId}" was not found in local history.`,
+        });
+        continue;
+      }
+
+      if (clip.kind !== "text") {
+        issues.push({
+          id: clip.id,
+          previewText: clip.previewText,
+          kind: "unsupported_kind",
+          storedBytes: null,
+          expectedBytes: clip.byteSize,
+          sourceApp: clip.sourceApp ?? null,
+          message: `Entry "${clip.previewText}" is not a plain text item and cannot be merged.`,
+        });
+        entries.push({
+          id: clip.id,
+          previewText: clip.previewText,
+          byteSize: clip.byteSize,
+          complete: false,
+          sourceApp: clip.sourceApp ?? null,
+        });
+        continue;
+      }
+
+      if (isSourceAppDenied(clip.sourceApp, this.settings.denylistApps)) {
+        issues.push({
+          id: clip.id,
+          previewText: clip.previewText,
+          kind: "privacy_blocked",
+          storedBytes: null,
+          expectedBytes: clip.byteSize,
+          sourceApp: clip.sourceApp ?? null,
+          message: `Entry from "${clip.sourceApp}" is blocked by the active privacy exclusion list.`,
+        });
+        entries.push({
+          id: clip.id,
+          previewText: clip.previewText,
+          byteSize: clip.byteSize,
+          complete: false,
+          sourceApp: clip.sourceApp ?? null,
+        });
+        continue;
+      }
+
+      const fullBlob = this.getFullTextBlobFor(clip);
+      if (clip.blobPath || typeof fullBlob === "string") {
+        if (typeof fullBlob !== "string") {
+          const inlineLen =
+            typeof clip.inlineText === "string" ? utf8ByteLength(clip.inlineText) : 0;
+          issues.push({
+            id: clip.id,
+            previewText: clip.previewText,
+            kind: "missing_blob",
+            storedBytes: inlineLen,
+            expectedBytes: clip.byteSize,
+            sourceApp: clip.sourceApp ?? null,
+            message: `Full local text file for "${clip.previewText}" is missing or unreadable (${clip.byteSize} bytes expected).`,
+          });
+          entries.push({
+            id: clip.id,
+            previewText: clip.previewText,
+            byteSize: clip.byteSize,
+            complete: false,
+            sourceApp: clip.sourceApp ?? null,
+          });
+          continue;
+        }
+        const blobBytes = utf8ByteLength(fullBlob);
+        if (blobBytes !== clip.byteSize) {
+          issues.push({
+            id: clip.id,
+            previewText: clip.previewText,
+            kind: "integrity_mismatch",
+            storedBytes: blobBytes,
+            expectedBytes: clip.byteSize,
+            sourceApp: clip.sourceApp ?? null,
+            message: `Full local text for "${clip.previewText}" failed byte-length verification (${blobBytes} stored vs ${clip.byteSize} expected).`,
+          });
+          entries.push({
+            id: clip.id,
+            previewText: clip.previewText,
+            byteSize: clip.byteSize,
+            complete: false,
+            sourceApp: clip.sourceApp ?? null,
+          });
+          continue;
+        }
+        entries.push({
+          id: clip.id,
+          previewText: clip.previewText,
+          byteSize: clip.byteSize,
+          complete: true,
+          sourceApp: clip.sourceApp ?? null,
+        });
+        resolvedParts.push(fullBlob);
+        continue;
+      }
+
+      if (typeof clip.inlineText !== "string") {
+        issues.push({
+          id: clip.id,
+          previewText: clip.previewText,
+          kind: "truncated_legacy",
+          storedBytes: 0,
+          expectedBytes: clip.byteSize,
+          sourceApp: clip.sourceApp ?? null,
+          message: `Entry "${clip.previewText}" has no complete local text payload (${clip.byteSize} bytes expected).`,
+        });
+        entries.push({
+          id: clip.id,
+          previewText: clip.previewText,
+          byteSize: clip.byteSize,
+          complete: false,
+          sourceApp: clip.sourceApp ?? null,
+        });
+        continue;
+      }
+
+      const inlineBytes = utf8ByteLength(clip.inlineText);
+      if (inlineBytes < clip.byteSize) {
+        issues.push({
+          id: clip.id,
+          previewText: clip.previewText,
+          kind: "truncated_legacy",
+          storedBytes: inlineBytes,
+          expectedBytes: clip.byteSize,
+          sourceApp: clip.sourceApp ?? null,
+          message: `Entry "${clip.previewText}" is truncated (${inlineBytes} of ${clip.byteSize} bytes stored locally without full text blob).`,
+        });
+        entries.push({
+          id: clip.id,
+          previewText: clip.previewText,
+          byteSize: clip.byteSize,
+          complete: false,
+          sourceApp: clip.sourceApp ?? null,
+        });
+        continue;
+      }
+
+      if (inlineBytes !== clip.byteSize) {
+        issues.push({
+          id: clip.id,
+          previewText: clip.previewText,
+          kind: "integrity_mismatch",
+          storedBytes: inlineBytes,
+          expectedBytes: clip.byteSize,
+          sourceApp: clip.sourceApp ?? null,
+          message: `Entry "${clip.previewText}" failed byte-length verification.`,
+        });
+        entries.push({
+          id: clip.id,
+          previewText: clip.previewText,
+          byteSize: clip.byteSize,
+          complete: false,
+          sourceApp: clip.sourceApp ?? null,
+        });
+        continue;
+      }
+
+      entries.push({
+        id: clip.id,
+        previewText: clip.previewText,
+        byteSize: clip.byteSize,
+        complete: true,
+        sourceApp: clip.sourceApp ?? null,
+      });
+      resolvedParts.push(clip.inlineText);
+    }
+
+    const mergedText = resolvedParts.join(separator);
+    const totalBytes = utf8ByteLength(mergedText);
+    const totalChars = Array.from(mergedText).length;
+
+    return {
+      entries,
+      separator,
+      mergedText,
+      totalBytes,
+      totalChars,
+      complete: issues.length === 0,
+      issues,
+    };
+  }
+
+  async copyMergedClips(params: MergeClipsParams): Promise<CopyMergedClipsResponse> {
+    if (!params.ids || params.ids.length === 0) {
+      throw new Error("at least one text clipboard item must be selected to merge");
+    }
+    const plan = this.previewMergedClips(params);
+    if (!plan.complete) {
+      const firstIssue = plan.issues[0];
+      throw new Error(
+        firstIssue?.message ?? "selected clipboard entries are incomplete and cannot be merged",
+      );
+    }
+    await this.tryWriteBrowserClipboard(plan.mergedText);
+    return {
+      itemCount: plan.entries.length,
+      byteSize: plan.totalBytes,
+      charCount: plan.totalChars,
+      sha256: mockSha256Hex(plan.mergedText),
+    };
   }
 
   refreshAppIndex(): RefreshAppIndexResponse {

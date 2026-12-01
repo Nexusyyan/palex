@@ -1307,4 +1307,138 @@ describe("Tauri runtime integration", () => {
     expect(patchedOptions[1]).toHaveAttribute("aria-selected", "true");
     expect(patchedOptions[3]).toHaveAttribute("aria-selected", "false");
   });
+
+  it("invokes preview_merged_clips and copy_merged_clips with ordered IDs and separator in Tauri runtime", async () => {
+    const user = userEvent.setup();
+    setTauriRuntime(true);
+    window.history.replaceState(null, "", "/");
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_settings") {
+        return makeDefaultTauriSettings();
+      }
+      if (cmd === "get_sync_status") {
+        return makeDefaultTauriSyncStatus();
+      }
+      if (cmd === "search_palette") {
+        return {
+          items: [
+            {
+              id: "clip:t1",
+              title: "First Tauri clip",
+              subtitle: "Notes - win",
+              category: "clipboard",
+              score: 900,
+              matchIndices: [],
+              clip: {
+                id: "t1",
+                kind: "text",
+                mime: "text/plain",
+                sha256: "sha1",
+                byteSize: 16,
+                previewText: "First Tauri clip",
+                inlineText: "First Tauri clip",
+                originDeviceId: "win",
+                originPlatform: "windows",
+                sourceApp: "Notes",
+                createdAtMs: Date.now() - 10_000,
+                pinned: false,
+                isTextComplete: true,
+              },
+            },
+            {
+              id: "clip:t2",
+              title: "Second Tauri clip",
+              subtitle: "Code - win",
+              category: "clipboard",
+              score: 890,
+              matchIndices: [],
+              clip: {
+                id: "t2",
+                kind: "text",
+                mime: "text/plain",
+                sha256: "sha2",
+                byteSize: 17,
+                previewText: "Second Tauri clip",
+                inlineText: "Second Tauri clip",
+                originDeviceId: "win",
+                originPlatform: "windows",
+                sourceApp: "Code",
+                createdAtMs: Date.now() - 20_000,
+                pinned: false,
+                isTextComplete: true,
+              },
+            },
+          ],
+          totalCount: 2,
+          indexedAppCount: 0,
+          clipboardCount: 2,
+          commandCount: 0,
+        };
+      }
+      if (cmd === "preview_merged_clips") {
+        const ids = (args?.ids as string[]) ?? [];
+        const separator = String(args?.separator ?? "\n");
+        const textMap: Record<string, string> = {
+          t1: "First Tauri clip",
+          t2: "Second Tauri clip",
+        };
+        const mergedText = ids.map((id) => textMap[id] ?? id).join(separator);
+        return {
+          entries: ids.map((id) => ({
+            id,
+            previewText: textMap[id] ?? id,
+            byteSize: (textMap[id] ?? id).length,
+            complete: true,
+            sourceApp: "Notes",
+          })),
+          separator,
+          mergedText,
+          totalBytes: mergedText.length,
+          totalChars: mergedText.length,
+          complete: true,
+          issues: [],
+        };
+      }
+      if (cmd === "copy_merged_clips") {
+        const ids = (args?.ids as string[]) ?? [];
+        return {
+          itemCount: ids.length,
+          byteSize: 35,
+          charCount: 35,
+          sha256: "merged-sha",
+        };
+      }
+      return undefined;
+    });
+
+    render(<App />);
+    const listbox = await screen.findByRole("listbox");
+    await within(listbox).findByText("First Tauri clip");
+
+    await user.click(
+      screen.getByRole("button", { name: "Toggle multi-select merge mode" }),
+    );
+    await user.click(within(listbox).getByText("First Tauri clip"));
+    await user.click(within(listbox).getByText("Second Tauri clip"));
+
+    const mergePane = await screen.findByLabelText("Ordered Merge & Copy");
+    await user.click(within(mergePane).getByRole("button", { name: "Move item 2 up" }));
+    await user.click(within(mergePane).getByRole("button", { name: /Blank line/i }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("preview_merged_clips", {
+        ids: ["t2", "t1"],
+        separator: "\n\n",
+      });
+    });
+
+    await user.click(within(mergePane).getByRole("button", { name: "Copy Merged" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("copy_merged_clips", {
+        ids: ["t2", "t1"],
+        separator: "\n\n",
+      });
+    });
+  });
 });

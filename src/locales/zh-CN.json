@@ -87,7 +87,42 @@
       "delete": "删除",
       "openSettings": "设置",
       "toggleTheme": "切换主题",
-      "retry": "重试"
+      "retry": "重试",
+      "selectForMerge": "加入合并多选",
+      "removeFromMerge": "移出合并多选"
+    },
+    "merge": {
+      "toggle": "多选合并",
+      "toggleActive": "合并 ({count})",
+      "toggleAria": "切换剪贴板多选合并模式",
+      "panelTitle": "有序合并与复制",
+      "selectedCount": "已选 {count} 条",
+      "orderListLabel": "按合并顺序排列的已选文本条目",
+      "emptyTitle": "按顺序选择文本条目",
+      "emptyHint": "点击文本历史条目或按 Shift+Space 加入合并列表，并可随时调整顺序。",
+      "selectItemAria": "选择文本条目加入合并：{title}",
+      "selectedItemAria": "已选第 {order} 项参与合并：{title}",
+      "moveUpAria": "上移第 {order} 项",
+      "moveDownAria": "下移第 {order} 项",
+      "removeItemAria": "移出第 {order} 项",
+      "separatorLabel": "拼接分隔符",
+      "separators": {
+        "newline": "换行",
+        "blankLine": "空行",
+        "space": "空格",
+        "custom": "自定义"
+      },
+      "customSeparatorLabel": "自定义分隔符",
+      "customSeparatorPlaceholder": "例如 , 或 | ",
+      "previewLabel": "合并结果预览",
+      "previewStats": "{bytes} / {chars} 字符",
+      "loadingPreview": "正在读取本地完整文本...",
+      "truncatedBadge": "不完整",
+      "blockedTitle": "存在不完整或受隐私限制的条目，已阻止合并复制",
+      "blockedHint": "请先移出下方标出的条目，系统不会将截断或受限文本静默当作完整内容写入剪贴板。",
+      "copyMerged": "复制合并文本",
+      "cancel": "取消",
+      "exitAria": "退出多选合并模式"
     },
     "preview": {
       "title": "剪贴板预览",
@@ -228,7 +263,11 @@
       "open": "打开",
       "copy": "复制",
       "pin": "置顶",
-      "dismiss": "隐藏"
+      "dismiss": "隐藏",
+      "select": "多选",
+      "reorder": "调序",
+      "copyMerged": "复制合并",
+      "cancelMerge": "取消"
     }
   },
   "time": {
@@ -282,7 +321,10 @@
     "updateAvailable": "发现新版本 Palex v{version}",
     "updateUpToDate": "当前已是最新版本 v{version}",
     "updateInstalling": "正在安装 v{version} 并重启 Palex...",
-    "updateError": "检查更新失败"
+    "updateError": "检查更新失败",
+    "mergedCopied": "已复制 {count} 条合并文本到剪贴板",
+    "mergeNonTextIgnored": "仅支持合并纯文本类型的剪贴板记录",
+    "mergeIncompleteBlocked": "请先移出不完整或受隐私限制的条目后再复制合并结果"
   },
   "sync": {
     "connected": "已同步",
