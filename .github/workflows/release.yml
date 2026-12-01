@@ -319,7 +319,49 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
+      - name: Import macOS code signing certificate (optional)
+        id: codesign
+        env:
+          MACOS_CODESIGN_P12_BASE64: ${{ secrets.MACOS_CODESIGN_P12_BASE64 }}
+          MACOS_CODESIGN_P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_P12_PASSWORD }}
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MACOS_CODESIGN_P12_BASE64:-}" ] || [ -z "${MACOS_CODESIGN_P12_PASSWORD:-}" ]; then
+            echo "No macOS signing certificate configured; falling back to ad-hoc signing."
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          SIGN_IDENTITY="${MACOS_CODESIGN_IDENTITY:-Nexusyyan Open Source}"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/build-signing.keychain-db"
+          P12_PATH="${RUNNER_TEMP}/codesign.p12"
+          KC_PASS="$(openssl rand -hex 24)"
+
+          printf '%s' "${MACOS_CODESIGN_P12_BASE64}" | base64 --decode > "${P12_PATH}"
+          chmod 600 "${P12_PATH}"
+
+          security create-keychain -p "${KC_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KC_PASS}" "${KEYCHAIN_PATH}"
+          security import "${P12_PATH}" -k "${KEYCHAIN_PATH}" -P "${MACOS_CODESIGN_P12_PASSWORD}" -T /usr/bin/codesign
+          rm -f "${P12_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KC_PASS}" "${KEYCHAIN_PATH}"
+
+          if ! security find-identity -p codesigning "${KEYCHAIN_PATH}" | grep -Fq "${SIGN_IDENTITY}"; then
+            echo "Imported keychain does not contain signing identity: ${SIGN_IDENTITY}" >&2
+            exit 1
+          fi
+
+          echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          echo "keychain=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
+          echo "identity=${SIGN_IDENTITY}" >> "${GITHUB_OUTPUT}"
+
       - name: Build macOS app bundle and relay binary
+        env:
+          CODESIGN_ENABLED: ${{ steps.codesign.outputs.enabled }}
+          CODESIGN_KEYCHAIN: ${{ steps.codesign.outputs.keychain }}
+          CODESIGN_IDENTITY: ${{ steps.codesign.outputs.identity }}
         run: |
           set -euo pipefail
           pnpm tauri build --bundles app
@@ -329,10 +371,15 @@ jobs:
           test -d "${app_bundle}"
           test -f "target/release/palex-relay"
 
-          if ! codesign --verify --deep --strict "${app_bundle}" 2>/dev/null; then
+          if [ "${CODESIGN_ENABLED}" = "true" ]; then
+            codesign --force --deep --options runtime --timestamp=none \
+              --keychain "${CODESIGN_KEYCHAIN}" --sign "${CODESIGN_IDENTITY}" "${app_bundle}"
+            codesign -d -r - "${app_bundle}" 2>&1 | grep -q 'certificate leaf ='
+          elif ! codesign --verify --deep --strict "${app_bundle}" 2>/dev/null; then
             codesign --force --deep --sign - "${app_bundle}"
           fi
           codesign --verify --deep --strict --verbose=2 "${app_bundle}"
+          codesign -dvvv "${app_bundle}" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Signature|CDHash)=' || true
 
       - name: Package macOS ZIP and relay tar.gz
         env:
@@ -359,6 +406,12 @@ jobs:
           path: |
             release-artifacts/*.zip
             release-artifacts/*.tar.gz
+
+      - name: Clean up macOS signing keychain
+        if: always() && steps.codesign.outputs.enabled == 'true'
+        run: |
+          security delete-keychain "${{ steps.codesign.outputs.keychain }}" || true
+          rm -f "${RUNNER_TEMP}/codesign.p12" || true
 
   build-linux-relay:
     name: Build Linux x64 Relay
