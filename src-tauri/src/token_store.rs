@@ -4,11 +4,12 @@
 //! never logged, and never sent back over IPC.
 //!
 //! Storage strategy by platform and signing mode:
-//! - Windows and certificate-signed macOS builds use OS Credential Manager / Keychain
+//! - Windows and Apple TeamIdentifier-signed macOS builds use OS Credential Manager / Keychain
 //!   wrapped in [`CachedTokenStore`] so repeated `get_settings()` calls never hammer the
 //!   OS secret store (and macOS metadata existence checks avoid unlocking Keychain UI).
-//! - Ad-hoc signed macOS builds (whose CDHash changes on every update, invalidating legacy
-//!   Login Keychain ACLs) use [`FileTokenStore`] backed by a strict `0600` file
+//! - Ad-hoc and self-signed macOS builds (which lack an Apple `TeamIdentifier`, causing legacy
+//!   Login Keychain `partition_id` ACLs to fall back to a per-build `cdhash` that breaks on
+//!   every update) use [`FileTokenStore`] backed by a strict `0600` file
 //!   (`<data_dir>/secrets.json`) with optional one-time migration from legacy Keychain items.
 
 use std::collections::BTreeMap;
@@ -256,7 +257,7 @@ fn macos_keychain_account_exists(service: &str, account: &str) -> Option<bool> {
 }
 
 /// Parses `codesign -dv --verbose=2` stderr output and returns `true` when the binary
-/// is ad-hoc signed or unsigned (lacking a stable certificate `Authority=`).
+/// is ad-hoc signed or unsigned (lacking a certificate `Authority=`).
 pub fn parse_codesign_is_adhoc(stderr: &str) -> bool {
     let mut has_authority = false;
     for line in stderr.lines() {
@@ -264,17 +265,49 @@ pub fn parse_codesign_is_adhoc(stderr: &str) -> bool {
         if trimmed.eq_ignore_ascii_case("Signature=adhoc") {
             return true;
         }
-        if trimmed.starts_with("Authority=") {
+        if let Some(authority) = trimmed.strip_prefix("Authority=")
+            && !authority.trim().is_empty()
+        {
             has_authority = true;
         }
     }
     !has_authority
 }
 
+/// Parses `codesign -dv --verbose=2` stderr output and returns `true` only when the binary
+/// carries both a certificate `Authority=` and a real Apple `TeamIdentifier=` (not `not set`).
+///
+/// macOS Login Keychain writes stable `teamid:<TeamID>` `partition_id` ACLs only for binaries
+/// signed with an Apple-issued TeamIdentifier. Both ad-hoc and self-signed binaries have
+/// `TeamIdentifier=not set`, causing `securityd` to pin `partition_id` to `cdhash:<hex>`,
+/// which breaks across updates and re-prompts for Keychain access.
+pub fn parse_codesign_has_stable_team_identity(stderr: &str) -> bool {
+    let mut has_authority = false;
+    let mut has_team_id = false;
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("Signature=adhoc") {
+            return false;
+        }
+        if let Some(authority) = trimmed.strip_prefix("Authority=")
+            && !authority.trim().is_empty()
+        {
+            has_authority = true;
+        }
+        if let Some(team_id) = trimmed.strip_prefix("TeamIdentifier=") {
+            let team = team_id.trim();
+            if !team.is_empty() && !team.eq_ignore_ascii_case("not set") {
+                has_team_id = true;
+            }
+        }
+    }
+    has_authority && has_team_id
+}
+
 #[cfg(target_os = "macos")]
-fn is_current_exe_adhoc_signed() -> bool {
+fn current_exe_has_stable_team_identity() -> bool {
     let Ok(exe) = std::env::current_exe() else {
-        return true;
+        return false;
     };
     let Ok(output) = std::process::Command::new("/usr/bin/codesign")
         .args(["-dv", "--verbose=2"])
@@ -282,13 +315,13 @@ fn is_current_exe_adhoc_signed() -> bool {
         .stdin(std::process::Stdio::null())
         .output()
     else {
-        return true;
+        return false;
     };
     if !output.status.success() {
-        return true;
+        return false;
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    parse_codesign_is_adhoc(&stderr)
+    parse_codesign_has_stable_team_identity(&stderr)
 }
 
 impl TokenStore for KeyringTokenStore {
@@ -994,10 +1027,11 @@ impl TokenStore for FileTokenStore {
 /// Builds the default desktop [`TokenStore`] for the active platform and signing identity.
 ///
 /// - Respects `PALEX_TOKEN_STORE=file|keyring` if explicitly set.
-/// - On macOS ad-hoc signed builds (or whenever `PALEX_DATA_DIR` is set), uses a strict `0600`
-///   [`FileTokenStore`] at `<data_dir>/secrets.json` and runs a one-time migration from legacy
-///   Keychain items on non-isolated installs.
-/// - On Windows and certificate-signed macOS builds, wraps [`KeyringTokenStore`] in
+/// - On macOS builds without an Apple `TeamIdentifier` (ad-hoc or self-signed, or whenever
+///   `PALEX_DATA_DIR` is set), uses a strict `0600` [`FileTokenStore`] at
+///   `<data_dir>/secrets.json` and runs a one-time migration from legacy Keychain items on
+///   non-isolated installs.
+/// - On Windows and Apple TeamIdentifier-signed macOS builds, wraps [`KeyringTokenStore`] in
 ///   [`CachedTokenStore`] to avoid redundant OS credential lookups.
 pub fn create_desktop_token_store(data_dir: &Path) -> std::sync::Arc<dyn TokenStore> {
     let forced_mode = std::env::var(TOKEN_STORE_MODE_ENV)
@@ -1013,7 +1047,7 @@ pub fn create_desktop_token_store(data_dir: &Path) -> std::sync::Arc<dyn TokenSt
         _ => {
             #[cfg(target_os = "macos")]
             {
-                is_isolated_data_dir || is_current_exe_adhoc_signed()
+                is_isolated_data_dir || !current_exe_has_stable_team_identity()
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -1486,21 +1520,48 @@ mod tests {
                      Signature=adhoc\n\
                      TeamIdentifier=not set\n";
         assert!(parse_codesign_is_adhoc(adhoc));
+        assert!(!parse_codesign_has_stable_team_identity(adhoc));
 
         let unsigned = "/tmp/palex: code object is not signed at all\n";
         assert!(parse_codesign_is_adhoc(unsigned));
         assert!(parse_codesign_is_adhoc(""));
+        assert!(!parse_codesign_has_stable_team_identity(unsigned));
+        assert!(!parse_codesign_has_stable_team_identity(""));
+
+        let self_signed = "Executable=/Applications/Palex.app/Contents/MacOS/palex\n\
+                           Identifier=io.github.nexusyyan.palex\n\
+                           Signature size=2448\n\
+                           Authority=Example Open Source\n\
+                           TeamIdentifier=not set\n";
+        assert!(!parse_codesign_is_adhoc(self_signed));
+        assert!(!parse_codesign_has_stable_team_identity(self_signed));
 
         let dev_id = "Executable=/Applications/Palex.app/Contents/MacOS/palex\n\
                       Signature size=8942\n\
                       Authority=Developer ID Application: Example Corp (TEAM123456)\n\
                       TeamIdentifier=TEAM123456\n";
         assert!(!parse_codesign_is_adhoc(dev_id));
+        assert!(parse_codesign_has_stable_team_identity(dev_id));
+
+        let apple_dev = "Signature size=4780\n\
+                         Authority=Apple Development: Example Dev (DEV1234567)\n\
+                         TeamIdentifier=TEAM987654\n";
+        assert!(!parse_codesign_is_adhoc(apple_dev));
+        assert!(parse_codesign_has_stable_team_identity(apple_dev));
 
         let apple_system = "Signature size=4202\n\
                             Authority=macOS Software Signing\n\
                             TeamIdentifier=not set\n";
         assert!(!parse_codesign_is_adhoc(apple_system));
+        assert!(!parse_codesign_has_stable_team_identity(apple_system));
+
+        let team_only = "TeamIdentifier=TEAM123456\n";
+        assert!(!parse_codesign_has_stable_team_identity(team_only));
+
+        let adhoc_with_team = "Signature=adhoc\n\
+                               Authority=Example\n\
+                               TeamIdentifier=TEAM123456\n";
+        assert!(!parse_codesign_has_stable_team_identity(adhoc_with_team));
     }
 
     struct SpyTokenStore {
