@@ -1,7 +1,8 @@
 //! OS-native Launch-at-Login synchronization for macOS and Windows.
 //!
-//! Automatically becomes a clean no-op whenever `PALEX_DATA_DIR` is set (non-empty) so
-//! automated tests never touch real host login items or registry entries.
+//! Automatically becomes a clean no-op whenever `PALEX_DATA_DIR` is set (non-empty) or when
+//! the current executable resides inside a Cargo `target/` build directory, so automated tests
+//! and local dev builds never overwrite real host login items or registry entries.
 
 #[cfg(any(target_os = "macos", test))]
 use std::fs;
@@ -32,6 +33,56 @@ fn is_isolated_env_value(value: Option<&str>) -> bool {
 pub fn is_autostart_isolated() -> bool {
     let value = std::env::var(ISOLATION_DATA_DIR_ENV).ok();
     is_isolated_env_value(value.as_deref())
+}
+
+fn is_cargo_profile_segment(segment: &str) -> bool {
+    matches!(segment, "debug" | "release")
+}
+
+fn is_cargo_target_triple_segment(segment: &str) -> bool {
+    segment.bytes().filter(|&b| b == b'-').count() >= 2
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Returns `true` when `exe_path` points inside a Cargo `target/` build output directory
+/// (for example `.../target/debug/...`, `.../target/release/...`, or
+/// `.../target/<triple>/release/...`), preventing dev builds from mutating host autostart.
+pub fn is_cargo_target_path(exe_path: &Path) -> bool {
+    let normalized = exe_path.to_string_lossy().to_ascii_lowercase();
+    let segments: Vec<&str> = normalized
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for idx in 0..segments.len() {
+        if segments[idx] != "target" {
+            continue;
+        }
+        if segments
+            .get(idx + 1)
+            .is_some_and(|next| is_cargo_profile_segment(next))
+        {
+            return true;
+        }
+        if segments
+            .get(idx + 1)
+            .is_some_and(|triple| is_cargo_target_triple_segment(triple))
+            && segments
+                .get(idx + 2)
+                .is_some_and(|profile| is_cargo_profile_segment(profile))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn current_exe_is_cargo_target() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| is_cargo_target_path(&exe))
 }
 
 /// Escapes special XML characters for safe embedding inside a plist `<string>` element.
@@ -127,6 +178,9 @@ fn sync_macos_launch_agent_at(
     exe_path: &Path,
     enabled: bool,
 ) -> Result<(), String> {
+    if is_cargo_target_path(exe_path) {
+        return Ok(());
+    }
     if enabled {
         write_launch_agent_plist(plist_path, exe_path)
     } else {
@@ -272,10 +326,11 @@ fn sync_windows_run_key(enabled: bool) -> Result<(), String> {
 
 /// Synchronizes OS Launch-at-Login registration with `enabled`.
 ///
-/// When `PALEX_DATA_DIR` is set and non-empty, this is a no-op so test runs never mutate
-/// real user login items.
+/// Becomes a no-op when `PALEX_DATA_DIR` is set (non-empty) or when invoked from a Cargo
+/// `target/` build executable, so test runs and local dev builds never mutate real user
+/// login items.
 pub fn sync_launch_at_login(enabled: bool) -> Result<(), String> {
-    if is_autostart_isolated() {
+    if is_autostart_isolated() || current_exe_is_cargo_target() {
         return Ok(());
     }
 
@@ -415,5 +470,66 @@ mod tests {
         assert!(is_autostart_isolated());
         sync_launch_at_login(true).expect("isolated enable must no-op");
         sync_launch_at_login(false).expect("isolated disable must no-op");
+    }
+
+    #[test]
+    fn cargo_target_paths_are_detected_and_never_mutate_launch_agent() {
+        assert!(is_cargo_target_path(Path::new(
+            "/Users/demo/dev/palex/target/release/bundle/macos/Palex.app/Contents/MacOS/palex"
+        )));
+        assert!(is_cargo_target_path(Path::new(
+            "/Users/demo/dev/palex/target/debug/palex"
+        )));
+        assert!(is_cargo_target_path(Path::new(
+            "/Users/demo/dev/palex/target/aarch64-apple-darwin/release/bundle/macos/Palex.app/Contents/MacOS/palex"
+        )));
+        assert!(is_cargo_target_path(Path::new(
+            r"C:\dev\palex\target\release\palex.exe"
+        )));
+        assert!(is_cargo_target_path(Path::new(
+            r"C:\dev\palex\target\x86_64-pc-windows-msvc\debug\palex.exe"
+        )));
+
+        assert!(!is_cargo_target_path(Path::new(
+            "/Applications/Palex.app/Contents/MacOS/palex"
+        )));
+        assert!(!is_cargo_target_path(Path::new(
+            r"D:\Palex\palex.exe"
+        )));
+        assert!(!is_cargo_target_path(Path::new(
+            r"C:\Users\target\Apps\Palex\palex.exe"
+        )));
+        assert!(!is_cargo_target_path(Path::new(
+            "/Users/demo/my-target/release/Palex.app/Contents/MacOS/palex"
+        )));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plist_path = dir
+            .path()
+            .join("Library")
+            .join("LaunchAgents")
+            .join(LAUNCH_AGENT_FILENAME);
+        let installed_exe = PathBuf::from("/Applications/Palex.app/Contents/MacOS/palex");
+        let dev_target_exe = PathBuf::from(
+            "/Users/demo/dev/palex/target/release/bundle/macos/Palex.app/Contents/MacOS/palex",
+        );
+
+        sync_macos_launch_agent_at(&plist_path, &installed_exe, true)
+            .expect("install canonical plist");
+        let baseline = fs::read_to_string(&plist_path).expect("read baseline plist");
+
+        // Neither enabling nor disabling from a Cargo target build may alter the canonical plist.
+        sync_macos_launch_agent_at(&plist_path, &dev_target_exe, true)
+            .expect("dev target enable must no-op");
+        assert_eq!(
+            fs::read_to_string(&plist_path).expect("read plist after dev enable"),
+            baseline
+        );
+        sync_macos_launch_agent_at(&plist_path, &dev_target_exe, false)
+            .expect("dev target disable must no-op");
+        assert_eq!(
+            fs::read_to_string(&plist_path).expect("read plist after dev disable"),
+            baseline
+        );
     }
 }
