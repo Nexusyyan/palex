@@ -10,6 +10,7 @@ import {
 import { useI18n } from "../lib/i18n";
 import {
   cancelStreamTask,
+  centerPaletteWindow,
   copyMergedClips,
   deleteClip,
   executePaletteItem,
@@ -18,6 +19,7 @@ import {
   previewMergedClips,
   resolveIconSrc,
   searchPalette,
+  startCurrentWindowDragging,
   subscribeClipboardUpdated,
   subscribePaletteHidden,
   subscribePaletteOpened,
@@ -83,6 +85,40 @@ import { PaletteDetailPane } from "./PaletteDetailPane";
 const TABS: readonly PaletteTab[] = ["all", "apps", "clipboard", "pinned", "commands"];
 const MAX_STREAM_BUFFER_CHARS = 65_536;
 const POINTER_UNLOCK_THRESHOLD_PX = 4;
+const WINDOW_DRAG_THRESHOLD_PX = 4;
+const DOUBLE_CLICK_CENTER_DEDUPE_MS = 250;
+const INTERACTIVE_DRAG_BLOCK_SELECTOR = [
+  "button",
+  "a",
+  "input",
+  "textarea",
+  "select",
+  "label",
+  "summary",
+  '[role="button"]',
+  '[role="link"]',
+  '[role="tab"]',
+  '[role="menuitem"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="switch"]',
+  '[role="option"]',
+  '[contenteditable]:not([contenteditable="false"])',
+  '[data-no-window-drag="true"]',
+].join(", ");
+
+function isInteractiveDragTarget(target: EventTarget | null): boolean {
+  const el =
+    target instanceof Element
+      ? target
+      : target instanceof Node
+        ? target.parentElement
+        : null;
+  if (!el) {
+    return false;
+  }
+  return el.closest(INTERACTIVE_DRAG_BLOCK_SELECTOR) !== null;
+}
 
 interface ShortcutItemPayload {
   shortcutKey?: string | null;
@@ -345,6 +381,91 @@ export function CommandPalette({
   const lastSearchKeyRef = useRef<string | null>(null);
   const autoClearSearchRef = useRef<AutoClearSearchMode>(autoClearSearch);
   autoClearSearchRef.current = autoClearSearch;
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const lastCenteredAtRef = useRef(0);
+
+  const cancelPendingWindowDrag = useCallback(() => {
+    if (dragCleanupRef.current) {
+      dragCleanupRef.current();
+      dragCleanupRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cancelPendingWindowDrag();
+    };
+  }, [cancelPendingWindowDrag]);
+
+  const handleCenterPalette = useCallback(() => {
+    const now = Date.now();
+    if (now - lastCenteredAtRef.current < DOUBLE_CLICK_CENTER_DEDUPE_MS) {
+      return;
+    }
+    lastCenteredAtRef.current = now;
+    cancelPendingWindowDrag();
+    void centerPaletteWindow().catch(() => {
+      // Ignore centering failures outside the desktop host runtime.
+    });
+    inputRef.current?.focus();
+    onNotify(t("toast.paletteCentered"));
+  }, [cancelPendingWindowDrag, onNotify, t]);
+
+  const handleChromeMouseDown = useCallback(
+    (event: ReactMouseEvent<HTMLElement>) => {
+      if (event.button !== 0 || isInteractiveDragTarget(event.target)) {
+        return;
+      }
+      if (event.detail >= 2) {
+        event.preventDefault();
+        handleCenterPalette();
+        return;
+      }
+      if (!isTauriRuntime()) {
+        return;
+      }
+      cancelPendingWindowDrag();
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const onMouseMove = (moveEvent: globalThis.MouseEvent) => {
+        if ((moveEvent.buttons & 1) === 0) {
+          cancelPendingWindowDrag();
+          return;
+        }
+        const dx = Math.abs(moveEvent.clientX - startX);
+        const dy = Math.abs(moveEvent.clientY - startY);
+        if (dx >= WINDOW_DRAG_THRESHOLD_PX || dy >= WINDOW_DRAG_THRESHOLD_PX) {
+          cancelPendingWindowDrag();
+          void startCurrentWindowDragging().catch(() => {
+            // Ignore drag errors if the window lost focus mid-gesture.
+          });
+        }
+      };
+      const onCancel = () => {
+        cancelPendingWindowDrag();
+      };
+      window.addEventListener("mousemove", onMouseMove);
+      window.addEventListener("mouseup", onCancel);
+      window.addEventListener("blur", onCancel);
+      dragCleanupRef.current = () => {
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("mouseup", onCancel);
+        window.removeEventListener("blur", onCancel);
+      };
+    },
+    [cancelPendingWindowDrag, handleCenterPalette],
+  );
+
+  const handleChromeDoubleClick = useCallback(
+    (event: ReactMouseEvent<HTMLElement>) => {
+      if (isInteractiveDragTarget(event.target)) {
+        return;
+      }
+      event.preventDefault();
+      handleCenterPalette();
+    },
+    [handleCenterPalette],
+  );
 
   const lockPointerSelection = useCallback(() => {
     pointerSelectionEnabledRef.current = false;
@@ -1838,7 +1959,11 @@ export function CommandPalette({
   return (
     <main className="palex-viewport palex-viewport--palette">
       <section className="palex-shell" aria-label={t("app.name")}>
-        <header className="palex-search-header">
+        <header
+          className="palex-search-header"
+          onMouseDown={handleChromeMouseDown}
+          onDoubleClick={handleChromeDoubleClick}
+        >
           <span className="palex-search-icon">
             <SearchIcon size={17} />
           </span>
@@ -1915,7 +2040,11 @@ export function CommandPalette({
           )}
         </header>
 
-        <div className="palex-tabs-bar" data-tauri-drag-region>
+        <div
+          className="palex-tabs-bar"
+          onMouseDown={handleChromeMouseDown}
+          onDoubleClick={handleChromeDoubleClick}
+        >
           <div
             className="palex-tabs-list"
             role="tablist"
@@ -2301,7 +2430,11 @@ export function CommandPalette({
           )}
         </div>
 
-        <footer className="palex-footer" data-tauri-drag-region>
+        <footer
+          className="palex-footer"
+          onMouseDown={handleChromeMouseDown}
+          onDoubleClick={handleChromeDoubleClick}
+        >
           <div className="palex-footer-left">
             <button
               type="button"

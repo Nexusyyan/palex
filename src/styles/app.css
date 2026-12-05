@@ -521,6 +521,7 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   padding: 0 14px;
   background-color: var(--ui-bg-surface);
   border-bottom: 1px solid var(--ui-border-subtle);
+  user-select: none;
 }
 
 .palex-search-icon {
@@ -542,6 +543,7 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   font-weight: 500;
   color: var(--ui-text-primary);
   caret-color: var(--ui-accent);
+  user-select: text;
 }
 
 .palex-search-input::placeholder {
@@ -664,6 +666,7 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   padding: 7px 12px;
   background-color: var(--ui-bg-subtle);
   border-bottom: 1px solid var(--ui-border-subtle);
+  user-select: none;
 }
 
 .palex-tabs-list {
@@ -1627,6 +1630,7 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   font-size: 12px;
   color: var(--ui-text-secondary);
   overflow: hidden;
+  user-select: none;
 }
 
 .palex-footer-left {

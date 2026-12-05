@@ -223,8 +223,10 @@ pub fn run() {
                 eprintln!("[palex] warning: {err}");
             }
 
-            // Keep primary palette window hidden instead of destroyed on OS close requests.
+            // Keep primary palette window hidden instead of destroyed on OS close requests,
+            // and align initial position to the usable monitor work area.
             if let Some(palette_window) = app.get_webview_window(PALETTE_WINDOW_LABEL) {
+                commands::center_palette_on_monitor(app.handle(), &palette_window, false);
                 let close_handle = app.handle().clone();
                 palette_window.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
@@ -288,6 +290,7 @@ pub fn run() {
             commands::open_settings_window,
             commands::hide_palette_window,
             commands::show_palette_window_cmd,
+            commands::center_palette_window,
             commands::hide_tray_popup,
             commands::get_update_status,
             commands::check_for_updates,
