@@ -1549,4 +1549,56 @@ describe("Tauri runtime integration", () => {
       nowSpy.mockRestore();
     }
   });
+
+  it("preserves plain string Tauri IPC errors in updater check and install failure UI", async () => {
+    const user = userEvent.setup();
+    setTauriRuntime(true);
+    window.history.replaceState(null, "", "/?view=settings&section=general");
+
+    const availableStatus = {
+      phase: "available",
+      currentVersion: "0.1.8",
+      latestVersion: "0.1.9",
+      releaseTag: "v0.1.9",
+      releaseNotes: "Proxy update fix",
+      releaseUrl: "https://github.com/Nexusyyan/palex/releases/tag/v0.1.9",
+      publishedAt: "2026-12-05T12:00:00Z",
+      assetName: "palex-v0.1.9-x86_64-windows.exe",
+      assetSize: 10_000_000,
+      downloadedBytes: 0,
+      totalBytes: 10_000_000,
+      canSelfInstall: true,
+      checkedAtMs: Date.now(),
+      message: null as string | null,
+    };
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings") return makeDefaultTauriSettings();
+      if (cmd === "get_sync_status") return makeDefaultTauriSyncStatus();
+      if (cmd === "get_update_status") return availableStatus;
+      if (cmd === "check_for_updates") {
+        throw "failed to contact update server: connection timed out";
+      }
+      if (cmd === "install_update") {
+        throw "download stream interrupted: unexpected EOF";
+      }
+      return undefined;
+    });
+
+    render(<App initialView="settings" />);
+    expect(await screen.findByText("Palex v0.1.9")).toBeInTheDocument();
+
+    // 1. Plain string rejection from install_update must surface verbatim (not generic fallback).
+    await user.click(screen.getByRole("button", { name: "Download & Restart" }));
+    const installAlert = await screen.findByRole("alert");
+    expect(installAlert).toHaveTextContent("download stream interrupted: unexpected EOF");
+
+    // 2. Plain string rejection from check_for_updates must also surface verbatim.
+    await user.click(screen.getByRole("button", { name: "Check for Updates" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "failed to contact update server: connection timed out",
+      );
+    });
+  });
 });
