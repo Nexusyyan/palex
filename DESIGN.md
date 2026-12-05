@@ -88,24 +88,21 @@ Canonical token source: `src/styles/tokens.css` (copied verbatim from `ui-style-
 ## Brand Identity & Icon Assets
 
 - **Brand Name**: `Palex` (lowercase repository, crate, and binary identifier: `palex`).
-- **Locked Logo Motif (Option 3 -- Twin-Sync Interlock)**: Two interlocking warm-paper rounded clipboard/palette cards joined at center by a crisp 4-point terracotta sync spark (`#cf4529`), framed inside a macOS/desktop Terracotta Accent Tile squircle (`832x832`, `rx=196`, centered at `(512, 512)` on a `1024x1024` canvas).
-- **Terracotta Accent Tile Palette**:
-  - Vertical tile gradient: `#e25d3f` -> `#ba391f`
-  - Soft upper-left radial highlight: `#ffd5bc` (`0.24` -> `0` opacity)
-  - Warm inner rim stroke: `#fff6ee` at `0.20` opacity (`4px` stroke inside the squircle edge)
-  - Frosted upper-left card: `#fbfaf8` at `0.48` opacity with `#fbfaf8` (`0.92`) upper-left dot
-  - Lower-right primary card: `#ffffff` -> `#f6f0e6` vertical warm-paper gradient over `#7c2110` (`0.22`) drop shadow
-  - Center overlap lens & accents: `#df583b` (`0.14`) overlap tint, `#cf4529` 4-point sync spark, `#cf4529` (`0.28`) bottom content bar
-- **Monochrome Tray & In-App Mark**: `24x24` `currentColor` geometric silhouette pairing a crisp hollow-outline upper-left rounded card (separated by a clean breathing gap, zero muddy semi-transparent fills) with a solid lower-right card punched by a bold 4-point spark, adapting seamlessly to Windows 11 Light/Dark taskbars and macOS `NSAppearance` / template menu-bar rendering.
+- **Locked Logo Motif (L4 -- Sunlit Command Knot)**: Classic Command Knot (`U+2318`) sculpted as a plump, luminous warm sunrise ribbon (`#fbbf24` -> `#fb923c` -> `#f43f5e` -> `#ec4899`), framed inside the unified **Ceramic-White G2 Squircle Tile** (`#ffffff` -> `#feffff` -> `#fff8f3`, `#fb923c` subtle radial glow, `#e7d8cc` rim; sharing identical `100..924` G2 squircle geometry with sibling apps Bypax and Pinex).
+- **Sunlit Command Knot Palette**:
+  - Ceramic-White tile gradient: `#ffffff` -> `#feffff` -> `#fff8f3`
+  - Soft warm radial wash: `#fb923c` (`0.11` -> `0` opacity)
+  - Warm hairline rim stroke: `#e7d8cc` at `0.78` opacity
+  - Command Knot ribbon gradient: `#fbbf24` (amber gold) -> `#fb923c` (apricot) -> `#f43f5e` (coral-rose) -> `#ec4899` (warm rose)
+- **All-Platform Full-Color Transparent System Tray**: `24x24` vibrant sunlit Command Knot (`#f59e0b` -> `#f97316` -> `#ec4899`, `stroke-width="2.45"`) rendered cleanly on transparent background (`48x48` high-DPI for Windows/Linux, `44x44 @2x` with `icon_as_template = false` on macOS) with transparent-knockout emerald (`#10b981`, `active`) and amber (`#f59e0b`, `warn`) status dots so it remains bright and legible on both Light and Dark OS taskbars/menu bars.
 - **Canonical Master Vector & Reproducible Generator**:
-  - Master SVG: `src-tauri/icons/logo.svg` (`1024x1024`)
-  - Deterministic zero-dependency generator: `node scripts/generate_icons.mjs` (writes `src-tauri/icons/logo.svg`, `public/favicon.svg`, `src-tauri/icons/icon.png`, `src-tauri/icons/tray-icon.png`, and the 9-variant state-aware tray set `src-tauri/icons/tray-{template,light,dark}{,-active,-warn}.png`)
-  - Multi-size desktop bundle generation: `pnpm tauri icon src-tauri/icons/icon.png` (desktop targets only; remove mobile/StoreLogo extras if generated)
+  - Master SVG: `src-tauri/icons/logo.svg` (`1024x1024`) and `src-tauri/icons/palex-tray.svg` (`24x24` `currentColor` monochrome glyph)
+  - Deterministic zero-dependency generator: `node scripts/generate_icons.mjs` (writes `logo.svg`, `palex-tray.svg`, `public/favicon.svg`, all desktop PNG sizes, hybrid multi-size `icon.ico`, Apple `icon.icns`, all 6 full-color tray PNGs `tray-color{,-2x}{,-active,-warn}.png`, and rasterizes `assets/social-preview.png`)
 - **Synchronized Brand Surfaces**:
-  - Desktop & taskbar bundles: `src-tauri/icons/{logo.svg, icon.png, 32x32.png, 64x64.png, 128x128.png, 128x128@2x.png, icon.icns, icon.ico}`
-  - Menu bar / system tray icons & custom popover: `src-tauri/icons/tray-icon.png` + 9 state-aware variants `tray-{template,light,dark}{,-active,-warn}.png` (`48x48` high-DPI PNGs) backing the custom `312x456` Warm Paper frameless tray popover (`src/components/TrayPopup.tsx`, `src-tauri/src/tray.rs`)
-  - Web favicon: `public/favicon.svg` (`32x32` full-bleed `viewBox="96 96 832 832"`) linked from `index.html`
-  - In-app brand component: `src/components/BrandLogo.tsx` (`variant="mono" | "tile"`, re-exported as `PalexLogoMark` from `src/components/Icons.tsx`) used in the Settings TitleBar (`src/components/SettingsView.tsx`)
+  - Desktop & taskbar bundles: `src-tauri/icons/{logo.svg, palex-tray.svg, icon.png, 32x32.png, 64x64.png, 128x128.png, 128x128@2x.png, icon.icns, icon.ico}`
+  - Menu bar / system tray icons & custom popover: `src-tauri/icons/tray-color{,-2x}{,-active,-warn}.png` backing the custom `312x456` Warm Paper frameless tray popover (`src/components/TrayPopup.tsx`, `src-tauri/src/tray.rs`)
+  - Web favicon: `public/favicon.svg` (optical full-bleed `32x32` squircle) linked from `index.html`
+  - In-app brand component: `src/components/BrandLogo.tsx` (`variant="mono" | "tile"`, re-exported as `PalexLogoMark` from `src/components/Icons.tsx`) used in the Settings TitleBar (`src/components/SettingsView.tsx`) and Tray Popover (`src/components/TrayPopup.tsx`)
   - GitHub Social Preview: `assets/social-preview.svg` and `assets/social-preview.png` (`1280x640`)
 
 ## Do's and Don'ts
