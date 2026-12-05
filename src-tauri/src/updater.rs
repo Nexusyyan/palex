@@ -30,6 +30,7 @@ pub const MAX_UPDATE_ARTIFACT_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(120);
 
@@ -444,13 +445,194 @@ pub struct VerifiedArtifact {
 /// Callback invoked whenever updater state changes or download progress advances.
 pub type UpdateEmitFn = Arc<dyn Fn(&UpdateStatusDto) + Send + Sync>;
 
+/// Outbound HTTP transport mode tried in priority order by [`UpdateManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdaterTransportMode {
+    /// Uses live OS system proxy settings (Windows Internet Settings / macOS SCDynamicStore)
+    /// and standard proxy environment variables (`HTTPS_PROXY`, `ALL_PROXY`, `HTTP_PROXY`).
+    SystemProxy,
+    /// Bypasses system and environment proxies (`reqwest::ClientBuilder::no_proxy()`).
+    Direct,
+}
+
+/// Resolves the ordered outbound transport channels for an updater request.
+///
+/// Loopback test targets always bypass host proxies so local E2E mock servers never route
+/// through an active OS proxy. Production requests prefer live system/env proxies when
+/// present and automatically fall back to direct connections if the proxy is unreachable.
+pub fn resolve_updater_transports(
+    allow_loopback: bool,
+    proxy_configured: bool,
+) -> Vec<UpdaterTransportMode> {
+    if allow_loopback {
+        return vec![UpdaterTransportMode::Direct];
+    }
+    if proxy_configured {
+        vec![
+            UpdaterTransportMode::SystemProxy,
+            UpdaterTransportMode::Direct,
+        ]
+    } else {
+        vec![UpdaterTransportMode::Direct]
+    }
+}
+
+fn should_retry_on_fallback_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 407 | 502 | 503 | 504)
+}
+
+fn has_env_proxy() -> bool {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ]
+    .iter()
+    .any(|key| {
+        std::env::var(key)
+            .ok()
+            .is_some_and(|val| !val.trim().is_empty())
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn has_windows_system_proxy() -> bool {
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, REG_SZ, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0"
+        .encode_utf16()
+        .collect();
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: `subkey` is NUL-terminated UTF-16 and `hkey` receives the opened handle.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return false;
+    }
+
+    let enable_name: Vec<u16> = "ProxyEnable\0".encode_utf16().collect();
+    let mut enabled_val: u32 = 0;
+    let mut enabled_len = std::mem::size_of::<u32>() as u32;
+    let mut reg_type: u32 = 0;
+    // SAFETY: `hkey` is live and `enabled_val` is 4 writable bytes.
+    let enable_ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            enable_name.as_ptr(),
+            ptr::null(),
+            &mut reg_type,
+            (&mut enabled_val as *mut u32).cast::<u8>(),
+            &mut enabled_len,
+        )
+    } == ERROR_SUCCESS
+        && reg_type == REG_DWORD
+        && enabled_val != 0;
+
+    let mut has_server = false;
+    if enable_ok {
+        let server_name: Vec<u16> = "ProxyServer\0".encode_utf16().collect();
+        let mut server_type: u32 = 0;
+        let mut server_len: u32 = 0;
+        // SAFETY: Query required byte size for `ProxyServer` string value.
+        let size_ok = unsafe {
+            RegQueryValueExW(
+                hkey,
+                server_name.as_ptr(),
+                ptr::null(),
+                &mut server_type,
+                ptr::null_mut(),
+                &mut server_len,
+            )
+        } == ERROR_SUCCESS
+            && server_type == REG_SZ
+            && server_len > 2;
+        if size_ok && server_len <= 4096 {
+            let mut buf = vec![0u16; (server_len as usize).div_ceil(2)];
+            let mut actual_len = (buf.len() * 2) as u32;
+            // SAFETY: `buf` has `actual_len` writable bytes.
+            if unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    server_name.as_ptr(),
+                    ptr::null(),
+                    &mut server_type,
+                    buf.as_mut_ptr().cast::<u8>(),
+                    &mut actual_len,
+                )
+            } == ERROR_SUCCESS
+            {
+                let units = (actual_len as usize / 2).min(buf.len());
+                let raw = String::from_utf16_lossy(&buf[..units]);
+                has_server = !raw.trim_matches('\0').trim().is_empty();
+            }
+        }
+    }
+
+    // SAFETY: Closes the registry handle opened above once.
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+
+    enable_ok && has_server
+}
+
+fn has_configured_system_or_env_proxy() -> bool {
+    if has_env_proxy() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        has_windows_system_proxy()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Let reqwest's `system-proxy` inspect SCDynamicStore on demand, falling back to Direct.
+        true
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+fn build_updater_client(
+    current_version: &str,
+    mode: UpdaterTransportMode,
+) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .user_agent(format!("palex/{current_version}"))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(5));
+    if mode == UpdaterTransportMode::Direct {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|err| format!("failed to initialize updater HTTP client: {err}"))
+}
+
 /// Thread-safe desktop updater manager owned by `DesktopState`.
 pub struct UpdateManager {
     current_version: String,
     api_url: String,
     allow_loopback: bool,
     updates_root: PathBuf,
-    client: Client,
     status: RwLock<UpdateStatusDto>,
     pending: Mutex<Option<PendingRelease>>,
     busy: AtomicBool,
@@ -497,11 +679,6 @@ impl UpdateManager {
         updates_root: PathBuf,
     ) -> Self {
         let current_version = current_version.into();
-        let client = Client::builder()
-            .user_agent(format!("palex/{current_version}"))
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .build()
-            .unwrap_or_else(|_| Client::new());
 
         Self {
             status: RwLock::new(UpdateStatusDto::idle(current_version.clone())),
@@ -509,10 +686,72 @@ impl UpdateManager {
             api_url: api_url.into(),
             allow_loopback,
             updates_root,
-            client,
             pending: Mutex::new(None),
             busy: AtomicBool::new(false),
         }
+    }
+
+    async fn send_get_with_fallback(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+        timeout: Duration,
+        preferred_mode: Option<UpdaterTransportMode>,
+        err_prefix: &str,
+    ) -> Result<(reqwest::Response, UpdaterTransportMode), String> {
+        let channels = match preferred_mode {
+            Some(UpdaterTransportMode::Direct) => vec![UpdaterTransportMode::Direct],
+            Some(UpdaterTransportMode::SystemProxy) if !self.allow_loopback => vec![
+                UpdaterTransportMode::SystemProxy,
+                UpdaterTransportMode::Direct,
+            ],
+            _ => resolve_updater_transports(
+                self.allow_loopback,
+                has_configured_system_or_env_proxy(),
+            ),
+        };
+
+        let mut last_err: Option<String> = None;
+        for (idx, mode) in channels.iter().copied().enumerate() {
+            let has_fallback = idx + 1 < channels.len();
+            let client = match build_updater_client(&self.current_version, mode) {
+                Ok(c) => c,
+                Err(err) => {
+                    last_err = Some(err);
+                    if has_fallback {
+                        continue;
+                    }
+                    break;
+                }
+            };
+
+            let mut req = client.get(url.clone()).timeout(timeout);
+            if let Some(header_val) = accept {
+                req = req.header("Accept", header_val);
+            }
+
+            match req.send().await {
+                Ok(resp) => {
+                    if has_fallback && should_retry_on_fallback_status(resp.status()) {
+                        last_err = Some(format!(
+                            "{err_prefix}: HTTP {} via {:?}",
+                            resp.status().as_u16(),
+                            mode
+                        ));
+                        continue;
+                    }
+                    return Ok((resp, mode));
+                }
+                Err(err) => {
+                    last_err = Some(format!("{err_prefix}: {err}"));
+                    if has_fallback {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| format!("{err_prefix}: no transport channel available")))
     }
 
     /// Returns the latest cached [`UpdateStatusDto`].
@@ -577,14 +816,15 @@ impl UpdateManager {
 
     async fn fetch_latest_release(&self) -> Result<(UpdateStatusDto, Option<PendingRelease>), String> {
         let api_url = validate_release_url(&self.api_url, self.allow_loopback)?;
-        let resp = self
-            .client
-            .get(api_url)
-            .header("Accept", "application/vnd.github+json")
-            .timeout(CHECK_TIMEOUT)
-            .send()
-            .await
-            .map_err(|err| format!("failed to contact update server: {err}"))?;
+        let (resp, _mode) = self
+            .send_get_with_fallback(
+                &api_url,
+                Some("application/vnd.github+json"),
+                CHECK_TIMEOUT,
+                None,
+                "failed to contact update server",
+            )
+            .await?;
 
         if !resp.status().is_success() {
             return Err(format!(
@@ -768,13 +1008,15 @@ impl UpdateManager {
         downloading.message = None;
         self.set_status(downloading, emit);
 
-        let sums_resp = self
-            .client
-            .get(checksums_url)
-            .timeout(CHECK_TIMEOUT)
-            .send()
-            .await
-            .map_err(|err| format!("failed to download SHA256SUMS.txt: {err}"))?;
+        let (sums_resp, active_mode) = self
+            .send_get_with_fallback(
+                &checksums_url,
+                None,
+                CHECK_TIMEOUT,
+                None,
+                "failed to download SHA256SUMS.txt",
+            )
+            .await?;
         if !sums_resp.status().is_success() {
             return Err(format!(
                 "SHA256SUMS.txt request returned HTTP {}",
@@ -802,13 +1044,15 @@ impl UpdateManager {
         let final_path = staging_dir.join(asset_name);
 
         // 3. Stream download with hard size cap and incremental SHA-256 hashing.
-        let mut resp = self
-            .client
-            .get(asset_url)
-            .timeout(DOWNLOAD_TIMEOUT)
-            .send()
-            .await
-            .map_err(|err| format!("failed to download update artifact: {err}"))?;
+        let (mut resp, _download_mode) = self
+            .send_get_with_fallback(
+                &asset_url,
+                None,
+                DOWNLOAD_TIMEOUT,
+                Some(active_mode),
+                "failed to download update artifact",
+            )
+            .await?;
         if !resp.status().is_success() {
             return Err(format!(
                 "update download returned HTTP {}",
@@ -1179,5 +1423,50 @@ short  palex-v0.1.2-invalid.bin\n";
         assert!(ps.contains("O''Brien"));
         assert!(ps.contains("Move-Item -LiteralPath $target -Destination $backup"));
         assert!(ps.contains("Start-Process -FilePath $target"));
+    }
+
+    #[test]
+    fn transport_planner_prefers_system_proxy_with_direct_fallback_and_bypasses_loopback() {
+        assert_eq!(
+            resolve_updater_transports(true, true),
+            vec![UpdaterTransportMode::Direct]
+        );
+        assert_eq!(
+            resolve_updater_transports(true, false),
+            vec![UpdaterTransportMode::Direct]
+        );
+        assert_eq!(
+            resolve_updater_transports(false, true),
+            vec![
+                UpdaterTransportMode::SystemProxy,
+                UpdaterTransportMode::Direct,
+            ]
+        );
+        assert_eq!(
+            resolve_updater_transports(false, false),
+            vec![UpdaterTransportMode::Direct]
+        );
+
+        assert!(should_retry_on_fallback_status(
+            reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        ));
+        assert!(should_retry_on_fallback_status(
+            reqwest::StatusCode::BAD_GATEWAY
+        ));
+        assert!(should_retry_on_fallback_status(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ));
+        assert!(should_retry_on_fallback_status(
+            reqwest::StatusCode::GATEWAY_TIMEOUT
+        ));
+        assert!(!should_retry_on_fallback_status(
+            reqwest::StatusCode::NOT_FOUND
+        ));
+        assert!(!should_retry_on_fallback_status(
+            reqwest::StatusCode::FORBIDDEN
+        ));
+
+        assert!(build_updater_client("0.1.8", UpdaterTransportMode::SystemProxy).is_ok());
+        assert!(build_updater_client("0.1.8", UpdaterTransportMode::Direct).is_ok());
     }
 }
