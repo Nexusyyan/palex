@@ -2779,7 +2779,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "palex"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "block2",
@@ -2815,7 +2815,7 @@ dependencies = [
 
 [[package]]
 name = "palex-clipboard"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -2834,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "palex-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "icns",
  "image",
@@ -2850,7 +2850,7 @@ dependencies = [
 
 [[package]]
 name = "palex-files"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "everything-ipc",
@@ -2866,7 +2866,7 @@ dependencies = [
 
 [[package]]
 name = "palex-plugin-api"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "reqwest 0.12.28",
@@ -2881,7 +2881,7 @@ dependencies = [
 
 [[package]]
 name = "palex-plugins"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "palex-plugin-api",
@@ -2895,7 +2895,7 @@ dependencies = [
 
 [[package]]
 name = "palex-protocol"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -2904,7 +2904,7 @@ dependencies = [
 
 [[package]]
 name = "palex-relay"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "axum",
  "futures-util",
@@ -2925,7 +2925,7 @@ dependencies = [
 
 [[package]]
 name = "palex-sync"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "chacha20poly1305",
  "futures-util",
@@ -2951,7 +2951,7 @@ dependencies = [
 
 [[package]]
 name = "palex-tools"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
