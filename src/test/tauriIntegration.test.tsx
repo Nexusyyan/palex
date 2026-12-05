@@ -15,6 +15,7 @@ const listenMock = vi.fn().mockImplementation(
   },
 );
 const closeWindowMock = vi.fn().mockResolvedValue(undefined);
+const startDraggingMock = vi.fn().mockResolvedValue(undefined);
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
@@ -28,6 +29,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
     close: closeWindowMock,
+    startDragging: startDraggingMock,
   }),
 }));
 
@@ -88,6 +90,8 @@ describe("Tauri runtime integration", () => {
     invokeMock.mockReset();
     listenMock.mockClear();
     listenHandlers.clear();
+    closeWindowMock.mockClear();
+    startDraggingMock.mockClear();
     closeWindowMock.mockClear();
   });
 
@@ -1440,5 +1444,109 @@ describe("Tauri runtime integration", () => {
         separator: "\n\n",
       });
     });
+  });
+
+  it("supports threshold-guarded dragging and double-click centering on palette top and bottom bars without hijacking interactive controls", async () => {
+    setTauriRuntime(true);
+    window.history.replaceState(null, "", "/");
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings") {
+        return makeDefaultTauriSettings();
+      }
+      if (cmd === "get_sync_status") {
+        return makeDefaultTauriSyncStatus();
+      }
+      if (cmd === "search_palette") {
+        return {
+          items: [],
+          totalCount: 0,
+          indexedAppCount: 4,
+          clipboardCount: 2,
+          commandCount: 15,
+        };
+      }
+      return undefined;
+    });
+
+    const { container } = render(<App />);
+    const input = (await screen.findByRole("combobox")) as HTMLInputElement;
+    const header = container.querySelector(".palex-search-header") as HTMLElement;
+    const tabsBar = container.querySelector(".palex-tabs-bar") as HTMLElement;
+    const footer = container.querySelector(".palex-footer") as HTMLElement;
+    const searchIcon = container.querySelector(".palex-search-icon") as HTMLElement;
+    const appsTab = screen.getByRole("tab", { name: /Apps/i });
+    const settingsBtn = screen.getByRole("button", { name: "Settings" });
+
+    // Palette bars intentionally avoid Tauri's built-in data-tauri-drag-region so
+    // single clicks never enter OS move loops prematurely and double-clicks center instead of maximizing.
+    expect(tabsBar.hasAttribute("data-tauri-drag-region")).toBe(false);
+    expect(footer.hasAttribute("data-tauri-drag-region")).toBe(false);
+
+    // 1. Sub-threshold jitter (< 4px) on the tabs bar does not trigger native dragging.
+    fireEvent.mouseDown(tabsBar, { button: 0, detail: 1, clientX: 200, clientY: 56 });
+    fireEvent.mouseMove(window, { buttons: 1, clientX: 202, clientY: 58 });
+    fireEvent.mouseUp(window);
+    expect(startDraggingMock).not.toHaveBeenCalled();
+
+    // 2. Dragging >= 4px on blank top/bottom chrome invokes native startDragging().
+    fireEvent.mouseDown(tabsBar, { button: 0, detail: 1, clientX: 200, clientY: 56 });
+    fireEvent.mouseMove(window, { buttons: 1, clientX: 208, clientY: 56 });
+    expect(startDraggingMock).toHaveBeenCalledTimes(1);
+    fireEvent.mouseUp(window);
+
+    fireEvent.mouseDown(footer, { button: 0, detail: 1, clientX: 300, clientY: 440 });
+    fireEvent.mouseMove(window, { buttons: 1, clientX: 300, clientY: 448 });
+    expect(startDraggingMock).toHaveBeenCalledTimes(2);
+    fireEvent.mouseUp(window);
+
+    // 3. Interactive controls (input, tab buttons, footer buttons) never start dragging or center.
+    fireEvent.mouseDown(input, { button: 0, detail: 1, clientX: 120, clientY: 20 });
+    fireEvent.mouseMove(window, { buttons: 1, clientX: 160, clientY: 20 });
+    fireEvent.mouseUp(window);
+    fireEvent.doubleClick(input);
+    fireEvent.mouseDown(appsTab, { button: 0, detail: 2, clientX: 90, clientY: 56 });
+    fireEvent.doubleClick(appsTab);
+    fireEvent.doubleClick(settingsBtn);
+    expect(startDraggingMock).toHaveBeenCalledTimes(2);
+    expect(invokeMock).not.toHaveBeenCalledWith("center_palette_window", {});
+
+    // 4. Double-clicking blank tabs bar (mousedown detail=2 + dblclick) centers once and refocuses input.
+    input.blur();
+    fireEvent.mouseDown(tabsBar, { button: 0, detail: 2, clientX: 260, clientY: 56 });
+    fireEvent.doubleClick(tabsBar);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("center_palette_window", {});
+    });
+    const centerCallsAfterTabs = invokeMock.mock.calls.filter(
+      ([cmd]) => cmd === "center_palette_window",
+    ).length;
+    expect(centerCallsAfterTabs).toBe(1);
+    expect(document.activeElement).toBe(input);
+    expect(await screen.findByText("Palette centered")).toBeInTheDocument();
+
+    // 5. Double-clicking the bottom bar or header icon after dedupe window also centers cleanly.
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1000);
+    try {
+      fireEvent.doubleClick(footer);
+      await waitFor(() => {
+        const count = invokeMock.mock.calls.filter(
+          ([cmd]) => cmd === "center_palette_window",
+        ).length;
+        expect(count).toBe(2);
+      });
+
+      nowSpy.mockReturnValue(Date.now() + 2000);
+      fireEvent.mouseDown(searchIcon, { button: 0, detail: 2, clientX: 16, clientY: 20 });
+      await waitFor(() => {
+        const count = invokeMock.mock.calls.filter(
+          ([cmd]) => cmd === "center_palette_window",
+        ).length;
+        expect(count).toBe(3);
+      });
+      expect(header).toBeInTheDocument();
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

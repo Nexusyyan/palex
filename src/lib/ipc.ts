@@ -365,6 +365,18 @@ export async function showPaletteWindow(): Promise<void> {
   }
 }
 
+export async function centerPaletteWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("center_palette_window", {});
+  }
+}
+
+export async function startCurrentWindowDragging(): Promise<void> {
+  if (isTauriRuntime()) {
+    await getCurrentWindow().startDragging();
+  }
+}
+
 export async function hideTrayPopup(): Promise<void> {
   if (isTauriRuntime()) {
     await invoke<void>("hide_tray_popup", {});

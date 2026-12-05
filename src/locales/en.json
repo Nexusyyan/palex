@@ -294,6 +294,7 @@
     "denylistAdded": "Added {app} to privacy denylist",
     "denylistRemoved": "Removed {app} from privacy denylist",
     "paletteHidden": "Palette dismissed (preview mode)",
+    "paletteCentered": "Palette centered",
     "quitRequested": "Quit command sent",
     "tokenSaved": "Sync token saved securely",
     "tokenCleared": "Sync token removed",

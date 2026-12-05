@@ -294,6 +294,7 @@
     "denylistAdded": "已将 {app} 加入隐私忽略列表",
     "denylistRemoved": "已将 {app} 移出隐私忽略列表",
     "paletteHidden": "已隐藏命令面板（预览模式）",
+    "paletteCentered": "窗口已回到屏幕正中",
     "quitRequested": "已发送退出指令",
     "tokenSaved": "同步令牌已安全保存",
     "tokenCleared": "已清除同步令牌",

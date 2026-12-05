@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use palex_clipboard::{MergedTextCopyOutcome, MergedTextPlan};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 use crate::provider_hub::{
@@ -66,6 +66,125 @@ pub struct PaletteOpenedPayload {
     pub should_clear: bool,
 }
 
+/// Computes the physical top-left `(x, y)` that centers a window of `win_w x win_h`
+/// inside a monitor work area `(work_x, work_y, work_w, work_h)`, clamping to the
+/// work-area origin on compact screens.
+pub fn compute_centered_window_position(
+    work_x: i32,
+    work_y: i32,
+    work_w: u32,
+    work_h: u32,
+    win_w: u32,
+    win_h: u32,
+) -> (i32, i32) {
+    let work_w_i = i64::from(work_w);
+    let work_h_i = i64::from(work_h);
+    let win_w_i = i64::from(win_w);
+    let win_h_i = i64::from(win_h);
+    let x = i64::from(work_x) + ((work_w_i - win_w_i) / 2).max(0);
+    let y = i64::from(work_y) + ((work_h_i - win_h_i) / 2).max(0);
+    (x as i32, y as i32)
+}
+
+/// Returns whether physical cursor coordinates `(px, py)` fall inside monitor bounds.
+pub fn point_in_monitor_bounds(
+    px: f64,
+    py: f64,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+) -> bool {
+    if !px.is_finite() || !py.is_finite() || mon_w == 0 || mon_h == 0 {
+        return false;
+    }
+    let min_x = f64::from(mon_x);
+    let min_y = f64::from(mon_y);
+    let max_x = min_x + f64::from(mon_w);
+    let max_y = min_y + f64::from(mon_h);
+    px >= min_x && px < max_x && py >= min_y && py < max_y
+}
+
+/// Centers the Command Palette window within the target monitor's usable work area.
+///
+/// When `prefer_cursor_monitor` is `true` (reopening via hotkey or tray), prefers the
+/// display under the current cursor; otherwise prefers the palette's current display.
+pub fn center_palette_on_monitor(
+    app: &AppHandle,
+    window: &tauri::WebviewWindow,
+    prefer_cursor_monitor: bool,
+) {
+    let cursor_monitor = if prefer_cursor_monitor {
+        app.cursor_position().ok().and_then(|cursor| {
+            app.available_monitors().ok().and_then(|monitors| {
+                monitors.into_iter().find(|mon| {
+                    let pos = mon.position();
+                    let size = mon.size();
+                    point_in_monitor_bounds(
+                        cursor.x,
+                        cursor.y,
+                        pos.x,
+                        pos.y,
+                        size.width,
+                        size.height,
+                    )
+                })
+            })
+        })
+    } else {
+        None
+    };
+
+    let monitor = cursor_monitor
+        .or_else(|| window.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten());
+
+    if let (Some(mon), Ok(outer_size)) = (monitor, window.outer_size())
+        && outer_size.width > 0
+        && outer_size.height > 0
+    {
+        let work = mon.work_area();
+        let (x, y) = compute_centered_window_position(
+            work.position.x,
+            work.position.y,
+            work.size.width,
+            work.size.height,
+            outer_size.width,
+            outer_size.height,
+        );
+        let _ = window.set_position(PhysicalPosition::new(x, y));
+        return;
+    }
+
+    let _ = window.center();
+}
+
+#[cfg(target_os = "windows")]
+fn bring_palette_to_front_non_topmost(window: &tauri::WebviewWindow) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+        SetWindowPos,
+    };
+
+    if let Ok(raw_hwnd) = window.hwnd() {
+        let hwnd: HWND = raw_hwnd.0.cast();
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        // SAFETY: `hwnd` belongs to the live Tauri `WebviewWindow`. A brief TOPMOST ->
+        // NOTOPMOST pulse raises Palex above regular desktop windows even under Windows
+        // foreground lock without keeping `WS_EX_TOPMOST` active, so screenshot overlays
+        // (`WS_EX_TOPMOST`) always cover Palex cleanly and never let drags leak through.
+        unsafe {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn bring_palette_to_front_non_topmost(_window: &tauri::WebviewWindow) {}
+
 /// Shows and focuses the primary palette window, or hides it when currently visible.
 pub fn toggle_palette_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window(PALETTE_WINDOW_LABEL) else {
@@ -79,6 +198,10 @@ pub fn toggle_palette_window(app: &AppHandle) {
 }
 
 /// Brings the primary palette window forward and gives it keyboard focus.
+///
+/// Automatically re-centers the palette on the active monitor's work area whenever it
+/// transitions from hidden to visible, and raises it to the top of the normal Z-order
+/// without enabling persistent `alwaysOnTop`.
 pub fn show_palette_window(app: &AppHandle) {
     crate::tray::hide_tray_popup(app);
     if let Some(window) = app.get_webview_window(PALETTE_WINDOW_LABEL) {
@@ -90,8 +213,12 @@ pub fn show_palette_window(app: &AppHandle) {
                 .map(|state| state.take_should_clear_on_palette_open())
                 .unwrap_or(false)
         };
+        if !was_visible {
+            center_palette_on_monitor(app, &window, true);
+        }
         let _ = window.unminimize();
         let _ = window.show();
+        bring_palette_to_front_non_topmost(&window);
         let _ = window.set_focus();
         let _ = app.emit(EVENT_PALETTE_OPENED, PaletteOpenedPayload { should_clear });
     }
@@ -559,6 +686,13 @@ pub fn show_palette_window_cmd(app: AppHandle) {
 }
 
 #[tauri::command]
+pub fn center_palette_window(app: AppHandle) {
+    if let Some(window) = app.get_webview_window(PALETTE_WINDOW_LABEL) {
+        center_palette_on_monitor(&app, &window, false);
+    }
+}
+
+#[tauri::command]
 pub fn hide_tray_popup(app: AppHandle) {
     crate::tray::hide_tray_popup(&app);
 }
@@ -639,5 +773,49 @@ mod tests {
         assert!(windows.contains(&PALETTE_WINDOW_LABEL));
         assert!(windows.contains(&SETTINGS_WINDOW_LABEL));
         assert!(windows.contains(&crate::tray::TRAY_POPUP_LABEL));
+    }
+
+    #[test]
+    fn compute_centered_window_position_centers_in_work_area_and_clamps_small_screens() {
+        // 3840x2160 @ 2.25x with 108px bottom taskbar -> work_area height 2052, palette 1530x1035.
+        assert_eq!(
+            compute_centered_window_position(0, 0, 3840, 2052, 1530, 1035),
+            (1155, 508)
+        );
+        // Secondary display positioned to the left of primary with a top menu bar offset.
+        assert_eq!(
+            compute_centered_window_position(-1920, 40, 1920, 1040, 680, 460),
+            (-1300, 330)
+        );
+        // Compact display smaller than the window clamps cleanly to work-area origin.
+        assert_eq!(
+            compute_centered_window_position(100, 50, 600, 400, 680, 460),
+            (100, 50)
+        );
+    }
+
+    #[test]
+    fn point_in_monitor_bounds_handles_edges_negatives_and_non_finite_values() {
+        assert!(point_in_monitor_bounds(0.0, 0.0, 0, 0, 1920, 1080));
+        assert!(point_in_monitor_bounds(-100.0, 200.0, -1920, 0, 1920, 1080));
+        assert!(!point_in_monitor_bounds(1920.0, 500.0, 0, 0, 1920, 1080));
+        assert!(!point_in_monitor_bounds(f64::NAN, 10.0, 0, 0, 1920, 1080));
+        assert!(!point_in_monitor_bounds(10.0, 10.0, 0, 0, 0, 1080));
+    }
+
+    #[test]
+    fn palette_window_config_disables_persistent_always_on_top() {
+        let raw = include_str!("../tauri.conf.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw).expect("tauri.conf.json must be valid JSON");
+        let palette = parsed["app"]["windows"]
+            .as_array()
+            .expect("windows array")
+            .iter()
+            .find(|win| win["label"].as_str() == Some(PALETTE_WINDOW_LABEL))
+            .expect("palette window entry");
+
+        assert_eq!(palette["alwaysOnTop"].as_bool(), Some(false));
+        assert_eq!(palette["center"].as_bool(), Some(true));
     }
 }
