@@ -16,22 +16,25 @@
       <circle cx="12" cy="12" r="1" fill="#46341c" fill-opacity="0.065" />
     </pattern>
 
-    <!-- Twin-Sync Interlock app icon gradients -->
-    <linearGradient id="sp-icon-bg" x1="512" y1="96" x2="512" y2="928" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#e25d3f" />
-      <stop offset="100%" stop-color="#ba391f" />
-    </linearGradient>
-    <radialGradient id="sp-icon-glow" cx="340" cy="260" r="540" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ffd5bc" stop-opacity="0.24" />
-      <stop offset="100%" stop-color="#ffd5bc" stop-opacity="0" />
-    </radialGradient>
-    <linearGradient id="sp-icon-paper" x1="612" y1="410" x2="612" y2="798" gradientUnits="userSpaceOnUse">
+    <!-- Sunlit Command Knot (L4) Ceramic-White app icon gradients -->
+    <linearGradient id="sp-icon-bg" x1="120" y1="100" x2="900" y2="924" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#ffffff" />
-      <stop offset="100%" stop-color="#f6f0e6" />
+      <stop offset="72%" stop-color="#feffff" />
+      <stop offset="100%" stop-color="#fff8f3" />
+    </linearGradient>
+    <radialGradient id="sp-icon-glow" cx="680" cy="280" r="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fb923c" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#fb923c" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="sp-icon-knot" x1="240" y1="240" x2="784" y2="784" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbbf24" />
+      <stop offset="45%" stop-color="#fb923c" />
+      <stop offset="78%" stop-color="#f43f5e" />
+      <stop offset="100%" stop-color="#ec4899" />
     </linearGradient>
 
     <filter id="sp-icon-shadow" x="-20%" y="-15%" width="140%" height="145%">
-      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#7c2110" flood-opacity="0.22" />
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#7c2d12" flood-opacity="0.14" />
     </filter>
     <filter id="sp-card-shadow" x="-12%" y="-10%" width="124%" height="128%">
       <feDropShadow dx="0" dy="22" stdDeviation="24" flood-color="#3c280a" flood-opacity="0.12" />
@@ -53,19 +56,13 @@
 
   <!-- LEFT COLUMN: Brand Identity -->
   <g>
-    <!-- Twin-Sync Interlock Terracotta App Icon (116x116 optical tile at 72, 108) -->
+    <!-- Sunlit Command Knot Ceramic-White App Icon (116x116 optical tile at 72, 108) -->
     <g filter="url(#sp-icon-shadow)">
-      <g transform="translate(58.6 94.6) scale(0.139423)">
-        <rect x="96" y="96" width="832" height="832" rx="196" fill="url(#sp-icon-bg)" />
-        <rect x="96" y="96" width="832" height="832" rx="196" fill="url(#sp-icon-glow)" />
-        <rect x="98" y="98" width="828" height="828" rx="194" stroke="#fff6ee" stroke-opacity="0.20" stroke-width="4" />
-        <rect x="218" y="226" width="388" height="388" rx="108" fill="#fbfaf8" opacity="0.48" />
-        <circle cx="342" cy="346" r="34" fill="#fbfaf8" opacity="0.92" />
-        <rect x="418" y="428" width="388" height="388" rx="108" fill="#7c2110" opacity="0.22" />
-        <rect x="418" y="410" width="388" height="388" rx="108" fill="url(#sp-icon-paper)" />
-        <rect x="418" y="410" width="188" height="204" rx="64" fill="#df583b" opacity="0.14" />
-        <path d="M512 430 C521 487 535 501 592 510 C535 519 521 533 512 590 C503 533 489 519 432 510 C489 501 503 487 512 430 Z" fill="#cf4529" />
-        <rect x="498" y="654" width="224" height="44" rx="22" fill="#cf4529" opacity="0.28" />
+      <g transform="translate(58.0 94.0) scale(0.140776)">
+        <path d="M 512 100 L 702 100 C 842 100 924 182 924 322 L 924 702 C 924 842 842 924 702 924 L 322 924 C 182 924 100 842 100 702 L 100 322 C 100 182 182 100 322 100 Z" fill="url(#sp-icon-bg)" />
+        <path d="M 512 100 L 702 100 C 842 100 924 182 924 322 L 924 702 C 924 842 842 924 702 924 L 322 924 C 182 924 100 842 100 702 L 100 322 C 100 182 182 100 322 100 Z" fill="url(#sp-icon-glow)" />
+        <path d="M 512 100 L 702 100 C 842 100 924 182 924 322 L 924 702 C 924 842 842 924 702 924 L 322 924 C 182 924 100 842 100 702 L 100 322 C 100 182 182 100 322 100 Z" fill="none" stroke="#e7d8cc" stroke-opacity="0.88" stroke-width="8" />
+        <path d="M 416 684 A 76 76 0 1 1 340 608 L 684 608 A 76 76 0 1 1 608 684 L 608 340 A 76 76 0 1 1 684 416 L 340 416 A 76 76 0 1 1 416 340 Z" stroke="url(#sp-icon-knot)" stroke-width="76" stroke-linecap="round" stroke-linejoin="round" />
       </g>
     </g>
 

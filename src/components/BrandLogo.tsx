@@ -7,23 +7,36 @@ export interface BrandLogoProps extends SVGProps<SVGSVGElement> {
   variant?: BrandLogoVariant;
 }
 
+const SQUIRCLE_TILE_PATH =
+  "M 512 64 L 718 64 C 868 64 960 156 960 306 L 960 718 C 960 868 868 960 718 960 L 306 960 C 156 960 64 868 64 718 L 64 306 C 64 156 156 64 306 64 Z";
+
+const CMD_PATH_TILE =
+  "M 410 698 A 82 82 0 1 1 328 616 L 696 616 A 82 82 0 1 1 614 698 L 614 326 A 82 82 0 1 1 696 408 L 328 408 A 82 82 0 1 1 410 326 Z";
+
+const CMD_PATH_MONO =
+  "M 9.2 17.75 A 2.95 2.95 0 1 1 6.25 14.8 L 17.75 14.8 A 2.95 2.95 0 1 1 14.8 17.75 L 14.8 6.25 A 2.95 2.95 0 1 1 17.75 9.2 L 6.25 9.2 A 2.95 2.95 0 1 1 9.2 6.25 Z";
+
+/* Official Palex brand component (Sunlit Command Knot L4):
+ * - "mono": currentColor command knot for compact chrome & terracotta tiles
+ * - "tile": Ceramic-White G2 squircle + warm sunrise gold-apricot-coral-rose command knot
+ */
 export function BrandLogo({
   size = 18,
   variant = "mono",
   ...props
 }: BrandLogoProps) {
-  const uid = useId();
+  const uid = useId().replace(/:/g, "");
 
   if (variant === "tile") {
     const bgId = `palex-tile-bg-${uid}`;
     const glowId = `palex-tile-glow-${uid}`;
-    const paperId = `palex-tile-paper-${uid}`;
+    const knotId = `palex-tile-knot-${uid}`;
 
     return (
       <svg
         width={size}
         height={size}
-        viewBox="96 96 832 832"
+        viewBox="56 56 912 912"
         fill="none"
         aria-hidden="true"
         {...props}
@@ -31,59 +44,56 @@ export function BrandLogo({
         <defs>
           <linearGradient
             id={bgId}
-            x1="512"
-            y1="96"
-            x2="512"
-            y2="928"
-            gradientUnits="userSpaceOnUse"
-          >
-            <stop offset="0%" stopColor="#e25d3f" />
-            <stop offset="100%" stopColor="#ba391f" />
-          </linearGradient>
-          <radialGradient
-            id={glowId}
-            cx="340"
-            cy="260"
-            r="540"
-            gradientUnits="userSpaceOnUse"
-          >
-            <stop offset="0%" stopColor="#ffd5bc" stopOpacity="0.24" />
-            <stop offset="100%" stopColor="#ffd5bc" stopOpacity="0" />
-          </radialGradient>
-          <linearGradient
-            id={paperId}
-            x1="612"
-            y1="410"
-            x2="612"
-            y2="798"
+            x1="120"
+            y1="100"
+            x2="900"
+            y2="924"
             gradientUnits="userSpaceOnUse"
           >
             <stop offset="0%" stopColor="#ffffff" />
-            <stop offset="100%" stopColor="#f6f0e6" />
+            <stop offset="72%" stopColor="#feffff" />
+            <stop offset="100%" stopColor="#fff8f3" />
+          </linearGradient>
+          <radialGradient
+            id={glowId}
+            cx="680"
+            cy="280"
+            r="520"
+            gradientUnits="userSpaceOnUse"
+          >
+            <stop offset="0%" stopColor="#fb923c" stopOpacity="0.11" />
+            <stop offset="100%" stopColor="#fb923c" stopOpacity="0" />
+          </radialGradient>
+          <linearGradient
+            id={knotId}
+            x1="240"
+            y1="240"
+            x2="784"
+            y2="784"
+            gradientUnits="userSpaceOnUse"
+          >
+            <stop offset="0%" stopColor="#fbbf24" />
+            <stop offset="45%" stopColor="#fb923c" />
+            <stop offset="78%" stopColor="#f43f5e" />
+            <stop offset="100%" stopColor="#ec4899" />
           </linearGradient>
         </defs>
-        <rect x="96" y="96" width="832" height="832" rx="196" fill={`url(#${bgId})`} />
-        <rect x="96" y="96" width="832" height="832" rx="196" fill={`url(#${glowId})`} />
-        <rect
-          x="98"
-          y="98"
-          width="828"
-          height="828"
-          rx="194"
-          stroke="#fff6ee"
-          strokeOpacity="0.20"
-          strokeWidth="4"
-        />
-        <rect x="218" y="226" width="388" height="388" rx="108" fill="#fbfaf8" opacity="0.48" />
-        <circle cx="342" cy="346" r="34" fill="#fbfaf8" opacity="0.92" />
-        <rect x="418" y="428" width="388" height="388" rx="108" fill="#7c2110" opacity="0.22" />
-        <rect x="418" y="410" width="388" height="388" rx="108" fill={`url(#${paperId})`} />
-        <rect x="418" y="410" width="188" height="204" rx="64" fill="#df583b" opacity="0.14" />
+        <path d={SQUIRCLE_TILE_PATH} fill={`url(#${bgId})`} />
+        <path d={SQUIRCLE_TILE_PATH} fill={`url(#${glowId})`} />
         <path
-          d="M512 430 C521 487 535 501 592 510 C535 519 521 533 512 590 C503 533 489 519 432 510 C489 501 503 487 512 430 Z"
-          fill="#cf4529"
+          d={SQUIRCLE_TILE_PATH}
+          fill="none"
+          stroke="#e7d8cc"
+          strokeOpacity="0.78"
+          strokeWidth="12"
         />
-        <rect x="498" y="654" width="224" height="44" rx="22" fill="#cf4529" opacity="0.28" />
+        <path
+          d={CMD_PATH_TILE}
+          stroke={`url(#${knotId})`}
+          strokeWidth="84"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
       </svg>
     );
   }
@@ -97,20 +107,12 @@ export function BrandLogo({
       aria-hidden="true"
       {...props}
     >
-      <rect
-        x="3.2"
-        y="3.4"
-        width="11.2"
-        height="11.2"
-        rx="3.2"
-        fill="currentColor"
-        opacity="0.45"
-      />
       <path
-        fillRule="evenodd"
-        clipRule="evenodd"
-        d="M12.6 9.4h4.8a3.4 3.4 0 0 1 3.4 3.4v4.8a3.4 3.4 0 0 1-3.4 3.4h-4.8a3.4 3.4 0 0 1-3.4-3.4v-4.8a3.4 3.4 0 0 1 3.4-3.4Zm2.4 2.4c.35 1.8.8 2.25 2.6 2.6-1.8.35-2.25.8-2.6 2.6-.35-1.8-.8-2.25-2.6-2.6 1.8-.35 2.25-.8 2.6-2.6Z"
-        fill="currentColor"
+        d={CMD_PATH_MONO}
+        stroke="currentColor"
+        strokeWidth={2.3}
+        strokeLinecap="round"
+        strokeLinejoin="round"
       />
     </svg>
   );

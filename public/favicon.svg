@@ -1,26 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="96 96 832 832" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 1024 1024" fill="none">
   <defs>
-    <linearGradient id="palex-bg" x1="512" y1="96" x2="512" y2="928" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#e25d3f" />
-      <stop offset="100%" stop-color="#ba391f" />
-    </linearGradient>
-    <radialGradient id="palex-glow" cx="340" cy="260" r="540" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ffd5bc" stop-opacity="0.24" />
-      <stop offset="100%" stop-color="#ffd5bc" stop-opacity="0" />
-    </radialGradient>
-    <linearGradient id="palex-paper" x1="612" y1="410" x2="612" y2="798" gradientUnits="userSpaceOnUse">
+    <linearGradient id="palex-fav-bg" x1="120" y1="100" x2="900" y2="924" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#ffffff" />
-      <stop offset="100%" stop-color="#f6f0e6" />
+      <stop offset="72%" stop-color="#feffff" />
+      <stop offset="100%" stop-color="#fff8f3" />
+    </linearGradient>
+    <radialGradient id="palex-fav-glow" cx="680" cy="280" r="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fb923c" stop-opacity="0.11" />
+      <stop offset="100%" stop-color="#fb923c" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="palex-fav-knot" x1="240" y1="240" x2="784" y2="784" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbbf24" />
+      <stop offset="45%" stop-color="#fb923c" />
+      <stop offset="78%" stop-color="#f43f5e" />
+      <stop offset="100%" stop-color="#ec4899" />
     </linearGradient>
   </defs>
-  <rect x="96" y="96" width="832" height="832" rx="196" fill="url(#palex-bg)" />
-  <rect x="96" y="96" width="832" height="832" rx="196" fill="url(#palex-glow)" />
-  <rect x="98" y="98" width="828" height="828" rx="194" stroke="#fff6ee" stroke-opacity="0.20" stroke-width="4" />
-  <rect x="218" y="226" width="388" height="388" rx="108" fill="#fbfaf8" opacity="0.48" />
-  <circle cx="342" cy="346" r="34" fill="#fbfaf8" opacity="0.92" />
-  <rect x="418" y="428" width="388" height="388" rx="108" fill="#7c2110" opacity="0.22" />
-  <rect x="418" y="410" width="388" height="388" rx="108" fill="url(#palex-paper)" />
-  <rect x="418" y="410" width="188" height="204" rx="64" fill="#df583b" opacity="0.14" />
-  <path d="M512 430 C521 487 535 501 592 510 C535 519 521 533 512 590 C503 533 489 519 432 510 C489 501 503 487 512 430 Z" fill="#cf4529" />
-  <rect x="498" y="654" width="224" height="44" rx="22" fill="#cf4529" opacity="0.28" />
+  <path d="M 512 40 L 730 40 C 890 40 984 134 984 294 L 984 730 C 984 890 890 984 730 984 L 294 984 C 134 984 40 890 40 730 L 40 294 C 40 134 134 40 294 40 Z" fill="url(#palex-fav-bg)" />
+  <path d="M 512 40 L 730 40 C 890 40 984 134 984 294 L 984 730 C 984 890 890 984 730 984 L 294 984 C 134 984 40 890 40 730 L 40 294 C 40 134 134 40 294 40 Z" fill="url(#palex-fav-glow)" />
+  <path d="M 512 40 L 730 40 C 890 40 984 134 984 294 L 984 730 C 984 890 890 984 730 984 L 294 984 C 134 984 40 890 40 730 L 40 294 C 40 134 134 40 294 40 Z" fill="none" stroke="#e7d8cc" stroke-opacity="0.78" stroke-width="18" />
+  <!-- Sunlit Command Knot emblem -->
+  <path d="M 402 718 A 92 92 0 1 1 310 626 L 714 626 A 92 92 0 1 1 622 718 L 622 306 A 92 92 0 1 1 714 398 L 310 398 A 92 92 0 1 1 402 306 Z" stroke="url(#palex-fav-knot)" stroke-width="96" stroke-linecap="round" stroke-linejoin="round" />
 </svg>
