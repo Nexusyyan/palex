@@ -154,6 +154,25 @@ const DEFAULT_UPDATE_STATUS: UpdateStatusDto = {
   message: null,
 };
 
+function formatIpcError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message.trim();
+  }
+  if (typeof err === "string" && err.trim().length > 0) {
+    return err.trim();
+  }
+  if (
+    err &&
+    typeof err === "object" &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string" &&
+    (err as { message: string }).message.trim().length > 0
+  ) {
+    return (err as { message: string }).message.trim();
+  }
+  return fallback;
+}
+
 export function App({ initialView }: { initialView?: AppViewMode }) {
   const [view, setView] = useState<AppViewMode>(
     () => initialView ?? resolveInitialView(),
@@ -416,8 +435,7 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
         notify(next.message || translate(settings.locale, "toast.updateError"));
       }
     } catch (err) {
-      const fallback = translate(settings.locale, "toast.updateError");
-      const detail = err instanceof Error && err.message ? err.message : fallback;
+      const detail = formatIpcError(err, translate(settings.locale, "toast.updateError"));
       setUpdateStatus((prev) => ({
         ...prev,
         phase: "error",
@@ -430,19 +448,20 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
   const handleInstallUpdate = useCallback(async () => {
     try {
       const next = await installUpdate();
-      setUpdateStatus(next);
-      if (next.phase === "installing") {
-        notify(
-          translate(settings.locale, "toast.updateInstalling", {
-            version: next.latestVersion || next.currentVersion,
-          }),
-        );
-      } else if (next.phase === "error") {
-        notify(next.message || translate(settings.locale, "toast.updateError"));
+      if (next && typeof next === "object") {
+        setUpdateStatus(next);
+        if (next.phase === "installing") {
+          notify(
+            translate(settings.locale, "toast.updateInstalling", {
+              version: next.latestVersion || next.currentVersion,
+            }),
+          );
+        } else if (next.phase === "error") {
+          notify(next.message || translate(settings.locale, "toast.updateError"));
+        }
       }
     } catch (err) {
-      const fallback = translate(settings.locale, "toast.updateError");
-      const detail = err instanceof Error && err.message ? err.message : fallback;
+      const detail = formatIpcError(err, translate(settings.locale, "toast.updateError"));
       setUpdateStatus((prev) => ({
         ...prev,
         phase: "error",
@@ -456,10 +475,7 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
     try {
       await openReleasePage();
     } catch (err) {
-      const detail =
-        err instanceof Error && err.message
-          ? err.message
-          : translate(settings.locale, "toast.updateError");
+      const detail = formatIpcError(err, translate(settings.locale, "toast.updateError"));
       notify(detail);
     }
   }, [notify, settings.locale]);
