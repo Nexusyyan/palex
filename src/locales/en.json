@@ -248,6 +248,11 @@
       "localReady": "Local ready",
       "counts": "{apps} apps / {clips} clips"
     },
+    "pagination": {
+      "loadingMore": "Loading more items...",
+      "loadMore": "Load more ({loaded} / {total})",
+      "allLoaded": "Showing all {total} items"
+    },
     "loading": "Searching workspace...",
     "errorTitle": "Unable to load results",
     "errorFallback": "The local search service did not respond.",

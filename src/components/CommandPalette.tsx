@@ -1,11 +1,13 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type UIEvent,
 } from "react";
 import { useI18n } from "../lib/i18n";
 import {
@@ -83,6 +85,17 @@ import {
 import { PaletteDetailPane } from "./PaletteDetailPane";
 
 const TABS: readonly PaletteTab[] = ["all", "apps", "clipboard", "pinned", "commands"];
+const PALETTE_PAGE_SIZE = 50;
+const ROW_HEIGHT_PX = 54;
+const ROW_GAP_PX = 3;
+const ROW_STRIDE_PX = ROW_HEIGHT_PX + ROW_GAP_PX;
+const LIST_PADDING_Y_PX = 8;
+const VIRTUALIZE_THRESHOLD = 40;
+const VIRTUAL_OVERSCAN_ROWS = 8;
+const DEFAULT_LIST_VIEWPORT_HEIGHT_PX = 360;
+const LOAD_MORE_SCROLL_THRESHOLD_PX = 240;
+const PAGE_STEP_ROWS = 6;
+const MAX_REFRESH_HYDRATE_ITEMS = 1_000;
 const MAX_STREAM_BUFFER_CHARS = 65_536;
 const POINTER_UNLOCK_THRESHOLD_PX = 4;
 const WINDOW_DRAG_THRESHOLD_PX = 4;
@@ -335,6 +348,11 @@ export function CommandPalette({
   const [pendingProviders, setPendingProviders] = useState<string[]>([]);
   const [tab, setTab] = useState<PaletteTab>("all");
   const [items, setItems] = useState<PaletteResultItem[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [listScrollTop, setListScrollTop] = useState(0);
+  const [listViewportHeight, setListViewportHeight] = useState(0);
   const [indexedAppCount, setIndexedAppCount] = useState(0);
   const [clipboardCount, setClipboardCount] = useState(0);
   const [globalPinnedCount, setGlobalPinnedCount] = useState<number | null>(null);
@@ -370,9 +388,32 @@ export function CommandPalette({
   const listPaneRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const queryIdRef = useRef(0);
+  const searchSessionRef = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const nextOffsetRef = useRef(0);
+  const scrollRafRef = useRef<number | null>(null);
+  const shouldScrollSelectionRef = useRef(false);
   const selectedIdRef = useRef<string | null>(null);
+  const selectedClipIdsRef = useRef<string[]>([]);
+  selectedClipIdsRef.current = selectedClipIds;
+  const itemsLengthRef = useRef(0);
+  itemsLengthRef.current = items.length;
+  const hasMoreRef = useRef(false);
+  hasMoreRef.current = hasMore;
   const baseItemsRef = useRef<PaletteResultItem[]>([]);
   const patchedByProviderRef = useRef<Map<string, PaletteResultItem[]>>(new Map());
+  const canPaginateCurrentView =
+    tab === "clipboard" ||
+    tab === "pinned" ||
+    tab === "apps" ||
+    tab === "commands" ||
+    (tab === "all" &&
+      !lockedScope &&
+      !responseScope &&
+      pendingProviders.length === 0 &&
+      patchedByProviderRef.current.size === 0);
+  const paginationAllowedRef = useRef(false);
+  paginationAllowedRef.current = canPaginateCurrentView;
   const activeTaskIdRef = useRef<string | null>(null);
   const justCopiedRef = useRef(false);
   const pointerSelectionEnabledRef = useRef(false);
@@ -475,7 +516,9 @@ export function CommandPalette({
   const resetSelectionToFirst = useCallback(() => {
     lockPointerSelection();
     userMovedSelectionRef.current = false;
+    shouldScrollSelectionRef.current = false;
     setSelectedIndex(0);
+    setListScrollTop(0);
     if (listPaneRef.current) {
       listPaneRef.current.scrollTop = 0;
     }
@@ -514,6 +557,9 @@ export function CommandPalette({
 
   const resetPaletteState = useCallback(() => {
     justCopiedRef.current = false;
+    searchSessionRef.current += 1;
+    loadingMoreRef.current = false;
+    nextOffsetRef.current = 0;
     patchedByProviderRef.current.clear();
     activeTaskIdRef.current = null;
     setQuery("");
@@ -521,16 +567,47 @@ export function CommandPalette({
     setResponseScope(null);
     setPendingProviders([]);
     setTab("all");
+    setTotalCount(0);
+    setHasMore(false);
+    setLoadingMore(false);
     resetSelectionToFirst();
     setActiveDetail(null);
     setPendingConfirm(null);
     setMultiSelectMode(false);
     setSelectedClipIds([]);
+    setClipMetaById({});
     setMergePreview(null);
     setMergeError(null);
     setMergeLoading(false);
     setErrorMsg(null);
   }, [resetSelectionToFirst]);
+
+  const syncClipMetaForSelected = useCallback((loadedItems: PaletteResultItem[]) => {
+    const selectedSet = new Set(selectedClipIdsRef.current);
+    if (selectedSet.size === 0) {
+      setClipMetaById((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
+    setClipMetaById((prev) => {
+      const next: Record<string, ClipboardEntryDto> = {};
+      let changed = false;
+      for (const id of selectedSet) {
+        if (prev[id]) {
+          next[id] = prev[id];
+        }
+      }
+      if (Object.keys(next).length !== Object.keys(prev).length) {
+        changed = true;
+      }
+      for (const entry of loadedItems) {
+        if (entry.clip && selectedSet.has(entry.clip.id) && next[entry.clip.id] !== entry.clip) {
+          next[entry.clip.id] = entry.clip;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
 
   const scopeLabels = useMemo(
     () => ({
@@ -545,9 +622,12 @@ export function CommandPalette({
   useEffect(() => {
     let active = true;
     const currentQueryId = ++queryIdRef.current;
+    const currentSession = ++searchSessionRef.current;
     const searchKey = `${query}\0${lockedScope?.id ?? ""}\0${tab}`;
     const isNewSearch = lastSearchKeyRef.current !== searchKey;
     lastSearchKeyRef.current = searchKey;
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
     patchedByProviderRef.current.clear();
     setErrorMsg(null);
     setPendingConfirm(null);
@@ -557,55 +637,104 @@ export function CommandPalette({
         const res = await searchPalette({
           query,
           tab,
-          limit: 50,
+          limit: PALETTE_PAGE_SIZE,
           queryId: currentQueryId,
           scope: lockedScope?.id ?? null,
         });
         if (!active || currentQueryId !== queryIdRef.current) return;
-        baseItemsRef.current = res.items;
-        setItems(res.items);
-        setClipMetaById((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          for (const entry of res.items) {
-            if (entry.clip) {
-              next[entry.clip.id] = entry.clip;
-              changed = true;
+
+        let combinedItems = res.items;
+        let latestRes = res;
+        let pageHasMore =
+          typeof res.hasMore === "boolean"
+            ? res.hasMore
+            : res.items.length < res.totalCount;
+
+        // Preserve deeper scroll windows on in-place refreshes (e.g. pin/delete at row #180).
+        if (!isNewSearch && itemsLengthRef.current > PALETTE_PAGE_SIZE && pageHasMore) {
+          const targetLoaded = Math.min(itemsLengthRef.current, MAX_REFRESH_HYDRATE_ITEMS);
+          const seenIds = new Set(combinedItems.map((entry) => entry.id));
+          let cursor = combinedItems.length;
+          while (cursor < targetLoaded && pageHasMore) {
+            const pageRes = await searchPalette({
+              query,
+              tab,
+              limit: PALETTE_PAGE_SIZE,
+              offset: cursor,
+              queryId: currentQueryId,
+              scope: lockedScope?.id ?? null,
+            });
+            if (!active || currentQueryId !== queryIdRef.current) return;
+            latestRes = pageRes;
+            if (pageRes.items.length === 0) {
+              pageHasMore = false;
+              break;
             }
+            const nextBatch = pageRes.items.filter((entry) => !seenIds.has(entry.id));
+            for (const entry of nextBatch) {
+              seenIds.add(entry.id);
+            }
+            combinedItems = [...combinedItems, ...nextBatch];
+            cursor += pageRes.items.length;
+            pageHasMore =
+              typeof pageRes.hasMore === "boolean"
+                ? pageRes.hasMore
+                : cursor < pageRes.totalCount;
           }
-          return changed ? next : prev;
-        });
-        setIndexedAppCount(res.indexedAppCount);
-        setClipboardCount(res.clipboardCount);
-        if (typeof res.commandCount === "number") {
-          setCommandCount(res.commandCount);
-        } else if (tab === "commands" && query.trim().length === 0) {
-          setCommandCount(res.items.length);
         }
-        const isUnfilteredClipQuery =
-          query.trim().length === 0 && !lockedScope && !res.activeScope;
+
         if (
-          isUnfilteredClipQuery &&
-          (tab === "all" || tab === "clipboard" || tab === "pinned")
+          !active ||
+          currentQueryId !== queryIdRef.current ||
+          currentSession !== searchSessionRef.current
         ) {
-          const exactPinned = res.items.reduce(
-            (acc, item) =>
-              item.category === "clipboard" && item.clip?.pinned ? acc + 1 : acc,
-            0,
-          );
-          setGlobalPinnedCount(exactPinned);
-        } else if (res.clipboardCount === 0) {
-          setGlobalPinnedCount(0);
+          return;
         }
-        setResponseScope(res.activeScope ?? null);
-        setPendingProviders(res.pendingProviders ?? []);
+
+        nextOffsetRef.current = combinedItems.length;
+        baseItemsRef.current = combinedItems;
+        setItems(combinedItems);
+        setTotalCount(Math.max(latestRes.totalCount, combinedItems.length));
+        setHasMore(pageHasMore);
+        syncClipMetaForSelected(combinedItems);
+        setIndexedAppCount(latestRes.indexedAppCount);
+        setClipboardCount(latestRes.clipboardCount);
+        if (typeof latestRes.commandCount === "number") {
+          setCommandCount(latestRes.commandCount);
+        } else if (tab === "commands" && query.trim().length === 0) {
+          setCommandCount(combinedItems.length);
+        }
+        if (typeof latestRes.pinnedCount === "number") {
+          setGlobalPinnedCount(latestRes.pinnedCount);
+        } else {
+          const isUnfilteredClipQuery =
+            query.trim().length === 0 && !lockedScope && !latestRes.activeScope;
+          if (
+            isUnfilteredClipQuery &&
+            (tab === "all" || tab === "clipboard" || tab === "pinned")
+          ) {
+            const exactPinned = combinedItems.reduce(
+              (acc, item) =>
+                item.category === "clipboard" && item.clip?.pinned ? acc + 1 : acc,
+              0,
+            );
+            setGlobalPinnedCount(exactPinned);
+          } else if (latestRes.clipboardCount === 0) {
+            setGlobalPinnedCount(0);
+          }
+        }
+        setResponseScope(latestRes.activeScope ?? null);
+        setPendingProviders(latestRes.pendingProviders ?? []);
         setSelectedIndex((prev) => {
-          if (res.items.length === 0) return 0;
+          if (combinedItems.length === 0) return 0;
           if (isNewSearch || !userMovedSelectionRef.current) return 0;
-          return prev < res.items.length ? prev : 0;
+          return prev < combinedItems.length ? prev : combinedItems.length - 1;
         });
-        if (isNewSearch && listPaneRef.current) {
-          listPaneRef.current.scrollTop = 0;
+        if (isNewSearch) {
+          setListScrollTop(0);
+          if (listPaneRef.current) {
+            listPaneRef.current.scrollTop = 0;
+          }
         }
       } catch (err) {
         if (!active || currentQueryId !== queryIdRef.current) return;
@@ -625,7 +754,79 @@ export function CommandPalette({
     return () => {
       active = false;
     };
-  }, [query, lockedScope?.id, tab, refreshTick, t]);
+  }, [query, lockedScope?.id, tab, refreshTick, syncClipMetaForSelected, t]);
+
+  const loadMoreItems = useCallback(async () => {
+    if (loadingMoreRef.current || !hasMoreRef.current || !paginationAllowedRef.current) {
+      return;
+    }
+    const session = searchSessionRef.current;
+    const activeQueryId = queryIdRef.current;
+    const requestOffset = nextOffsetRef.current;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+
+    try {
+      const res = await searchPalette({
+        query,
+        tab,
+        limit: PALETTE_PAGE_SIZE,
+        offset: requestOffset,
+        queryId: activeQueryId,
+        scope: lockedScope?.id ?? null,
+      });
+      if (session !== searchSessionRef.current || activeQueryId !== queryIdRef.current) {
+        return;
+      }
+      nextOffsetRef.current = requestOffset + res.items.length;
+      let nextLength = itemsLengthRef.current;
+      setItems((prev) => {
+        if (res.items.length === 0) {
+          nextLength = prev.length;
+          return prev;
+        }
+        const existingIds = new Set(prev.map((entry) => entry.id));
+        const appended = res.items.filter((entry) => !existingIds.has(entry.id));
+        if (appended.length === 0) {
+          nextLength = prev.length;
+          return prev;
+        }
+        const next = [...prev, ...appended];
+        baseItemsRef.current = next;
+        nextLength = next.length;
+        return next;
+      });
+      syncClipMetaForSelected(res.items);
+      setIndexedAppCount(res.indexedAppCount);
+      setClipboardCount(res.clipboardCount);
+      if (typeof res.pinnedCount === "number") {
+        setGlobalPinnedCount(res.pinnedCount);
+      }
+      if (typeof res.commandCount === "number") {
+        setCommandCount(res.commandCount);
+      }
+      setTotalCount(Math.max(res.totalCount, nextLength));
+      const computedHasMore =
+        res.items.length > 0 &&
+        (typeof res.hasMore === "boolean"
+          ? res.hasMore
+          : requestOffset + res.items.length < res.totalCount);
+      setHasMore(computedHasMore);
+    } catch (err) {
+      if (session === searchSessionRef.current) {
+        setErrorMsg(
+          err instanceof Error && err.message
+            ? err.message
+            : t("palette.errorFallback"),
+        );
+      }
+    } finally {
+      if (session === searchSessionRef.current) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    }
+  }, [lockedScope?.id, query, syncClipMetaForSelected, t, tab]);
 
   useEffect(() => {
     let unlistenClipboard: (() => void) | null = null;
@@ -771,6 +972,8 @@ export function CommandPalette({
       lockPointerSelection();
       if (autoClearSearchRef.current === "immediately") {
         resetPaletteState();
+      } else if (selectedClipIdsRef.current.length === 0) {
+        setClipMetaById((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       }
     }).then((fn) => {
       if (mounted) {
@@ -807,11 +1010,105 @@ export function CommandPalette({
   }, [lockPointerSelection, resetPaletteState]);
 
   useEffect(() => {
+    const el = listPaneRef.current;
+    if (!el) return;
+    const syncHeight = () => {
+      const next = el.clientHeight;
+      if (next > 0) {
+        setListViewportHeight((prev) => (prev === next ? prev : next));
+      }
+    };
+    syncHeight();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(syncHeight);
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!shouldScrollSelectionRef.current) {
+      return;
+    }
+    shouldScrollSelectionRef.current = false;
+    const container = listPaneRef.current;
+    if (container && container.clientHeight > 0) {
+      const rowTop = LIST_PADDING_Y_PX + selectedIndex * ROW_STRIDE_PX;
+      const rowBottom = rowTop + ROW_HEIGHT_PX;
+      const viewTop = container.scrollTop;
+      const viewBottom = viewTop + container.clientHeight;
+      if (rowTop < viewTop + LIST_PADDING_Y_PX) {
+        const nextScrollTop = Math.max(0, rowTop - LIST_PADDING_Y_PX);
+        container.scrollTop = nextScrollTop;
+        setListScrollTop(nextScrollTop);
+      } else if (rowBottom > viewBottom - LIST_PADDING_Y_PX) {
+        const nextScrollTop = Math.max(
+          0,
+          rowBottom - container.clientHeight + LIST_PADDING_Y_PX,
+        );
+        container.scrollTop = nextScrollTop;
+        setListScrollTop(nextScrollTop);
+      }
+      return;
+    }
     const activeRow = rowRefs.current[selectedIndex];
     if (activeRow && typeof activeRow.scrollIntoView === "function") {
       activeRow.scrollIntoView({ block: "nearest" });
     }
-  }, [selectedIndex, items.length]);
+  }, [selectedIndex]);
+
+  useEffect(() => {
+    if (
+      hasMore &&
+      canPaginateCurrentView &&
+      items.length > 0 &&
+      selectedIndex >= items.length - 10
+    ) {
+      void loadMoreItems();
+    }
+  }, [canPaginateCurrentView, hasMore, items.length, loadMoreItems, selectedIndex]);
+
+  const handleListScroll = useCallback(
+    (event: UIEvent<HTMLDivElement>) => {
+      const el = event.currentTarget;
+      const nextTop = el.scrollTop;
+      if (el.clientHeight > 0 && el.clientHeight !== listViewportHeight) {
+        setListViewportHeight(el.clientHeight);
+      }
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        if (scrollRafRef.current !== null) {
+          window.cancelAnimationFrame(scrollRafRef.current);
+        }
+        scrollRafRef.current = window.requestAnimationFrame(() => {
+          scrollRafRef.current = null;
+          setListScrollTop(nextTop);
+        });
+      } else {
+        setListScrollTop(nextTop);
+      }
+      if (
+        hasMoreRef.current &&
+        paginationAllowedRef.current &&
+        el.scrollHeight > 0 &&
+        nextTop + el.clientHeight >= el.scrollHeight - LOAD_MORE_SCROLL_THRESHOLD_PX
+      ) {
+        void loadMoreItems();
+      }
+    },
+    [listViewportHeight, loadMoreItems],
+  );
 
   const selectedItem = items[selectedIndex] ?? null;
   selectedIdRef.current = selectedItem?.id ?? null;
@@ -1141,6 +1438,7 @@ export function CommandPalette({
     justCopiedRef.current = false;
     setMultiSelectMode(false);
     setSelectedClipIds([]);
+    setClipMetaById({});
     setMergePreview(null);
     setMergeError(null);
     setMergeLoading(false);
@@ -1166,7 +1464,16 @@ export function CommandPalette({
       }
       setMultiSelectMode(true);
       setActiveDetail(null);
-      setClipMetaById((prev) => ({ ...prev, [clip.id]: clip }));
+      const alreadySelected = selectedClipIdsRef.current.includes(clip.id);
+      setClipMetaById((prev) => {
+        if (alreadySelected) {
+          if (!(clip.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[clip.id];
+          return next;
+        }
+        return { ...prev, [clip.id]: clip };
+      });
       setSelectedClipIds((prev) => {
         if (prev.includes(clip.id)) {
           return prev.filter((id) => id !== clip.id);
@@ -1193,6 +1500,12 @@ export function CommandPalette({
 
   const handleRemoveSelectedClip = useCallback((clipId: string) => {
     setSelectedClipIds((prev) => prev.filter((id) => id !== clipId));
+    setClipMetaById((prev) => {
+      if (!(clipId in prev)) return prev;
+      const next = { ...prev };
+      delete next[clipId];
+      return next;
+    });
   }, []);
 
   const handleCopyMerged = useCallback(async () => {
@@ -1214,6 +1527,7 @@ export function CommandPalette({
       onNotify(t("toast.mergedCopied", { count: res.itemCount }));
       setMultiSelectMode(false);
       setSelectedClipIds([]);
+      setClipMetaById({});
       setMergePreview(null);
       setMergeError(null);
       inputRef.current?.focus();
@@ -1239,6 +1553,12 @@ export function CommandPalette({
         const res = await deleteClip({ id: clipId });
         if (res.deleted) {
           setSelectedClipIds((prev) => prev.filter((id) => id !== clipId));
+          setClipMetaById((prev) => {
+            if (!(clipId in prev)) return prev;
+            const next = { ...prev };
+            delete next[clipId];
+            return next;
+          });
           if (
             wasPinned &&
             (query.trim().length > 0 ||
@@ -1401,8 +1721,18 @@ export function CommandPalette({
       if (items.length > 0) {
         lockPointerSelection();
         userMovedSelectionRef.current = true;
+        shouldScrollSelectionRef.current = true;
         setPendingConfirm(null);
-        setSelectedIndex((prev) => (prev + 1) % items.length);
+        setSelectedIndex((prev) => {
+          if (prev + 1 < items.length) {
+            return prev + 1;
+          }
+          if (hasMoreRef.current && paginationAllowedRef.current) {
+            void loadMoreItems();
+            return prev;
+          }
+          return 0;
+        });
       }
       return;
     }
@@ -1416,8 +1746,47 @@ export function CommandPalette({
       if (items.length > 0) {
         lockPointerSelection();
         userMovedSelectionRef.current = true;
+        shouldScrollSelectionRef.current = true;
         setPendingConfirm(null);
         setSelectedIndex((prev) => (prev - 1 + items.length) % items.length);
+      }
+      return;
+    }
+
+    if (event.key === "PageDown") {
+      if (isSecondaryTextInput) {
+        return;
+      }
+      event.preventDefault();
+      justCopiedRef.current = false;
+      if (items.length > 0) {
+        lockPointerSelection();
+        userMovedSelectionRef.current = true;
+        shouldScrollSelectionRef.current = true;
+        setPendingConfirm(null);
+        setSelectedIndex((prev) => {
+          const next = Math.min(items.length - 1, prev + PAGE_STEP_ROWS);
+          if (next >= items.length - 10 && hasMoreRef.current && paginationAllowedRef.current) {
+            void loadMoreItems();
+          }
+          return next;
+        });
+      }
+      return;
+    }
+
+    if (event.key === "PageUp") {
+      if (isSecondaryTextInput) {
+        return;
+      }
+      event.preventDefault();
+      justCopiedRef.current = false;
+      if (items.length > 0) {
+        lockPointerSelection();
+        userMovedSelectionRef.current = true;
+        shouldScrollSelectionRef.current = true;
+        setPendingConfirm(null);
+        setSelectedIndex((prev) => Math.max(0, prev - PAGE_STEP_ROWS));
       }
       return;
     }
@@ -1694,7 +2063,7 @@ export function CommandPalette({
       if (item.clip.thumbDataUrl) {
         return (
           <span className="palex-row-icon palex-tile--teal">
-            <img src={item.clip.thumbDataUrl} alt="" />
+            <img src={item.clip.thumbDataUrl} alt="" decoding="async" />
           </span>
         );
       }
@@ -1956,6 +2325,34 @@ export function CommandPalette({
     };
   }, [selectedItem, t]);
 
+  const effectiveTotalCount = Math.max(totalCount, items.length);
+  const canLoadMore = hasMore && canPaginateCurrentView;
+  const shouldVirtualize = items.length > VIRTUALIZE_THRESHOLD;
+  const effectiveViewportHeight =
+    listViewportHeight > 0 ? listViewportHeight : DEFAULT_LIST_VIEWPORT_HEIGHT_PX;
+  let virtualStart = 0;
+  let virtualEnd = items.length;
+  if (shouldVirtualize) {
+    const adjustedScrollTop = Math.max(0, listScrollTop - LIST_PADDING_Y_PX);
+    const visibleStart = Math.floor(adjustedScrollTop / ROW_STRIDE_PX);
+    const visibleCount = Math.ceil(effectiveViewportHeight / ROW_STRIDE_PX) + 1;
+    virtualStart = Math.max(0, visibleStart - VIRTUAL_OVERSCAN_ROWS);
+    virtualEnd = Math.min(items.length, visibleStart + visibleCount + VIRTUAL_OVERSCAN_ROWS);
+  }
+  const topSpacerPx = shouldVirtualize ? virtualStart * ROW_STRIDE_PX : 0;
+  const bottomSpacerPx = shouldVirtualize
+    ? Math.max(0, items.length - virtualEnd) * ROW_STRIDE_PX
+    : 0;
+  const visibleItems = shouldVirtualize ? items.slice(virtualStart, virtualEnd) : items;
+  const isSelectedInWindow =
+    !shouldVirtualize || (selectedIndex >= virtualStart && selectedIndex < virtualEnd);
+  const showListFooter =
+    loadingMore ||
+    canLoadMore ||
+    ((tab === "clipboard" || tab === "pinned") &&
+      items.length > PALETTE_PAGE_SIZE &&
+      !hasMore);
+
   return (
     <main className="palex-viewport palex-viewport--palette">
       <section className="palex-shell" aria-label={t("app.name")}>
@@ -2003,7 +2400,9 @@ export function CommandPalette({
             role="combobox"
             aria-expanded="true"
             aria-controls="palex-results-listbox"
-            aria-activedescendant={selectedItem ? `palex-row-${selectedItem.id}` : undefined}
+            aria-activedescendant={
+              selectedItem && isSelectedInWindow ? `palex-row-${selectedItem.id}` : undefined
+            }
             autoComplete="off"
             spellCheck={false}
           />
@@ -2168,6 +2567,7 @@ export function CommandPalette({
             className="palex-list-pane"
             role="listbox"
             aria-label={t("palette.resultsLabel")}
+            onScroll={handleListScroll}
           >
             {loading ? (
               <div className="palex-skeleton-list" aria-label={t("palette.loading")}>
@@ -2184,35 +2584,50 @@ export function CommandPalette({
             ) : items.length === 0 ? (
               renderEmptyState()
             ) : (
-              items.map((item, idx) => {
-                const isSelected = idx === selectedIndex;
-                const isHighlight = item.category === "calculator" || Boolean(item.highlightCard);
-                const displayTitle = renderDisplayTitle(item);
-                const displaySubtitle = renderDisplaySubtitle(item);
-                const useMatchHighlight =
-                  item.matchIndices.length > 0 && displayTitle === item.title;
-                const isTextClip =
-                  item.category === "clipboard" && item.clip?.kind === "text";
-                const mergeOrder =
-                  isTextClip && item.clip
-                    ? selectedOrderByClipId.get(item.clip.id)
-                    : undefined;
-                const isMergeSelected = mergeOrder !== undefined;
+              <>
+                <div
+                  className="palex-virtual-list"
+                  style={
+                    shouldVirtualize
+                      ? {
+                          paddingTop: `${topSpacerPx}px`,
+                          paddingBottom: `${bottomSpacerPx}px`,
+                        }
+                      : undefined
+                  }
+                >
+                  {visibleItems.map((item, localIdx) => {
+                    const idx = virtualStart + localIdx;
+                    const isSelected = idx === selectedIndex;
+                    const isHighlight = item.category === "calculator" || Boolean(item.highlightCard);
+                    const displayTitle = renderDisplayTitle(item);
+                    const displaySubtitle = renderDisplaySubtitle(item);
+                    const useMatchHighlight =
+                      item.matchIndices.length > 0 && displayTitle === item.title;
+                    const isTextClip =
+                      item.category === "clipboard" && item.clip?.kind === "text";
+                    const mergeOrder =
+                      isTextClip && item.clip
+                        ? selectedOrderByClipId.get(item.clip.id)
+                        : undefined;
+                    const isMergeSelected = mergeOrder !== undefined;
 
-                return (
-                  <div
-                    key={item.id}
-                    id={`palex-row-${item.id}`}
-                    ref={(el) => {
-                      rowRefs.current[idx] = el;
-                    }}
-                    role="option"
-                    aria-selected={isSelected}
-                    className={`palex-row${isSelected ? " palex-row--selected" : ""}${
-                      isMergeSelected ? " palex-row--merge-selected" : ""
-                    }${isHighlight ? " palex-row--calc" : ""}${
-                      item.risk === "destructive" ? " palex-row--destructive" : ""
-                    }`}
+                    return (
+                      <div
+                        key={item.id}
+                        id={`palex-row-${item.id}`}
+                        ref={(el) => {
+                          rowRefs.current[idx] = el;
+                        }}
+                        role="option"
+                        aria-selected={isSelected}
+                        aria-setsize={effectiveTotalCount}
+                        aria-posinset={idx + 1}
+                        className={`palex-row${isSelected ? " palex-row--selected" : ""}${
+                          isMergeSelected ? " palex-row--merge-selected" : ""
+                        }${isHighlight ? " palex-row--calc" : ""}${
+                          item.risk === "destructive" ? " palex-row--destructive" : ""
+                        }`}
                     onMouseEnter={() => handleRowMouseEnter(idx)}
                     onMouseMove={(e) => handleRowMouseMove(idx, e)}
                     onClick={(e) => {
@@ -2393,8 +2808,40 @@ export function CommandPalette({
                       )}
                     </div>
                   </div>
-                );
-              })
+                    );
+                  })}
+                </div>
+                {showListFooter && (
+                  <div className="palex-list-footer">
+                    {loadingMore ? (
+                      <span
+                        className="palex-list-footer-text"
+                        role="progressbar"
+                        aria-busy="true"
+                      >
+                        {t("palette.pagination.loadingMore")}
+                      </span>
+                    ) : canLoadMore ? (
+                      <button
+                        type="button"
+                        className="palex-list-more-btn ui-tabular"
+                        onClick={() => void loadMoreItems()}
+                      >
+                        {t("palette.pagination.loadMore", {
+                          loaded: items.length,
+                          total: effectiveTotalCount,
+                        })}
+                      </button>
+                    ) : (
+                      <span className="palex-list-footer-text ui-tabular">
+                        {t("palette.pagination.allLoaded", {
+                          total: effectiveTotalCount,
+                        })}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </div>
 

@@ -373,12 +373,14 @@ pub async fn search_palette(
     query: String,
     tab: PaletteTab,
     limit: Option<usize>,
+    offset: Option<usize>,
     query_id: Option<u64>,
     scope: Option<String>,
 ) -> Result<PaletteSearchResponse, String> {
     let limit = limit.unwrap_or(50);
+    let offset = offset.unwrap_or(0);
     state
-        .search_palette_async(&query, tab, limit, query_id, scope.as_deref())
+        .search_palette_paged_async(&query, tab, limit, offset, query_id, scope.as_deref())
         .await
 }
 

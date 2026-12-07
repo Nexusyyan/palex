@@ -1054,6 +1054,15 @@ impl ClipboardService {
         store.count()
     }
 
+    /// Returns total pinned clipboard entries.
+    pub fn count_pinned_items(&self) -> ClipboardResult<usize> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        store.count_pinned()
+    }
+
     /// Updates user-configured additional denylist entries (preserving built-in defaults).
     pub fn set_denylist<I, S>(&self, entries: I) -> ClipboardResult<()>
     where

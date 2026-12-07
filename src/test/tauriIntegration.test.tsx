@@ -1601,4 +1601,109 @@ describe("Tauri runtime integration", () => {
       );
     });
   });
+
+  it("paginates large clipboard histories with virtualized DOM rows and exact pinned counts", async () => {
+    const user = userEvent.setup();
+    setTauriRuntime(true);
+
+    const TOTAL_CLIPS = 180;
+    const PINNED_CLIPS = 65;
+    const allClips = Array.from({ length: TOTAL_CLIPS }, (_, idx) => {
+      const id = `paged-${String(idx + 1).padStart(3, "0")}`;
+      const title = `Clipboard item #${String(idx + 1).padStart(3, "0")}`;
+      return {
+        id: `clip:${id}`,
+        title,
+        subtitle: "Notes - mac-studio01",
+        category: "clipboard" as const,
+        score: 1_000_000 - idx,
+        matchIndices: [],
+        clip: {
+          id,
+          kind: "text" as const,
+          mime: "text/plain",
+          sha256: String(idx + 1).padStart(64, "0"),
+          byteSize: title.length,
+          previewText: title,
+          inlineText: title,
+          originDeviceId: "mac-studio01",
+          originPlatform: "macos" as const,
+          sourceApp: "Notes",
+          createdAtMs: Date.now() - idx * 60_000,
+          pinned: idx < PINNED_CLIPS,
+          isTextComplete: true,
+        },
+      };
+    });
+
+    const seenOffsets: number[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_settings") return makeDefaultTauriSettings({ locale: "en" });
+      if (cmd === "get_sync_status") return makeDefaultTauriSyncStatus();
+      if (cmd === "search_palette") {
+        const tab = String(args?.tab ?? "all");
+        const limit = typeof args?.limit === "number" ? args.limit : 50;
+        const offset = typeof args?.offset === "number" ? args.offset : 0;
+        if (tab === "clipboard") {
+          seenOffsets.push(offset);
+        }
+        const source =
+          tab === "pinned" ? allClips.filter((entry) => entry.clip.pinned) : allClips;
+        const page = source.slice(offset, offset + limit);
+        return {
+          items: page,
+          totalCount: source.length,
+          indexedAppCount: 4,
+          clipboardCount: TOTAL_CLIPS,
+          pinnedCount: PINNED_CLIPS,
+          hasMore: offset + page.length < source.length,
+          commandCount: 8,
+        };
+      }
+      return undefined;
+    });
+
+    render(<App />);
+
+    // Exact pinnedCount (65) shows in Pinned tab badge even though first page only fetched 50 items.
+    const pinnedTab = await screen.findByRole("tab", { name: /Pinned/i });
+    await waitFor(() => {
+      expect(pinnedTab).toHaveTextContent("65");
+    });
+
+    // Switch to Clipboard tab: initial page loads 50 of 180, virtualizer keeps DOM rows bounded.
+    const clipboardTab = screen.getByRole("tab", { name: /Clipboard/i });
+    await user.click(clipboardTab);
+
+    const loadMoreBtn = await screen.findByRole("button", { name: /Load more \(50 \/ 180\)/i });
+    expect(loadMoreBtn).toBeInTheDocument();
+
+    const initialOptions = screen.getAllByRole("option");
+    expect(initialOptions.length).toBeGreaterThan(0);
+    expect(initialOptions.length).toBeLessThan(30);
+    expect(initialOptions[0]).toHaveAttribute("aria-setsize", "180");
+    expect(initialOptions[0]).toHaveAttribute("aria-posinset", "1");
+
+    // Load remaining pages sequentially until all 180 entries are fetched.
+    await user.click(loadMoreBtn);
+    await user.click(await screen.findByRole("button", { name: /Load more \(100 \/ 180\)/i }));
+    await user.click(await screen.findByRole("button", { name: /Load more \(150 \/ 180\)/i }));
+
+    expect(await screen.findByText("Showing all 180 items")).toBeInTheDocument();
+    expect(seenOffsets).toEqual([0, 50, 100, 150]);
+
+    // Even with all 180 items loaded, the virtualized listbox keeps DOM row count bounded.
+    const loadedOptions = screen.getAllByRole("option");
+    expect(loadedOptions.length).toBeLessThan(30);
+
+    // Hide palette with autoClearSearch=immediately resets back to All tab and drops extra pages.
+    const hiddenHandler = listenHandlers.get("palex://palette-hidden");
+    expect(hiddenHandler).toBeDefined();
+    act(() => {
+      hiddenHandler?.({ payload: null });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /^All$/i })).toHaveAttribute("aria-selected", "true");
+    });
+  });
 });

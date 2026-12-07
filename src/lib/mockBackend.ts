@@ -1256,7 +1256,7 @@ function createInitialClips(nowMs: number): ClipboardEntryDto[] {
   const colorTokensText =
     "Warm Paper Studio accents: Terracotta #cf4529 (Light) and Coral #f0785d (Dark) over warm linen #f5f3ef and espresso charcoal #1f1e1c.";
 
-  return [
+  const base: ClipboardEntryDto[] = [
     {
       id: "clip:rust-lint",
       kind: "text",
@@ -1365,6 +1365,56 @@ function createInitialClips(nowMs: number): ClipboardEntryDto[] {
       isTextComplete: true,
     },
   ];
+
+  if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+    const requestedRaw = params.get("demoClips");
+    const requestedCount = requestedRaw ? Number.parseInt(requestedRaw, 10) : 0;
+    if (Number.isFinite(requestedCount) && requestedCount > base.length) {
+      const target = Math.min(2000, requestedCount);
+      const apps = ["VS Code", "Terminal", "Safari", "Slack", "Notes", "Figma"];
+      const platforms: Array<ClipboardEntryDto["originPlatform"]> = [
+        "macos",
+        "windows",
+        "ios",
+      ];
+      const sampleThumb = createWarmStudioCardThumb(
+        "#cf4529",
+        "#f7ede2",
+        "Snapshot",
+        "1280x720",
+      );
+      for (let i = base.length; i < target; i += 1) {
+        const idx = i + 1;
+        const isImg = idx % 7 === 0;
+        const text = `Clipboard history sample #${String(idx).padStart(4, "0")} -- quick searchable snippet for pagination audit`;
+        const hex = idx.toString(16).padStart(8, "0").repeat(8);
+        base.push({
+          id: `clip:demo-${String(idx).padStart(4, "0")}`,
+          kind: isImg ? "image" : "text",
+          mime: isImg ? "image/webp" : "text/plain",
+          sha256: hex,
+          byteSize: isImg ? 48200 : utf8ByteLength(text),
+          previewText: isImg
+            ? `Captured Screenshot #${String(idx).padStart(4, "0")} (1280 x 720)`
+            : text,
+          inlineText: isImg ? undefined : text,
+          thumbDataUrl: isImg ? sampleThumb : undefined,
+          blobPath: isImg ? `blobs/demo-${idx}.webp` : undefined,
+          imageWidth: isImg ? 1280 : undefined,
+          imageHeight: isImg ? 720 : undefined,
+          originDeviceId: platforms[idx % platforms.length] === "macos" ? "mac-studio01" : "workstation-win",
+          originPlatform: platforms[idx % platforms.length],
+          sourceApp: apps[idx % apps.length],
+          createdAtMs: nowMs - (30 * 60 * 60 * 1000 + idx * 60_000),
+          pinned: false,
+          isTextComplete: true,
+        });
+      }
+    }
+  }
+
+  return base;
 }
 
 export function detectInitialLocale(): LocaleCode {
@@ -3007,17 +3057,22 @@ class MockPalexBackend {
     const query = rawQuery.trim();
     const tab = params.tab;
     const limit = Math.max(1, params.limit || 40);
+    const offset = Math.max(0, Math.floor(params.offset ?? 0));
     const ext = this.getExtensions();
     const results: PaletteResultItem[] = [];
     const shortcutCatalog = this.buildShortcutCatalogItems(ext, tab === "commands" ? query : "");
     const commandCount = shortcutCatalog.totalAvailable;
+    const pinnedCount = this.clips.reduce((acc, clip) => (clip.pinned ? acc + 1 : acc), 0);
 
     if (tab === "commands") {
+      const pageItems = shortcutCatalog.items.slice(offset, offset + limit);
       return {
-        items: shortcutCatalog.items.slice(0, limit),
+        items: pageItems,
         totalCount: shortcutCatalog.items.length,
         indexedAppCount: MOCK_APPS.length,
         clipboardCount: this.clips.length,
+        pinnedCount,
+        hasMore: offset + pageItems.length < shortcutCatalog.items.length,
         commandCount,
         queryId: params.queryId,
         activeScope: null,
@@ -3224,11 +3279,14 @@ class MockPalexBackend {
       }
 
       results.sort((a, b) => b.score - a.score);
+      const pageItems = results.slice(offset, offset + limit);
       return {
-        items: results.slice(0, limit),
+        items: pageItems,
         totalCount: results.length,
         indexedAppCount: MOCK_APPS.length,
         clipboardCount: this.clips.length,
+        pinnedCount,
+        hasMore: offset + pageItems.length < results.length,
         commandCount,
         queryId: params.queryId,
         activeScope: resolved.scope,
@@ -3395,14 +3453,16 @@ class MockPalexBackend {
           : clip.originDeviceId;
 
         if (!query) {
-          const baseScore = tab === "all" ? 560 : 800;
-          const pinnedBoost = clip.pinned ? 45 : 0;
+          const score =
+            tab === "all"
+              ? 560 + (clip.pinned ? 45 : 0) - idx * 10
+              : 1_000_000 - idx;
           results.push({
             id: clip.id,
             title: clip.previewText,
             subtitle,
             category: "clipboard",
-            score: baseScore + pinnedBoost - idx * 10,
+            score,
             matchIndices: [],
             clip: { ...clip, isTextComplete: this.isClipTextComplete(clip) },
           });
@@ -3435,12 +3495,15 @@ class MockPalexBackend {
 
     results.sort((a, b) => b.score - a.score);
     const totalCount = results.length;
+    const pageItems = results.slice(offset, offset + limit);
 
     return {
-      items: results.slice(0, limit),
+      items: pageItems,
       totalCount,
       indexedAppCount: MOCK_APPS.length,
       clipboardCount: this.clips.length,
+      pinnedCount,
+      hasMore: offset + pageItems.length < totalCount,
       commandCount,
       queryId: params.queryId,
       activeScope: null,

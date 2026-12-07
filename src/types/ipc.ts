@@ -196,6 +196,8 @@ export interface PaletteSearchResponse {
   totalCount: number;
   indexedAppCount: number;
   clipboardCount: number;
+  pinnedCount?: number;
+  hasMore?: boolean;
   commandCount?: number;
   queryId?: number;
   activeScope?: ScopeBadgeDto | null;
@@ -495,6 +497,7 @@ export interface SearchPaletteParams {
   query: string;
   tab: PaletteTab;
   limit: number;
+  offset?: number;
   queryId?: number;
   scope?: string | null;
 }

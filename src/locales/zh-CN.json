@@ -248,6 +248,11 @@
       "localReady": "本地就绪",
       "counts": "{apps} 个应用 / {clips} 条记录"
     },
+    "pagination": {
+      "loadingMore": "正在加载更多记录...",
+      "loadMore": "加载更多（已显示 {loaded} / {total}）",
+      "allLoaded": "已显示全部 {total} 条记录"
+    },
     "loading": "正在搜索工作区...",
     "errorTitle": "无法加载搜索结果",
     "errorFallback": "本地搜索服务暂未响应。",

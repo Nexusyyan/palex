@@ -75,6 +75,9 @@ export async function searchPalette(
       tab: params.tab,
       limit: params.limit,
     };
+    if (typeof params.offset === "number" && params.offset > 0) {
+      payload.offset = params.offset;
+    }
     if (params.queryId !== undefined) {
       payload.queryId = params.queryId;
     }

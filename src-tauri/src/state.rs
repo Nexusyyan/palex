@@ -176,6 +176,10 @@ pub struct PaletteSearchResponse {
     pub indexed_app_count: usize,
     pub clipboard_count: usize,
     #[serde(default)]
+    pub pinned_count: usize,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
     pub command_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_id: Option<u64>,
@@ -587,11 +591,27 @@ impl DesktopState {
         tab: PaletteTab,
         limit: usize,
     ) -> Result<PaletteSearchResponse, String> {
+        self.search_palette_paged(query, tab, limit, 0)
+    }
+
+    /// Paginated synchronous palette search supporting `offset` for incremental browsing.
+    pub fn search_palette_paged(
+        &self,
+        query: &str,
+        tab: PaletteTab,
+        limit: usize,
+        offset: usize,
+    ) -> Result<PaletteSearchResponse, String> {
         let effective_limit = limit.clamp(1, 200);
+        let provider_limit = if tab == PaletteTab::Commands {
+            offset.saturating_add(effective_limit).min(500)
+        } else {
+            effective_limit
+        };
         let provider_batch =
             self.provider_hub
-                .search_blocking(query, tab, effective_limit, None, None);
-        self.assemble_search_response(query, tab, effective_limit, provider_batch)
+                .search_blocking(query, tab, provider_limit, None, None);
+        self.assemble_search_response(query, tab, effective_limit, offset, provider_batch)
     }
 
     /// Asynchronous two-phase palette search supporting `query_id` cancellation,
@@ -604,12 +624,31 @@ impl DesktopState {
         query_id: Option<u64>,
         scope: Option<&str>,
     ) -> Result<PaletteSearchResponse, String> {
+        self.search_palette_paged_async(query, tab, limit, 0, query_id, scope)
+            .await
+    }
+
+    /// Paginated asynchronous two-phase palette search supporting `offset` browsing.
+    pub async fn search_palette_paged_async(
+        &self,
+        query: &str,
+        tab: PaletteTab,
+        limit: usize,
+        offset: usize,
+        query_id: Option<u64>,
+        scope: Option<&str>,
+    ) -> Result<PaletteSearchResponse, String> {
         let effective_limit = limit.clamp(1, 200);
+        let provider_limit = if tab == PaletteTab::Commands {
+            offset.saturating_add(effective_limit).min(500)
+        } else {
+            effective_limit
+        };
         let provider_batch = self
             .provider_hub
-            .search_async(query, tab, effective_limit, query_id, scope)
+            .search_async(query, tab, provider_limit, query_id, scope)
             .await;
-        self.assemble_search_response(query, tab, effective_limit, provider_batch)
+        self.assemble_search_response(query, tab, effective_limit, offset, provider_batch)
     }
 
     fn assemble_search_response(
@@ -617,8 +656,11 @@ impl DesktopState {
         query: &str,
         tab: PaletteTab,
         effective_limit: usize,
+        offset: usize,
         provider_batch: ProviderSearchBatch,
     ) -> Result<PaletteSearchResponse, String> {
+        const MAX_CLIPBOARD_SEARCH_SCAN: usize = 10_000;
+
         let trimmed = query.trim();
         let is_empty_query = trimmed.is_empty();
         let exclusive_scope = provider_batch.exclusive_scope;
@@ -641,6 +683,63 @@ impl DesktopState {
             (count, entries)
         };
 
+        let clipboard_count = self
+            .clipboard
+            .count_items()
+            .map_err(|err| format!("failed to count clipboard items: {err}"))?;
+        let pinned_count = self
+            .clipboard
+            .count_pinned_items()
+            .map_err(|err| format!("failed to count pinned clipboard items: {err}"))?;
+
+        let is_direct_clipboard_browse = !exclusive_scope
+            && is_empty_query
+            && matches!(tab, PaletteTab::Clipboard | PaletteTab::Pinned);
+
+        if is_direct_clipboard_browse {
+            let total_count = if tab == PaletteTab::Pinned {
+                pinned_count
+            } else {
+                clipboard_count
+            };
+            let mut results = Vec::new();
+            if offset < total_count {
+                let list_query = ClipListQuery {
+                    pinned_only: tab == PaletteTab::Pinned,
+                    kind: None,
+                    query: None,
+                    limit: effective_limit,
+                    offset,
+                    order: ClipListOrder::PinnedFirst,
+                };
+                let clips = self
+                    .clipboard
+                    .list_items(&list_query)
+                    .map_err(|err| format!("failed to list clipboard items: {err}"))?;
+                results.reserve(clips.len());
+                for (idx, clip) in clips.into_iter().enumerate() {
+                    let rank = offset.saturating_add(idx);
+                    let score =
+                        1_000_000_u32.saturating_sub(u32::try_from(rank).unwrap_or(u32::MAX));
+                    results.push(map_clip_entry(clip, score, Vec::new()));
+                }
+            }
+            let has_more = offset.saturating_add(results.len()) < total_count;
+
+            return Ok(PaletteSearchResponse {
+                items: results,
+                total_count,
+                indexed_app_count,
+                clipboard_count,
+                pinned_count,
+                has_more,
+                command_count: provider_batch.command_count,
+                query_id: Some(provider_batch.query_id),
+                active_scope: provider_batch.active_scope,
+                pending_providers: provider_batch.pending_providers,
+            });
+        }
+
         let mut results = Vec::new();
 
         for entry in launcher_entries {
@@ -652,58 +751,65 @@ impl DesktopState {
             results.push(map_launcher_entry(entry, trimmed, tab, is_empty_query));
         }
 
-        let clipboard_count = self
-            .clipboard
-            .count_items()
-            .map_err(|err| format!("failed to count clipboard items: {err}"))?;
-
         if !exclusive_scope && matches!(tab, PaletteTab::All | PaletteTab::Clipboard | PaletteTab::Pinned) {
-            let list_query = ClipListQuery {
-                pinned_only: tab == PaletteTab::Pinned,
-                kind: None,
-                query: None,
-                limit: if is_empty_query { 100 } else { 500 },
-                offset: 0,
-                order: ClipListOrder::PinnedFirst,
+            let available_clips = if tab == PaletteTab::Pinned {
+                pinned_count
+            } else {
+                clipboard_count
             };
-            let clips = self
-                .clipboard
-                .list_items(&list_query)
-                .map_err(|err| format!("failed to list clipboard items: {err}"))?;
+            if available_clips > 0 {
+                let fetch_limit = if is_empty_query {
+                    available_clips.min(100)
+                } else {
+                    available_clips.min(MAX_CLIPBOARD_SEARCH_SCAN)
+                };
+                let list_query = ClipListQuery {
+                    pinned_only: tab == PaletteTab::Pinned,
+                    kind: None,
+                    query: None,
+                    limit: fetch_limit,
+                    offset: 0,
+                    order: ClipListOrder::PinnedFirst,
+                };
+                let clips = self
+                    .clipboard
+                    .list_items(&list_query)
+                    .map_err(|err| format!("failed to list clipboard items: {err}"))?;
 
-            let mut pinned_seen = 0usize;
-            let mut unpinned_seen = 0usize;
+                let mut pinned_seen = 0usize;
+                let mut unpinned_seen = 0usize;
 
-            for (idx, clip) in clips.into_iter().enumerate() {
-                if is_empty_query {
-                    let score = match tab {
-                        PaletteTab::All => {
-                            if clip.pinned {
-                                let rank = pinned_seen;
-                                pinned_seen += 1;
-                                if rank < 6 {
-                                    600_u32.saturating_sub(rank as u32 * 4)
+                for (idx, clip) in clips.into_iter().enumerate() {
+                    if is_empty_query {
+                        let score = match tab {
+                            PaletteTab::All => {
+                                if clip.pinned {
+                                    let rank = pinned_seen;
+                                    pinned_seen += 1;
+                                    if rank < 6 {
+                                        600_u32.saturating_sub(rank as u32 * 4)
+                                    } else {
+                                        320_u32.saturating_sub(rank as u32)
+                                    }
                                 } else {
-                                    320_u32.saturating_sub(rank as u32)
-                                }
-                            } else {
-                                let rank = unpinned_seen;
-                                unpinned_seen += 1;
-                                if rank < 8 {
-                                    540_u32.saturating_sub(rank as u32 * 4)
-                                } else {
-                                    300_u32.saturating_sub(rank as u32)
+                                    let rank = unpinned_seen;
+                                    unpinned_seen += 1;
+                                    if rank < 8 {
+                                        540_u32.saturating_sub(rank as u32 * 4)
+                                    } else {
+                                        300_u32.saturating_sub(rank as u32)
+                                    }
                                 }
                             }
-                        }
-                        PaletteTab::Clipboard | PaletteTab::Pinned => {
-                            900_u32.saturating_sub(idx as u32)
-                        }
-                        PaletteTab::Apps | PaletteTab::Commands => 0,
-                    };
-                    results.push(map_clip_entry(clip, score, Vec::new()));
-                } else if let Some((score, match_indices)) = score_clip_entry(trimmed, &clip) {
-                    results.push(map_clip_entry(clip, score, match_indices));
+                            PaletteTab::Clipboard | PaletteTab::Pinned => {
+                                1_000_000_u32.saturating_sub(u32::try_from(idx).unwrap_or(u32::MAX))
+                            }
+                            PaletteTab::Apps | PaletteTab::Commands => 0,
+                        };
+                        results.push(map_clip_entry(clip, score, Vec::new()));
+                    } else if let Some((score, match_indices)) = score_clip_entry(trimmed, &clip) {
+                        results.push(map_clip_entry(clip, score, match_indices));
+                    }
                 }
             }
         }
@@ -720,13 +826,20 @@ impl DesktopState {
         });
 
         let total_count = results.len();
-        results.truncate(effective_limit);
+        let page_items: Vec<PaletteResultItem> = results
+            .into_iter()
+            .skip(offset)
+            .take(effective_limit)
+            .collect();
+        let has_more = offset.saturating_add(page_items.len()) < total_count;
 
         Ok(PaletteSearchResponse {
-            items: results,
+            items: page_items,
             total_count,
             indexed_app_count,
             clipboard_count,
+            pinned_count,
+            has_more,
             command_count: provider_batch.command_count,
             query_id: Some(provider_batch.query_id),
             active_scope: provider_batch.active_scope,
@@ -2026,5 +2139,140 @@ mod tests {
         assert!(!blocked_plan.complete);
         assert!(state.copy_merged_clips(&blocked_ids, "\n").is_err());
         assert_eq!(backend.written_texts().len(), writes_before_blocked);
+    }
+
+    #[test]
+    fn clipboard_pagination_full_db_search_exact_pinned_count_and_monotonic_scores() {
+        let (tmp, _backend, state) = build_test_state();
+        let total_items = 960usize;
+        let pinned_items = 65usize;
+
+        {
+            let store = palex_clipboard::ClipboardStore::open(
+                tmp.path().join("clipboard").join("clipboard.db"),
+            )
+            .expect("open clipboard db");
+            for i in 0..total_items {
+                let is_pinned = i < pinned_items;
+                let text = if i == total_items - 1 {
+                    "needle-beyond-500-ancient-record".to_string()
+                } else {
+                    format!("clipboard-history-entry-{i:04}")
+                };
+                store
+                    .insert_or_bump(palex_clipboard::NewClipItem {
+                        id: Some(format!("clip-page-{i:04}")),
+                        kind: ClipKind::Text,
+                        mime: "text/plain".to_string(),
+                        sha256: palex_clipboard::sha256_hex(text.as_bytes()),
+                        byte_size: text.len() as u64,
+                        preview_text: text.clone(),
+                        inline_text: Some(text),
+                        thumb_b64: None,
+                        blob_path: None,
+                        image_width: None,
+                        image_height: None,
+                        origin_device_id: "test-mac".to_string(),
+                        origin_platform: DevicePlatform::Macos,
+                        source_app: Some("Notes".to_string()),
+                        // Older indices get higher timestamps so entry 0 is newest and entry 959 is oldest.
+                        now_ms: 10_000_000 - (i as i64 * 1_000),
+                        pinned: is_pinned,
+                    })
+                    .expect("insert clip");
+            }
+        }
+
+        // 1. Walk all 960 items page by page in Clipboard tab (page size 60).
+        let mut collected_ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut prev_score = u32::MAX;
+        let mut offset = 0usize;
+        loop {
+            let page = state
+                .search_palette_paged("", PaletteTab::Clipboard, 60, offset)
+                .expect("paged clipboard browse");
+            assert_eq!(page.clipboard_count, total_items);
+            assert_eq!(page.total_count, total_items);
+            assert_eq!(page.pinned_count, pinned_items);
+            for item in &page.items {
+                assert!(
+                    seen.insert(item.id.clone()),
+                    "duplicate clip returned across pages: {}",
+                    item.id
+                );
+                assert!(
+                    item.score < prev_score,
+                    "scores must stay strictly descending past 900 items ({} vs {})",
+                    item.score,
+                    prev_score
+                );
+                prev_score = item.score;
+                collected_ids.push(item.id.clone());
+            }
+            offset += page.items.len();
+            if !page.has_more {
+                break;
+            }
+            assert!(!page.items.is_empty(), "has_more must not stall with empty page");
+        }
+        assert_eq!(collected_ids.len(), total_items);
+        assert_eq!(collected_ids.first().map(String::as_str), Some("clip:clip-page-0000"));
+        assert_eq!(collected_ids.last().map(String::as_str), Some("clip:clip-page-0959"));
+
+        // Request past the end returns empty with has_more == false.
+        let tail = state
+            .search_palette_paged("", PaletteTab::Clipboard, 60, total_items + 10)
+            .expect("past end page");
+        assert!(tail.items.is_empty());
+        assert!(!tail.has_more);
+        assert_eq!(tail.total_count, total_items);
+
+        // 2. Pinned tab paginates all 65 pinned entries accurately.
+        let pin_page_1 = state
+            .search_palette_paged("", PaletteTab::Pinned, 50, 0)
+            .expect("pinned page 1");
+        assert_eq!(pin_page_1.items.len(), 50);
+        assert_eq!(pin_page_1.total_count, pinned_items);
+        assert_eq!(pin_page_1.pinned_count, pinned_items);
+        assert!(pin_page_1.has_more);
+
+        let pin_page_2 = state
+            .search_palette_paged("", PaletteTab::Pinned, 50, 50)
+            .expect("pinned page 2");
+        assert_eq!(pin_page_2.items.len(), 15);
+        assert_eq!(pin_page_2.total_count, pinned_items);
+        assert!(!pin_page_2.has_more);
+
+        // 3. Non-empty search scans beyond the old 500-item ceiling on both Clipboard and All tabs.
+        let deep_clip = state
+            .search_palette("needle-beyond-500-ancient-record", PaletteTab::Clipboard, 20)
+            .expect("deep clip search");
+        assert_eq!(deep_clip.items.len(), 1);
+        assert_eq!(deep_clip.items[0].id, "clip:clip-page-0959");
+        assert!(!deep_clip.has_more);
+
+        let deep_all = state
+            .search_palette("needle-beyond-500-ancient-record", PaletteTab::All, 20)
+            .expect("deep all search");
+        assert!(
+            deep_all.items.iter().any(|i| i.id == "clip:clip-page-0959"),
+            "All tab keyword search must also find records beyond 500"
+        );
+
+        // 4. Paginated keyword search across > 60 matching entries.
+        let match_p1 = state
+            .search_palette_paged("clipboard-history-entry-", PaletteTab::Clipboard, 60, 0)
+            .expect("match page 1");
+        assert_eq!(match_p1.items.len(), 60);
+        assert_eq!(match_p1.total_count, total_items - 1);
+        assert!(match_p1.has_more);
+
+        let match_p2 = state
+            .search_palette_paged("clipboard-history-entry-", PaletteTab::Clipboard, 60, 60)
+            .expect("match page 2");
+        assert_eq!(match_p2.items.len(), 60);
+        assert_ne!(match_p1.items[0].id, match_p2.items[0].id);
+        assert!(match_p2.has_more);
     }
 }
