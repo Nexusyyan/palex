@@ -1183,8 +1183,7 @@ mod windows_impl {
         has_windows_concealed_marker_with, png_bytes_to_dib, read_windows_snapshot_with,
     };
 
-    const OPEN_CLIPBOARD_MAX_RETRIES: usize = 5;
-    const OPEN_CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(10);
+    const LOCAL_OPEN_CLIPBOARD_BACKOFF_MS: &[u64] = &[10, 10, 10, 10];
     const REMOTE_OPEN_CLIPBOARD_BACKOFF_MS: &[u64] = &[15, 30, 60, 120, 180];
 
     struct RegisteredFormats {
@@ -1221,16 +1220,18 @@ mod windows_impl {
         }
 
         fn acquire_for_origin(origin: ClipboardWriteOrigin) -> ClipboardResult<Self> {
-            let mut last_err = 0u32;
-            let delays: &[u64] = match origin {
-                ClipboardWriteOrigin::Local => &[],
+            let backoff_ms: &[u64] = match origin {
+                ClipboardWriteOrigin::Local => LOCAL_OPEN_CLIPBOARD_BACKOFF_MS,
                 ClipboardWriteOrigin::RemoteSync => REMOTE_OPEN_CLIPBOARD_BACKOFF_MS,
             };
-            let max_attempts = match origin {
-                ClipboardWriteOrigin::Local => OPEN_CLIPBOARD_MAX_RETRIES,
-                ClipboardWriteOrigin::RemoteSync => delays.len() + 1,
-            };
-            for attempt in 0..max_attempts {
+            let max_attempts = backoff_ms.len() + 1;
+            let mut last_err = 0u32;
+            for wait_ms in backoff_ms
+                .iter()
+                .copied()
+                .map(Some)
+                .chain(std::iter::once(None))
+            {
                 // SAFETY: NULL owner HWND is valid for reading and non-delayed writing;
                 // `CloseClipboard` is guaranteed in `Drop`.
                 let opened = unsafe { OpenClipboard(ptr::null_mut()) };
@@ -1239,12 +1240,8 @@ mod windows_impl {
                 }
                 // SAFETY: `GetLastError` is thread-local and always safe to call.
                 last_err = unsafe { GetLastError() };
-                if attempt + 1 < max_attempts {
-                    let wait = match origin {
-                        ClipboardWriteOrigin::Local => OPEN_CLIPBOARD_RETRY_DELAY,
-                        ClipboardWriteOrigin::RemoteSync => Duration::from_millis(delays[attempt]),
-                    };
-                    thread::sleep(wait);
+                if let Some(ms) = wait_ms {
+                    thread::sleep(Duration::from_millis(ms));
                 }
             }
             Err(ClipboardError::Backend(format!(
