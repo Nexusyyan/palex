@@ -1621,10 +1621,12 @@ impl ClipboardWatcher {
             .spawn(move || {
                 #[cfg(target_os = "windows")]
                 {
+                    let on_captured: std::rc::Rc<dyn Fn(StoredClipItem)> =
+                        std::rc::Rc::new(on_captured);
                     if service.supports_os_change_events() {
                         let handled = win32_listener::run_event_loop(
                             Arc::clone(&service),
-                            &on_captured,
+                            std::rc::Rc::clone(&on_captured),
                             Arc::clone(&thread_shutdown),
                             Arc::clone(&thread_hwnd),
                         );
@@ -1632,8 +1634,16 @@ impl ClipboardWatcher {
                             return;
                         }
                     }
+                    run_polling_loop(
+                        &service,
+                        on_captured.as_ref(),
+                        &thread_shutdown,
+                        &thread_wake,
+                        interval,
+                    );
                 }
 
+                #[cfg(not(target_os = "windows"))]
                 run_polling_loop(&service, &on_captured, &thread_shutdown, &thread_wake, interval);
             })?;
 
@@ -1680,7 +1690,7 @@ fn run_polling_loop<F>(
     wake_pair: &(Mutex<bool>, Condvar),
     interval: Duration,
 ) where
-    F: Fn(StoredClipItem),
+    F: Fn(StoredClipItem) + ?Sized,
 {
     while !shutdown.load(Ordering::Acquire) {
         if let Ok(CaptureOutcome::Captured(item)) = service.poll_once() {
@@ -1702,6 +1712,7 @@ fn run_polling_loop<F>(
 mod win32_listener {
     use std::cell::RefCell;
     use std::ptr;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -1727,7 +1738,7 @@ mod win32_listener {
 
     struct ListenerContext {
         service: Arc<ClipboardService>,
-        on_captured: Box<dyn Fn(StoredClipItem)>,
+        on_captured: Rc<dyn Fn(StoredClipItem)>,
         shutdown: Arc<AtomicBool>,
     }
 
@@ -1760,15 +1771,12 @@ mod win32_listener {
     ///
     /// Returns `true` if the native listener ran cleanly until shutdown, or `false` if window
     /// or listener initialization failed and the caller should fall back to timer polling.
-    pub fn run_event_loop<F>(
+    pub fn run_event_loop(
         service: Arc<ClipboardService>,
-        on_captured: &F,
+        on_captured: Rc<dyn Fn(StoredClipItem)>,
         shutdown: Arc<AtomicBool>,
         hwnd_slot: Arc<AtomicUsize>,
-    ) -> bool
-    where
-        F: Fn(StoredClipItem) + ?Sized,
-    {
+    ) -> bool {
         if shutdown.load(Ordering::Acquire) {
             return true;
         }
@@ -1834,18 +1842,10 @@ mod win32_listener {
             return false;
         }
 
-        // SAFETY: `on_captured` outlives the message loop because `CtxGuard` clears `ACTIVE_CTX`
-        // before `run_event_loop` returns.
-        let callback_ptr: *const F = on_captured;
-        let boxed_cb: Box<dyn Fn(StoredClipItem)> = Box::new(move |item| {
-            // SAFETY: `callback_ptr` remains valid for the entire stack frame of `run_event_loop`.
-            unsafe { (&*callback_ptr)(item) }
-        });
-
         ACTIVE_CTX.with(|cell| {
             *cell.borrow_mut() = Some(ListenerContext {
                 service,
-                on_captured: boxed_cb,
+                on_captured,
                 shutdown: Arc::clone(&shutdown),
             });
         });
@@ -1917,27 +1917,34 @@ mod win32_listener {
     }
 
     fn handle_clipboard_event(hwnd: HWND, allow_retry: bool) {
-        let mut schedule_retry = false;
-        ACTIVE_CTX.with(|cell| {
+        let maybe_ctx = ACTIVE_CTX.with(|cell| {
             let borrow = cell.borrow();
-            let Some(ctx) = borrow.as_ref() else {
-                return;
-            };
-            if ctx.shutdown.load(Ordering::Acquire) {
-                return;
-            }
-            match ctx.service.poll_once() {
-                Ok(CaptureOutcome::Captured(item)) => {
-                    (ctx.on_captured)(*item);
-                }
-                Ok(_) => {}
-                Err(_) if allow_retry => {
-                    // Another app briefly held OpenClipboard during WM_CLIPBOARDUPDATE; retry once.
-                    schedule_retry = true;
-                }
-                Err(_) => {}
-            }
+            borrow.as_ref().map(|ctx| {
+                (
+                    Arc::clone(&ctx.service),
+                    Rc::clone(&ctx.on_captured),
+                    Arc::clone(&ctx.shutdown),
+                )
+            })
         });
+        let Some((service, on_captured, shutdown)) = maybe_ctx else {
+            return;
+        };
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let mut schedule_retry = false;
+        match service.poll_once() {
+            Ok(CaptureOutcome::Captured(item)) => {
+                on_captured(*item);
+            }
+            Ok(_) => {}
+            Err(_) if allow_retry => {
+                // Another app briefly held OpenClipboard during WM_CLIPBOARDUPDATE; retry once.
+                schedule_retry = true;
+            }
+            Err(_) => {}
+        }
         if schedule_retry {
             // SAFETY: Arms a single one-shot timer on our message-only window.
             unsafe {
