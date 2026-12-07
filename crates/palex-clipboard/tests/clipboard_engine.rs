@@ -11,13 +11,13 @@ use palex_clipboard::{
     ClipboardService, ClipboardStore, ClipboardWatcher, DEFAULT_DENYLIST_APPS,
     DEFAULT_ECHO_WINDOW_MS, DEFAULT_POLL_INTERVAL, DEFAULT_THUMB_LRU_MAX_BYTES,
     MAX_THUMB_ENCODED_BYTES, MemoryClipboardBackend, MergeClipIssueKind, NewClipItem,
-    PrivacyDecision, PrivacyPolicy, StoredClipItem, THUMB_MAX_EDGE_PX, ThumbnailLruCache,
-    build_preview_text, is_concealed_marker, is_text_entry_complete_fast, sha256_hex,
-    truncate_utf8_bytes,
+    PrivacyDecision, PrivacyPolicy, RemoteReplaceOutcome, StoredClipItem, THUMB_MAX_EDGE_PX,
+    ThumbnailLruCache, build_preview_text, is_concealed_marker, is_text_entry_complete_fast,
+    sha256_hex, truncate_utf8_bytes,
 };
 use palex_protocol::{
-    ClipKind, DevicePlatform, MACOS_CONCEALED_MARKERS, MAX_BLOB_BYTES, MAX_INLINE_TEXT_BYTES,
-    MAX_INLINE_THUMB_BYTES, WINDOWS_CONCEALED_FORMATS,
+    ClipItem, ClipKind, DevicePlatform, MACOS_CONCEALED_MARKERS, MAX_BLOB_BYTES,
+    MAX_INLINE_TEXT_BYTES, MAX_INLINE_THUMB_BYTES, WINDOWS_CONCEALED_FORMATS,
 };
 use tempfile::TempDir;
 
@@ -1256,13 +1256,14 @@ fn large_text_over_64kib_across_utf8_boundaries_restores_byte_exact_and_keeps_pr
         .expect("large text must persist a full local text blob");
     assert!(Path::new(text_blob_path).is_file());
 
-    // Network protocol conversion still obeys the 64 KiB inline limit and validates cleanly.
+    // Network protocol conversion obeys the 64 KiB inline limit while referencing the full
+    // content-addressed text blob so peers can fetch >64 KiB text without silent truncation.
     let proto = captured
         .to_protocol_item(1, 999_999)
         .expect("protocol item must validate within 64 KiB inline cap");
     assert_eq!(proto.validate(), Ok(()));
     assert_eq!(proto.inline_text.as_deref(), Some(inline));
-    assert_eq!(proto.blob_sha256, None);
+    assert_eq!(proto.blob_sha256.as_deref(), Some(captured.sha256.as_str()));
 
     // Restoring from local history writes the complete >64 KiB text byte-for-byte.
     service
@@ -1592,4 +1593,162 @@ fn ordered_merge_blocks_legacy_truncated_missing_blob_non_text_and_privacy_denie
         Err(ClipboardError::PrivacyBlocked { ref source_app, .. }) if source_app == "VaultApp"
     ));
     assert!(backend.written_texts().is_empty());
+}
+
+#[test]
+fn seamless_remote_replace_three_layer_echo_privacy_shield_stale_token_and_large_text_attach() {
+    let dir = TempDir::new().expect("tempdir");
+    let backend = Arc::new(MemoryClipboardBackend::new());
+    let config = ClipboardConfig::new(dir.path(), "mac-seamless-test");
+    let service = ClipboardService::new(config, backend.clone()).expect("create service");
+
+    // 1. Consecutive remote writes succeed without self-blocking and Layer 1 suppresses
+    //    polling in O(1) without calling backend.read_snapshot()!
+    let reads_before = backend.read_count();
+    let r1 = service
+        .apply_remote_text_to_clipboard_at("Remote clip #1", None, 10_000)
+        .expect("remote replace #1");
+    assert!(matches!(r1, RemoteReplaceOutcome::Replaced { .. }));
+    let echo1 = service.poll_once_at(10_050).expect("poll after remote #1");
+    assert!(
+        matches!(echo1, CaptureOutcome::SuppressedEcho { .. }),
+        "expected O(1) Layer 1 SuppressedEcho, got {echo1:?}"
+    );
+    assert_eq!(
+        backend.read_count(),
+        reads_before,
+        "Layer 1 self-write change_token suppression must avoid reading OS clipboard payload"
+    );
+
+    // Consecutive remote replace must NOT be blocked by the previous remote-sync marker.
+    let r2 = service
+        .apply_remote_text_to_clipboard_at("Remote clip #2", None, 10_100)
+        .expect("remote replace #2");
+    assert!(matches!(r2, RemoteReplaceOutcome::Replaced { .. }));
+    assert_eq!(
+        backend.written_texts().last().map(String::as_str),
+        Some("Remote clip #2")
+    );
+    assert!(matches!(
+        service.poll_once_at(10_150).expect("poll after remote #2"),
+        CaptureOutcome::SuppressedEcho { .. }
+    ));
+
+    // 2. Stale-token guard refuses overwrite if local clipboard changed concurrently.
+    let stale_token = service.current_change_token().expect("token");
+    backend.push_text(
+        "Newer local copy on this device",
+        vec!["public.utf8-plain-text".to_string()],
+        Some("Notes".to_string()),
+        None,
+    );
+    let stale_res = service
+        .apply_remote_text_to_clipboard_at("Late async remote text", Some(stale_token), 10_200)
+        .expect("stale token check");
+    assert_eq!(stale_res, RemoteReplaceOutcome::SkippedStaleLocalChange);
+    assert_eq!(
+        backend.written_texts().last().map(String::as_str),
+        Some("Remote clip #2"),
+        "stale remote replace must not overwrite newer local clipboard"
+    );
+
+    // 3. Privacy Shield: OS concealed marker blocks seamless overwrite immediately.
+    backend.push_text(
+        "top-secret-otp-482910",
+        vec!["org.nspasteboard.ConcealedType".to_string()],
+        Some("Safari".to_string()),
+        None,
+    );
+    assert!(
+        service
+            .is_clipboard_privacy_shielded_at(10_300)
+            .expect("shield active for concealed marker")
+    );
+    let shielded_marker = service
+        .apply_remote_text_to_clipboard_at("Should not clobber concealed OTP", None, 10_310)
+        .expect("shielded marker replace");
+    assert_eq!(shielded_marker, RemoteReplaceOutcome::SkippedPrivacyShield);
+
+    // 4. Privacy Shield: denylisted password manager without OS markers blocks seamless
+    //    overwrite after poll_once observes it, for the 30s shield window.
+    backend.push_text(
+        "vault-password-xyz",
+        vec!["public.utf8-plain-text".to_string()],
+        Some("1Password".to_string()),
+        Some("com.1password.1password".to_string()),
+    );
+    let denied_poll = service.poll_once_at(10_400).expect("poll denylisted app");
+    assert!(matches!(denied_poll, CaptureOutcome::IgnoredPrivacy { .. }));
+    assert!(
+        service
+            .is_clipboard_privacy_shielded_at(10_450)
+            .expect("shield active for denylisted token")
+    );
+    let shielded_app = service
+        .apply_remote_text_to_clipboard_at("Should not clobber 1Password", None, 10_450)
+        .expect("shielded denylist replace");
+    assert_eq!(shielded_app, RemoteReplaceOutcome::SkippedPrivacyShield);
+
+    // Once the user copies normal content, the shield lifts and remote replace resumes.
+    backend.push_text(
+        "Normal work note",
+        vec!["public.utf8-plain-text".to_string()],
+        Some("Notes".to_string()),
+        None,
+    );
+    assert!(matches!(
+        service.poll_once_at(10_500).expect("poll normal note"),
+        CaptureOutcome::Captured(_)
+    ));
+    let resumed = service
+        .apply_remote_text_to_clipboard_at("Remote clip after shield lifts", None, 10_550)
+        .expect("resumed remote replace");
+    assert!(matches!(resumed, RemoteReplaceOutcome::Replaced { .. }));
+
+    // 5. attach_remote_text_bytes validates UTF-8, byte_size, and SHA-256 strictly.
+    let full_large = format!(
+        "{}\u{1F680}-tail",
+        "L".repeat(MAX_INLINE_TEXT_BYTES + 2_048)
+    );
+    let full_sha = sha256_hex(full_large.as_bytes());
+    let inline_prefix = truncate_utf8_bytes(&full_large, MAX_INLINE_TEXT_BYTES).to_string();
+    let remote_large = ClipItem {
+        id: "remote-large-text-1".to_string(),
+        seq: 42,
+        kind: ClipKind::Text,
+        mime: "text/plain; charset=utf-8".to_string(),
+        sha256: full_sha.clone(),
+        byte_size: full_large.len() as u64,
+        inline_text: Some(inline_prefix),
+        thumb_webp_b64: None,
+        blob_sha256: Some(full_sha),
+        origin_device_id: "win-peer".to_string(),
+        origin_platform: DevicePlatform::Windows,
+        created_at_ms: 11_000,
+        ttl_expires_at_ms: 999_999,
+        deleted: false,
+    };
+    service
+        .upsert_remote_item(&remote_large)
+        .expect("upsert remote large text metadata");
+
+    // Corrupted / truncated bytes must be rejected.
+    let bad_attach = service.attach_remote_text_bytes(&remote_large.id, b"truncated");
+    assert!(matches!(
+        bad_attach,
+        Err(ClipboardError::IncompleteText { .. })
+    ));
+
+    // Exact full UTF-8 bytes attach cleanly and read back byte-for-byte.
+    let attached = service
+        .attach_remote_text_bytes(&remote_large.id, full_large.as_bytes())
+        .expect("attach exact remote large text");
+    assert!(attached.blob_path.is_some());
+    assert_eq!(
+        service
+            .get_full_text(&remote_large.id)
+            .expect("get full text")
+            .as_deref(),
+        Some(full_large.as_str())
+    );
 }

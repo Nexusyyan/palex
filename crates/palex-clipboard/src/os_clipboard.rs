@@ -4,10 +4,22 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use image::ImageFormat;
-use palex_protocol::DevicePlatform;
+use palex_protocol::{DevicePlatform, MACOS_REMOTE_SYNC_MARKER, WINDOWS_REMOTE_SYNC_FORMAT};
 
 use crate::error::{ClipboardError, ClipboardResult};
-use crate::privacy::{ClipboardSourceTrust, is_concealed_marker};
+use crate::privacy::{
+    ClipboardSourceTrust, is_concealed_marker, is_concealed_shield_marker, is_remote_sync_marker,
+};
+
+/// Origin classification for OS clipboard writes performed by Palex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipboardWriteOrigin {
+    /// Local user-initiated write (for example restoring history or copying a calculator result).
+    #[default]
+    Local,
+    /// Automated remote synchronization write replacing the OS clipboard seamlessly.
+    RemoteSync,
+}
 
 /// Clipboard payload extracted from the OS clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,8 +52,41 @@ pub trait ClipboardBackend: Send + Sync {
     /// Replaces the OS clipboard contents with UTF-8 plain text.
     fn write_text(&self, text: &str) -> ClipboardResult<()>;
 
+    /// Replaces the OS clipboard contents with UTF-8 plain text tagged with write `origin`.
+    fn write_text_with_origin(
+        &self,
+        text: &str,
+        origin: ClipboardWriteOrigin,
+    ) -> ClipboardResult<()> {
+        let _ = origin;
+        self.write_text(text)
+    }
+
     /// Replaces the OS clipboard contents with a PNG image payload.
     fn write_image_png(&self, png_bytes: &[u8]) -> ClipboardResult<()>;
+
+    /// Replaces the OS clipboard contents with a PNG image payload tagged with write `origin`.
+    fn write_image_png_with_origin(
+        &self,
+        png_bytes: &[u8],
+        origin: ClipboardWriteOrigin,
+    ) -> ClipboardResult<()> {
+        let _ = origin;
+        self.write_image_png(png_bytes)
+    }
+
+    /// Fast O(1) metadata-only check returning true when the OS clipboard currently holds
+    /// concealed or transient data (for example a password manager copy) that automated
+    /// remote replacement must NOT overwrite.
+    fn has_concealed_marker(&self) -> ClipboardResult<bool> {
+        Ok(false)
+    }
+
+    /// Returns true when the native platform backend delivers event-driven OS clipboard change
+    /// notifications (such as Win32 `WM_CLIPBOARDUPDATE`) instead of requiring timer polling.
+    fn supports_os_change_events(&self) -> bool {
+        false
+    }
 }
 
 /// Returns the [`DevicePlatform`] corresponding to the current compilation target.
@@ -376,6 +421,7 @@ pub enum Win32ClipboardFormat {
     ExcludeMonitor,
     CanIncludeHistory,
     CanUploadCloud,
+    RemoteSyncOrigin,
     UnicodeText,
     Png,
     DibV5,
@@ -404,7 +450,23 @@ pub trait Win32ClipboardDriver: Send + Sync {
         max_bytes: usize,
     ) -> ClipboardResult<Option<Vec<u8>>>;
     fn write_text(&self, text: &str) -> ClipboardResult<()>;
+    fn write_text_with_origin(
+        &self,
+        text: &str,
+        origin: ClipboardWriteOrigin,
+    ) -> ClipboardResult<()> {
+        let _ = origin;
+        self.write_text(text)
+    }
     fn write_image_png(&self, png_bytes: &[u8]) -> ClipboardResult<()>;
+    fn write_image_png_with_origin(
+        &self,
+        png_bytes: &[u8],
+        origin: ClipboardWriteOrigin,
+    ) -> ClipboardResult<()> {
+        let _ = origin;
+        self.write_image_png(png_bytes)
+    }
 }
 
 /// Adapter exposing any [`Win32ClipboardDriver`] as a [`ClipboardBackend`].
@@ -436,9 +498,57 @@ impl<D: Win32ClipboardDriver> ClipboardBackend for Win32DriverBackend<D> {
         self.driver.write_text(text)
     }
 
+    fn write_text_with_origin(
+        &self,
+        text: &str,
+        origin: ClipboardWriteOrigin,
+    ) -> ClipboardResult<()> {
+        self.driver.write_text_with_origin(text, origin)
+    }
+
     fn write_image_png(&self, png_bytes: &[u8]) -> ClipboardResult<()> {
         self.driver.write_image_png(png_bytes)
     }
+
+    fn write_image_png_with_origin(
+        &self,
+        png_bytes: &[u8],
+        origin: ClipboardWriteOrigin,
+    ) -> ClipboardResult<()> {
+        self.driver.write_image_png_with_origin(png_bytes, origin)
+    }
+
+    fn has_concealed_marker(&self) -> ClipboardResult<bool> {
+        has_windows_concealed_marker_with(&self.driver)
+    }
+}
+
+/// Checks whether a Windows clipboard currently carries sensitive privacy formats while
+/// allowing consecutive Palex remote-sync writes (tagged with `PalexRemoteSyncOrigin`).
+pub fn has_windows_concealed_marker_with<D: Win32ClipboardDriver>(
+    driver: &D,
+) -> ClipboardResult<bool> {
+    let lock = driver.acquire_lock()?;
+    if driver.is_format_available(&lock, Win32ClipboardFormat::RemoteSyncOrigin) {
+        return Ok(false);
+    }
+    if driver.is_format_available(&lock, Win32ClipboardFormat::ExcludeMonitor) {
+        return Ok(true);
+    }
+    if driver.is_format_available(&lock, Win32ClipboardFormat::CanIncludeHistory)
+        && matches!(
+            read_driver_dword(driver, &lock, Win32ClipboardFormat::CanIncludeHistory),
+            None | Some(0)
+        )
+    {
+        return Ok(true);
+    }
+    if driver.is_format_available(&lock, Win32ClipboardFormat::CanUploadCloud)
+        && read_driver_dword(driver, &lock, Win32ClipboardFormat::CanUploadCloud) == Some(0)
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn read_driver_dword<D: Win32ClipboardDriver>(
@@ -501,8 +611,24 @@ pub fn read_windows_snapshot_with<D: Win32ClipboardDriver>(
     let owner_hwnd = driver.clipboard_owner(&lock);
     let resolved_owner = resolve_owner_app_info(driver, owner_hwnd);
 
-    // Privacy marker pre-check BEFORE reading text or image payloads.
+    // Remote-sync origin pre-check BEFORE privacy or payload inspection so our own automated
+    // writes suppress cleanly without reading heavy payloads or tripping privacy shields.
     let mut markers = Vec::new();
+    if driver.is_format_available(&lock, Win32ClipboardFormat::RemoteSyncOrigin) {
+        markers.push(WINDOWS_REMOTE_SYNC_FORMAT.to_string());
+        let (source_app, source_bundle_id, source_trust) =
+            verify_owner_attribution(driver, &lock, change_token, owner_hwnd, &resolved_owner);
+        return Ok(Some(ClipboardSnapshot {
+            change_token,
+            markers,
+            source_app,
+            source_bundle_id,
+            source_trust,
+            payload: None,
+        }));
+    }
+
+    // Privacy marker pre-check BEFORE reading text or image payloads.
     if driver.is_format_available(&lock, Win32ClipboardFormat::ExcludeMonitor) {
         markers.push(FMT_EXCLUDE_MONITOR.to_string());
     }
@@ -707,11 +833,19 @@ mod macos_impl {
         NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
         NSWorkspace,
     };
-    use objc2_foundation::{NSData, NSString};
+    use objc2_foundation::{NSArray, NSData, NSString};
+    use palex_protocol::MACOS_REMOTE_SYNC_MARKER;
 
     use crate::error::{ClipboardError, ClipboardResult};
-    use crate::os_clipboard::{ClipboardBackend, ClipboardPayload, ClipboardSnapshot};
-    use crate::privacy::{ClipboardSourceTrust, is_concealed_marker};
+    use crate::os_clipboard::{
+        ClipboardBackend, ClipboardPayload, ClipboardSnapshot, ClipboardWriteOrigin,
+    };
+    use crate::privacy::{
+        ClipboardSourceTrust, is_concealed_marker, is_concealed_shield_marker,
+        is_remote_sync_marker,
+    };
+
+    const MACOS_AUTO_GENERATED_MARKER: &str = "org.nspasteboard.AutoGeneratedType";
 
     /// Upper safety cap for temporary raw TIFF decoding before PNG transcoding (64 MB).
     const MAX_RAW_TIFF_BYTES: usize = 64 * 1024 * 1024;
@@ -750,6 +884,18 @@ mod macos_impl {
                 }
 
                 let (source_app, source_bundle_id) = frontmost_app_info();
+
+                // Short-circuit on our own remote-sync marker BEFORE reading any payload.
+                if markers.iter().any(|marker| is_remote_sync_marker(marker)) {
+                    return Ok(Some(ClipboardSnapshot {
+                        change_token,
+                        markers,
+                        source_app,
+                        source_bundle_id,
+                        source_trust: ClipboardSourceTrust::Verified,
+                        payload: None,
+                    }));
+                }
 
                 // Inspect pasteboard UTIs for concealed/transient markers BEFORE reading data.
                 if markers.iter().any(|marker| is_concealed_marker(marker)) {
@@ -850,32 +996,120 @@ mod macos_impl {
         }
 
         fn write_text(&self, text: &str) -> ClipboardResult<()> {
+            self.write_text_with_origin(text, ClipboardWriteOrigin::Local)
+        }
+
+        fn write_text_with_origin(
+            &self,
+            text: &str,
+            origin: ClipboardWriteOrigin,
+        ) -> ClipboardResult<()> {
             autoreleasepool(|_| {
                 let pb = NSPasteboard::generalPasteboard();
-                pb.clearContents();
                 let ns_text = NSString::from_str(text);
-                let ok = unsafe { pb.setString_forType(&ns_text, NSPasteboardTypeString) };
-                if !ok {
-                    return Err(ClipboardError::Backend(
-                        "NSPasteboard::setString_forType returned false".to_string(),
-                    ));
+                match origin {
+                    ClipboardWriteOrigin::Local => {
+                        pb.clearContents();
+                        let ok = unsafe { pb.setString_forType(&ns_text, NSPasteboardTypeString) };
+                        if !ok {
+                            return Err(ClipboardError::Backend(
+                                "NSPasteboard::setString_forType returned false".to_string(),
+                            ));
+                        }
+                    }
+                    ClipboardWriteOrigin::RemoteSync => {
+                        let remote_type = NSString::from_str(MACOS_REMOTE_SYNC_MARKER);
+                        let auto_type = NSString::from_str(MACOS_AUTO_GENERATED_MARKER);
+                        let string_type = unsafe { NSPasteboardTypeString };
+                        let declared = NSArray::from_slice(&[
+                            string_type,
+                            remote_type.as_ref(),
+                            auto_type.as_ref(),
+                        ]);
+                        unsafe {
+                            pb.declareTypes_owner(&declared, None);
+                        }
+                        let ok = pb.setString_forType(&ns_text, string_type);
+                        if !ok {
+                            return Err(ClipboardError::Backend(
+                                "NSPasteboard::setString_forType returned false".to_string(),
+                            ));
+                        }
+                        let empty = NSData::with_bytes(&[]);
+                        let _ = pb.setData_forType(Some(&empty), &remote_type);
+                        let _ = pb.setData_forType(Some(&empty), &auto_type);
+                    }
                 }
                 Ok(())
             })
         }
 
         fn write_image_png(&self, png_bytes: &[u8]) -> ClipboardResult<()> {
+            self.write_image_png_with_origin(png_bytes, ClipboardWriteOrigin::Local)
+        }
+
+        fn write_image_png_with_origin(
+            &self,
+            png_bytes: &[u8],
+            origin: ClipboardWriteOrigin,
+        ) -> ClipboardResult<()> {
             autoreleasepool(|_| {
                 let pb = NSPasteboard::generalPasteboard();
-                pb.clearContents();
                 let ns_data = NSData::with_bytes(png_bytes);
-                let ok = unsafe { pb.setData_forType(Some(&ns_data), NSPasteboardTypePNG) };
-                if !ok {
-                    return Err(ClipboardError::Backend(
-                        "NSPasteboard::setData_forType returned false".to_string(),
-                    ));
+                match origin {
+                    ClipboardWriteOrigin::Local => {
+                        pb.clearContents();
+                        let ok = unsafe { pb.setData_forType(Some(&ns_data), NSPasteboardTypePNG) };
+                        if !ok {
+                            return Err(ClipboardError::Backend(
+                                "NSPasteboard::setData_forType returned false".to_string(),
+                            ));
+                        }
+                    }
+                    ClipboardWriteOrigin::RemoteSync => {
+                        let remote_type = NSString::from_str(MACOS_REMOTE_SYNC_MARKER);
+                        let auto_type = NSString::from_str(MACOS_AUTO_GENERATED_MARKER);
+                        let png_type = unsafe { NSPasteboardTypePNG };
+                        let declared = NSArray::from_slice(&[
+                            png_type,
+                            remote_type.as_ref(),
+                            auto_type.as_ref(),
+                        ]);
+                        unsafe {
+                            pb.declareTypes_owner(&declared, None);
+                        }
+                        let ok = pb.setData_forType(Some(&ns_data), png_type);
+                        if !ok {
+                            return Err(ClipboardError::Backend(
+                                "NSPasteboard::setData_forType returned false".to_string(),
+                            ));
+                        }
+                        let empty = NSData::with_bytes(&[]);
+                        let _ = pb.setData_forType(Some(&empty), &remote_type);
+                        let _ = pb.setData_forType(Some(&empty), &auto_type);
+                    }
                 }
                 Ok(())
+            })
+        }
+
+        fn has_concealed_marker(&self) -> ClipboardResult<bool> {
+            autoreleasepool(|_| {
+                let pb = NSPasteboard::generalPasteboard();
+                let Some(types) = pb.types() else {
+                    return Ok(false);
+                };
+                let mut has_shield = false;
+                for uti in types.iter() {
+                    let s = uti.to_string();
+                    if is_remote_sync_marker(&s) {
+                        return Ok(false);
+                    }
+                    if is_concealed_shield_marker(&s) {
+                        has_shield = true;
+                    }
+                }
+                Ok(has_shield)
             })
         }
     }
@@ -939,21 +1173,25 @@ mod windows_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
+    use palex_protocol::WINDOWS_REMOTE_SYNC_FORMAT;
+
     use crate::error::{ClipboardError, ClipboardResult};
     use crate::os_clipboard::{
-        ClipboardBackend, ClipboardSnapshot, FMT_CAN_INCLUDE_HISTORY, FMT_CAN_UPLOAD_CLOUD,
-        FMT_EXCLUDE_MONITOR, FMT_PNG, Win32ClipboardDriver, Win32ClipboardFormat,
-        decode_utf16_nul_terminated, encode_utf16_nul_terminated, png_bytes_to_dib,
-        read_windows_snapshot_with,
+        ClipboardBackend, ClipboardSnapshot, ClipboardWriteOrigin, FMT_CAN_INCLUDE_HISTORY,
+        FMT_CAN_UPLOAD_CLOUD, FMT_EXCLUDE_MONITOR, FMT_PNG, Win32ClipboardDriver,
+        Win32ClipboardFormat, decode_utf16_nul_terminated, encode_utf16_nul_terminated,
+        has_windows_concealed_marker_with, png_bytes_to_dib, read_windows_snapshot_with,
     };
 
     const OPEN_CLIPBOARD_MAX_RETRIES: usize = 5;
     const OPEN_CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(10);
+    const REMOTE_OPEN_CLIPBOARD_BACKOFF_MS: &[u64] = &[15, 30, 60, 120, 180];
 
     struct RegisteredFormats {
         exclude_monitor: u32,
         can_include_history: u32,
         can_upload_cloud: u32,
+        remote_sync_origin: u32,
         png: u32,
     }
 
@@ -963,6 +1201,7 @@ mod windows_impl {
             exclude_monitor: register_format(FMT_EXCLUDE_MONITOR),
             can_include_history: register_format(FMT_CAN_INCLUDE_HISTORY),
             can_upload_cloud: register_format(FMT_CAN_UPLOAD_CLOUD),
+            remote_sync_origin: register_format(WINDOWS_REMOTE_SYNC_FORMAT),
             png: register_format(FMT_PNG),
         })
     }
@@ -978,8 +1217,20 @@ mod windows_impl {
 
     impl ClipboardLock {
         fn acquire() -> ClipboardResult<Self> {
+            Self::acquire_for_origin(ClipboardWriteOrigin::Local)
+        }
+
+        fn acquire_for_origin(origin: ClipboardWriteOrigin) -> ClipboardResult<Self> {
             let mut last_err = 0u32;
-            for attempt in 0..OPEN_CLIPBOARD_MAX_RETRIES {
+            let delays: &[u64] = match origin {
+                ClipboardWriteOrigin::Local => &[],
+                ClipboardWriteOrigin::RemoteSync => REMOTE_OPEN_CLIPBOARD_BACKOFF_MS,
+            };
+            let max_attempts = match origin {
+                ClipboardWriteOrigin::Local => OPEN_CLIPBOARD_MAX_RETRIES,
+                ClipboardWriteOrigin::RemoteSync => delays.len() + 1,
+            };
+            for attempt in 0..max_attempts {
                 // SAFETY: NULL owner HWND is valid for reading and non-delayed writing;
                 // `CloseClipboard` is guaranteed in `Drop`.
                 let opened = unsafe { OpenClipboard(ptr::null_mut()) };
@@ -988,12 +1239,16 @@ mod windows_impl {
                 }
                 // SAFETY: `GetLastError` is thread-local and always safe to call.
                 last_err = unsafe { GetLastError() };
-                if attempt + 1 < OPEN_CLIPBOARD_MAX_RETRIES {
-                    thread::sleep(OPEN_CLIPBOARD_RETRY_DELAY);
+                if attempt + 1 < max_attempts {
+                    let wait = match origin {
+                        ClipboardWriteOrigin::Local => OPEN_CLIPBOARD_RETRY_DELAY,
+                        ClipboardWriteOrigin::RemoteSync => Duration::from_millis(delays[attempt]),
+                    };
+                    thread::sleep(wait);
                 }
             }
             Err(ClipboardError::Backend(format!(
-                "OpenClipboard failed after {OPEN_CLIPBOARD_MAX_RETRIES} attempts (win32 error {last_err})"
+                "OpenClipboard failed after {max_attempts} attempts (win32 error {last_err})"
             )))
         }
     }
@@ -1204,10 +1459,27 @@ mod windows_impl {
             Win32ClipboardFormat::ExcludeMonitor => formats.exclude_monitor,
             Win32ClipboardFormat::CanIncludeHistory => formats.can_include_history,
             Win32ClipboardFormat::CanUploadCloud => formats.can_upload_cloud,
+            Win32ClipboardFormat::RemoteSyncOrigin => formats.remote_sync_origin,
             Win32ClipboardFormat::UnicodeText => u32::from(CF_UNICODETEXT),
             Win32ClipboardFormat::Png => formats.png,
             Win32ClipboardFormat::DibV5 => u32::from(CF_DIBV5),
             Win32ClipboardFormat::Dib => u32::from(CF_DIB),
+        }
+    }
+
+    fn attach_remote_sync_markers(lock: &ClipboardLock) {
+        let formats = registered_formats();
+        if formats.remote_sync_origin != 0
+            && let Ok(alloc) = OwnedGlobalAlloc::from_bytes(&1u32.to_le_bytes())
+        {
+            let _ = alloc.set_clipboard_data(lock, formats.remote_sync_origin);
+        }
+        // Prevent Windows Cloud Clipboard from re-uploading Palex remote-synced content back
+        // into Microsoft Cloud, avoiding cross-ecosystem echo loops while keeping normal paste intact.
+        if formats.can_upload_cloud != 0
+            && let Ok(alloc) = OwnedGlobalAlloc::from_bytes(&0u32.to_le_bytes())
+        {
+            let _ = alloc.set_clipboard_data(lock, formats.can_upload_cloud);
         }
     }
 
@@ -1297,20 +1569,40 @@ mod windows_impl {
         }
 
         fn write_text(&self, text: &str) -> ClipboardResult<()> {
+            self.write_text_with_origin(text, ClipboardWriteOrigin::Local)
+        }
+
+        fn write_text_with_origin(
+            &self,
+            text: &str,
+            origin: ClipboardWriteOrigin,
+        ) -> ClipboardResult<()> {
             let utf16 = encode_utf16_nul_terminated(text);
             let mut raw_bytes = Vec::with_capacity(utf16.len() * 2);
             for unit in utf16 {
                 raw_bytes.extend_from_slice(&unit.to_le_bytes());
             }
 
-            let lock = ClipboardLock::acquire()?;
+            let lock = ClipboardLock::acquire_for_origin(origin)?;
             empty_clipboard(&lock)?;
 
             let alloc = OwnedGlobalAlloc::from_bytes(&raw_bytes)?;
-            alloc.set_clipboard_data(&lock, u32::from(CF_UNICODETEXT))
+            alloc.set_clipboard_data(&lock, u32::from(CF_UNICODETEXT))?;
+            if origin == ClipboardWriteOrigin::RemoteSync {
+                attach_remote_sync_markers(&lock);
+            }
+            Ok(())
         }
 
         fn write_image_png(&self, png_bytes: &[u8]) -> ClipboardResult<()> {
+            self.write_image_png_with_origin(png_bytes, ClipboardWriteOrigin::Local)
+        }
+
+        fn write_image_png_with_origin(
+            &self,
+            png_bytes: &[u8],
+            origin: ClipboardWriteOrigin,
+        ) -> ClipboardResult<()> {
             if png_bytes.is_empty() {
                 return Err(ClipboardError::Image(
                     "cannot write empty PNG payload to Win32 clipboard".to_string(),
@@ -1327,7 +1619,7 @@ mod windows_impl {
             let dib_bytes = png_bytes_to_dib(png_bytes)?;
             let formats = registered_formats();
 
-            let lock = ClipboardLock::acquire()?;
+            let lock = ClipboardLock::acquire_for_origin(origin)?;
             empty_clipboard(&lock)?;
 
             if formats.png != 0 {
@@ -1337,6 +1629,9 @@ mod windows_impl {
 
             let dib_alloc = OwnedGlobalAlloc::from_bytes(&dib_bytes)?;
             dib_alloc.set_clipboard_data(&lock, u32::from(CF_DIB))?;
+            if origin == ClipboardWriteOrigin::RemoteSync {
+                attach_remote_sync_markers(&lock);
+            }
             Ok(())
         }
     }
@@ -1369,8 +1664,32 @@ mod windows_impl {
             NativeWin32ClipboardDriver.write_text(text)
         }
 
+        fn write_text_with_origin(
+            &self,
+            text: &str,
+            origin: ClipboardWriteOrigin,
+        ) -> ClipboardResult<()> {
+            NativeWin32ClipboardDriver.write_text_with_origin(text, origin)
+        }
+
         fn write_image_png(&self, png_bytes: &[u8]) -> ClipboardResult<()> {
             NativeWin32ClipboardDriver.write_image_png(png_bytes)
+        }
+
+        fn write_image_png_with_origin(
+            &self,
+            png_bytes: &[u8],
+            origin: ClipboardWriteOrigin,
+        ) -> ClipboardResult<()> {
+            NativeWin32ClipboardDriver.write_image_png_with_origin(png_bytes, origin)
+        }
+
+        fn has_concealed_marker(&self) -> ClipboardResult<bool> {
+            has_windows_concealed_marker_with(&NativeWin32ClipboardDriver)
+        }
+
+        fn supports_os_change_events(&self) -> bool {
+            true
         }
     }
 }
@@ -1568,6 +1887,14 @@ impl ClipboardBackend for MemoryClipboardBackend {
     }
 
     fn write_text(&self, text: &str) -> ClipboardResult<()> {
+        self.write_text_with_origin(text, ClipboardWriteOrigin::Local)
+    }
+
+    fn write_text_with_origin(
+        &self,
+        text: &str,
+        origin: ClipboardWriteOrigin,
+    ) -> ClipboardResult<()> {
         let mut guard = self
             .state
             .lock()
@@ -1575,9 +1902,14 @@ impl ClipboardBackend for MemoryClipboardBackend {
         guard.token += 1;
         let token = guard.token;
         guard.written_texts.push(text.to_string());
+        let mut markers = vec!["public.utf8-plain-text".to_string()];
+        if origin == ClipboardWriteOrigin::RemoteSync {
+            markers.push(MACOS_REMOTE_SYNC_MARKER.to_string());
+            markers.push("org.nspasteboard.AutoGeneratedType".to_string());
+        }
         guard.snapshot = Some(ClipboardSnapshot {
             change_token: token,
-            markers: vec!["public.utf8-plain-text".to_string()],
+            markers,
             source_app: Some("Palex".to_string()),
             source_bundle_id: Some("com.palex.desktop".to_string()),
             source_trust: ClipboardSourceTrust::Verified,
@@ -1587,6 +1919,14 @@ impl ClipboardBackend for MemoryClipboardBackend {
     }
 
     fn write_image_png(&self, png_bytes: &[u8]) -> ClipboardResult<()> {
+        self.write_image_png_with_origin(png_bytes, ClipboardWriteOrigin::Local)
+    }
+
+    fn write_image_png_with_origin(
+        &self,
+        png_bytes: &[u8],
+        origin: ClipboardWriteOrigin,
+    ) -> ClipboardResult<()> {
         let mut guard = self
             .state
             .lock()
@@ -1594,9 +1934,14 @@ impl ClipboardBackend for MemoryClipboardBackend {
         guard.token += 1;
         let token = guard.token;
         guard.written_images.push(png_bytes.to_vec());
+        let mut markers = vec!["public.png".to_string()];
+        if origin == ClipboardWriteOrigin::RemoteSync {
+            markers.push(MACOS_REMOTE_SYNC_MARKER.to_string());
+            markers.push("org.nspasteboard.AutoGeneratedType".to_string());
+        }
         guard.snapshot = Some(ClipboardSnapshot {
             change_token: token,
-            markers: vec!["public.png".to_string()],
+            markers,
             source_app: Some("Palex".to_string()),
             source_bundle_id: Some("com.palex.desktop".to_string()),
             source_trust: ClipboardSourceTrust::Verified,
@@ -1606,6 +1951,23 @@ impl ClipboardBackend for MemoryClipboardBackend {
             }),
         });
         Ok(())
+    }
+
+    fn has_concealed_marker(&self) -> ClipboardResult<bool> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        let Some(ref snapshot) = guard.snapshot else {
+            return Ok(false);
+        };
+        if snapshot.markers.iter().any(|m| is_remote_sync_marker(m)) {
+            return Ok(false);
+        }
+        Ok(snapshot
+            .markers
+            .iter()
+            .any(|m| is_concealed_shield_marker(m)))
     }
 }
 
@@ -1979,5 +2341,122 @@ mod tests {
             policy.inspect(&[], vault_stem.as_deref(), vault_exe.as_deref()),
             PrivacyDecision::BlockedDeniedApp(_)
         ));
+    }
+
+    #[test]
+    fn win32_remote_sync_marker_short_circuits_read_and_does_not_trip_privacy_shield() {
+        struct SyntheticWin32Driver {
+            seq: u64,
+            has_remote_origin: bool,
+            has_exclude_monitor: bool,
+            can_upload_cloud_zero: bool,
+            text_reads: std::sync::atomic::AtomicUsize,
+        }
+
+        impl Win32ClipboardDriver for SyntheticWin32Driver {
+            type Lock<'a>
+                = ()
+            where
+                Self: 'a;
+
+            fn sequence_number(&self) -> u64 {
+                self.seq
+            }
+
+            fn acquire_lock(&self) -> ClipboardResult<Self::Lock<'_>> {
+                Ok(())
+            }
+
+            fn clipboard_owner(&self, _lock: &Self::Lock<'_>) -> usize {
+                0x1000
+            }
+
+            fn process_image_path_for_window(&self, _hwnd: usize) -> Option<String> {
+                Some(r"C:\Program Files\Palex\palex.exe".to_string())
+            }
+
+            fn is_format_available(
+                &self,
+                _lock: &Self::Lock<'_>,
+                format: Win32ClipboardFormat,
+            ) -> bool {
+                match format {
+                    Win32ClipboardFormat::RemoteSyncOrigin => self.has_remote_origin,
+                    Win32ClipboardFormat::ExcludeMonitor => self.has_exclude_monitor,
+                    Win32ClipboardFormat::CanUploadCloud => self.can_upload_cloud_zero,
+                    Win32ClipboardFormat::UnicodeText => true,
+                    _ => false,
+                }
+            }
+
+            fn read_format_bytes(
+                &self,
+                _lock: &Self::Lock<'_>,
+                format: Win32ClipboardFormat,
+                _max_bytes: usize,
+            ) -> ClipboardResult<Option<Vec<u8>>> {
+                match format {
+                    Win32ClipboardFormat::CanUploadCloud if self.can_upload_cloud_zero => {
+                        Ok(Some(0u32.to_le_bytes().to_vec()))
+                    }
+                    Win32ClipboardFormat::UnicodeText => {
+                        self.text_reads
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let utf16 = encode_utf16_nul_terminated("payload");
+                        let bytes = utf16.into_iter().flat_map(u16::to_le_bytes).collect();
+                        Ok(Some(bytes))
+                    }
+                    _ => Ok(None),
+                }
+            }
+
+            fn write_text(&self, _text: &str) -> ClipboardResult<()> {
+                Ok(())
+            }
+
+            fn write_image_png(&self, _png_bytes: &[u8]) -> ClipboardResult<()> {
+                Ok(())
+            }
+        }
+
+        // Case 1: Palex remote write sets RemoteSyncOrigin + CanUploadToCloudClipboard=0.
+        // Snapshot must short-circuit with zero payload reads AND shield must return false.
+        let remote_driver = SyntheticWin32Driver {
+            seq: 7,
+            has_remote_origin: true,
+            has_exclude_monitor: false,
+            can_upload_cloud_zero: true,
+            text_reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let snap = read_windows_snapshot_with(&remote_driver)
+            .expect("read remote snap")
+            .expect("some snapshot");
+        assert!(snap.payload.is_none());
+        assert!(snap.markers.iter().any(|m| m == WINDOWS_REMOTE_SYNC_FORMAT));
+        assert_eq!(
+            remote_driver
+                .text_reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "remote-sync marker must short-circuit before reading CF_UNICODETEXT"
+        );
+        assert!(
+            !has_windows_concealed_marker_with(&remote_driver).expect("shield check"),
+            "Palex remote-sync write must NOT trigger privacy shield against next remote write"
+        );
+
+        // Case 2: External password manager sets ExcludeMonitor (without RemoteSyncOrigin).
+        // Privacy shield MUST return true.
+        let concealed_driver = SyntheticWin32Driver {
+            seq: 8,
+            has_remote_origin: false,
+            has_exclude_monitor: true,
+            can_upload_cloud_zero: false,
+            text_reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        assert!(
+            has_windows_concealed_marker_with(&concealed_driver).expect("concealed check"),
+            "ExcludeMonitor without RemoteSyncOrigin must activate privacy shield"
+        );
     }
 }

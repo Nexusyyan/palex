@@ -19,15 +19,16 @@ pub use os_clipboard::StubClipboardBackend;
 #[cfg(target_os = "windows")]
 pub use os_clipboard::WindowsClipboardBackend;
 pub use os_clipboard::{
-    ClipboardBackend, ClipboardPayload, ClipboardSnapshot, MAX_DIB_EDGE_PX, MAX_RAW_DIB_BYTES,
-    MAX_WIN32_TEXT_BYTES, MemoryClipboardBackend, Win32ClipboardDriver, Win32ClipboardFormat,
-    Win32DriverBackend, current_platform, decode_utf16_nul_terminated, default_backend,
-    dib_bytes_to_png, encode_utf16_nul_terminated, extract_exe_names, parse_win32_dword_flag,
-    png_bytes_to_dib, read_windows_snapshot_with,
+    ClipboardBackend, ClipboardPayload, ClipboardSnapshot, ClipboardWriteOrigin, MAX_DIB_EDGE_PX,
+    MAX_RAW_DIB_BYTES, MAX_WIN32_TEXT_BYTES, MemoryClipboardBackend, Win32ClipboardDriver,
+    Win32ClipboardFormat, Win32DriverBackend, current_platform, decode_utf16_nul_terminated,
+    default_backend, dib_bytes_to_png, encode_utf16_nul_terminated, extract_exe_names,
+    has_windows_concealed_marker_with, parse_win32_dword_flag, png_bytes_to_dib,
+    read_windows_snapshot_with,
 };
 pub use privacy::{
     ClipboardSourceTrust, DEFAULT_DENYLIST_APPS, PrivacyDecision, PrivacyPolicy,
-    is_concealed_marker,
+    is_concealed_marker, is_concealed_shield_marker, is_remote_sync_marker,
 };
 pub use store::{
     ClipListOrder, ClipListQuery, ClipboardStore, DEFAULT_PREVIEW_MAX_CHARS, DeleteOutcome,
@@ -35,7 +36,8 @@ pub use store::{
 };
 pub use watcher::{
     CaptureOutcome, ClipboardConfig, ClipboardService, ClipboardWatcher, DEFAULT_ECHO_WINDOW_MS,
-    DEFAULT_MAX_UNPINNED_ITEMS, DEFAULT_POLL_INTERVAL, DEFAULT_RETENTION_DAYS,
-    MAX_MERGED_TEXT_BYTES, MergeClipIssue, MergeClipIssueKind, MergedClipEntrySummary,
-    MergedTextCopyOutcome, MergedTextPlan, is_text_entry_complete_fast, now_epoch_ms,
+    DEFAULT_MAX_UNPINNED_ITEMS, DEFAULT_POLL_INTERVAL, DEFAULT_PRIVACY_SHIELD_WINDOW_MS,
+    DEFAULT_RETENTION_DAYS, MAX_MERGED_TEXT_BYTES, MergeClipIssue, MergeClipIssueKind,
+    MergedClipEntrySummary, MergedTextCopyOutcome, MergedTextPlan, RemoteReplaceOutcome,
+    is_text_entry_complete_fast, now_epoch_ms,
 };

@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::blob_store::{BlobStore, DEFAULT_THUMB_LRU_MAX_BYTES, GcReport, sha256_hex};
 use crate::error::{ClipboardError, ClipboardResult};
-use crate::os_clipboard::{ClipboardBackend, ClipboardPayload, current_platform, default_backend};
-use crate::privacy::PrivacyPolicy;
+use crate::os_clipboard::{
+    ClipboardBackend, ClipboardPayload, ClipboardWriteOrigin, current_platform, default_backend,
+};
+use crate::privacy::{PrivacyPolicy, is_remote_sync_marker};
 use crate::store::{
     ClipListQuery, ClipboardStore, DEFAULT_PREVIEW_MAX_CHARS, NewClipItem, PruneOutcome,
     StoredClipItem, build_preview_text, truncate_utf8_bytes,
@@ -22,7 +24,11 @@ use crate::store::{
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(750);
 
 /// Default loop-suppression window (milliseconds) for [`EchoGuard`].
-pub const DEFAULT_ECHO_WINDOW_MS: i64 = 2_000;
+pub const DEFAULT_ECHO_WINDOW_MS: i64 = 5_000;
+
+/// Duration (milliseconds) that a local privacy-denied clipboard token stays shielded from
+/// automated remote replacement while the OS clipboard change token remains unchanged.
+pub const DEFAULT_PRIVACY_SHIELD_WINDOW_MS: i64 = 30_000;
 
 /// Default maximum unpinned history entries retained locally.
 pub const DEFAULT_MAX_UNPINNED_ITEMS: usize = 500;
@@ -160,6 +166,19 @@ pub enum CaptureOutcome {
     Captured(Box<StoredClipItem>),
 }
 
+/// Outcome returned when attempting to seamlessly replace the local OS clipboard with remote content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteReplaceOutcome {
+    /// Local OS clipboard was updated with remote content and armed against echo loops.
+    Replaced { sha256: String },
+    /// Local OS clipboard currently holds a concealed or privacy-protected entry; left untouched.
+    SkippedPrivacyShield,
+    /// Local OS clipboard changed while the remote payload was being materialized; yielded to local copy.
+    SkippedStaleLocalChange,
+    /// Remote payload was empty or lacked a materialized local blob.
+    SkippedEmpty,
+}
+
 #[derive(Debug, Clone)]
 struct RuntimeSettings {
     device_id: String,
@@ -176,8 +195,11 @@ pub struct ClipboardService {
     blob_store: BlobStore,
     backend: Arc<dyn ClipboardBackend>,
     privacy: RwLock<PrivacyPolicy>,
+    clipboard_io_lock: Mutex<()>,
     echo_guard: Mutex<EchoGuard>,
     last_change_token: Mutex<Option<u64>>,
+    last_self_write: Mutex<Option<(u64, String)>>,
+    last_protected_token: Mutex<Option<(u64, i64)>>,
     settings: RwLock<RuntimeSettings>,
 }
 
@@ -199,8 +221,11 @@ impl ClipboardService {
             blob_store,
             backend,
             privacy: RwLock::new(config.privacy),
+            clipboard_io_lock: Mutex::new(()),
             echo_guard: Mutex::new(EchoGuard::default()),
             last_change_token: Mutex::new(None),
+            last_self_write: Mutex::new(None),
+            last_protected_token: Mutex::new(None),
             settings: RwLock::new(RuntimeSettings {
                 device_id: config.device_id,
                 platform: config.platform,
@@ -217,8 +242,37 @@ impl ClipboardService {
         Self::new(config, default_backend())
     }
 
+    /// Returns the current O(1) OS clipboard change token.
+    pub fn current_change_token(&self) -> ClipboardResult<u64> {
+        self.backend.change_token()
+    }
+
+    /// Returns true when the active OS backend supports native event-driven change notifications.
+    pub fn supports_os_change_events(&self) -> bool {
+        self.backend.supports_os_change_events()
+    }
+
+    /// Returns true when the OS clipboard currently holds concealed or privacy-protected content.
+    pub fn is_clipboard_privacy_shielded(&self) -> ClipboardResult<bool> {
+        self.is_clipboard_privacy_shielded_at(now_epoch_ms())
+    }
+
+    /// Deterministic-clock variant of [`Self::is_clipboard_privacy_shielded`].
+    pub fn is_clipboard_privacy_shielded_at(&self, now_ms: i64) -> ClipboardResult<bool> {
+        let _io_guard = self
+            .clipboard_io_lock
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        let token = self.backend.change_token()?;
+        self.is_privacy_shield_active_locked(token, now_ms)
+    }
+
     /// Seeds the tracked OS change token so pre-existing clipboard contents are not captured on first poll.
     pub fn seed_change_token(&self) -> ClipboardResult<u64> {
+        let _io_guard = self
+            .clipboard_io_lock
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
         let token = self.backend.change_token()?;
         let mut last = self
             .last_change_token
@@ -235,6 +289,10 @@ impl ClipboardService {
 
     /// Polls the OS clipboard once using an explicit millisecond timestamp (for deterministic tests).
     pub fn poll_once_at(&self, now_ms: i64) -> ClipboardResult<CaptureOutcome> {
+        let _io_guard = self
+            .clipboard_io_lock
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
         let token = self.backend.change_token()?;
         {
             let mut last = self
@@ -244,6 +302,21 @@ impl ClipboardService {
             if *last == Some(token) {
                 return Ok(CaptureOutcome::Unchanged);
             }
+
+            // Layer 1 loop suppression: O(1) self-write change token match with zero OS payload read.
+            let mut self_write = self
+                .last_self_write
+                .lock()
+                .map_err(|_| ClipboardError::LockPoisoned)?;
+            if let Some((written_token, sha256)) = self_write.as_ref()
+                && *written_token == token
+            {
+                let sha = sha256.clone();
+                *self_write = None;
+                *last = Some(token);
+                return Ok(CaptureOutcome::SuppressedEcho { sha256: sha });
+            }
+
             *last = Some(token);
         }
 
@@ -256,6 +329,29 @@ impl ClipboardService {
                 .lock()
                 .map_err(|_| ClipboardError::LockPoisoned)?;
             *last = Some(snapshot.change_token);
+
+            let mut self_write = self
+                .last_self_write
+                .lock()
+                .map_err(|_| ClipboardError::LockPoisoned)?;
+            if let Some((written_token, sha256)) = self_write.as_ref()
+                && *written_token == snapshot.change_token
+            {
+                let sha = sha256.clone();
+                *self_write = None;
+                return Ok(CaptureOutcome::SuppressedEcho { sha256: sha });
+            }
+        }
+
+        // Layer 2 loop suppression: OS remote-sync origin marker short-circuits before privacy or payload checks.
+        if snapshot
+            .markers
+            .iter()
+            .any(|marker| is_remote_sync_marker(marker))
+        {
+            return Ok(CaptureOutcome::SuppressedEcho {
+                sha256: String::new(),
+            });
         }
 
         let decision = {
@@ -271,7 +367,25 @@ impl ClipboardService {
             )
         };
         if let Some(reason) = decision.reason() {
+            let mut protected = self
+                .last_protected_token
+                .lock()
+                .map_err(|_| ClipboardError::LockPoisoned)?;
+            *protected = Some((snapshot.change_token, now_ms));
             return Ok(CaptureOutcome::IgnoredPrivacy { reason });
+        }
+
+        {
+            let mut protected = self
+                .last_protected_token
+                .lock()
+                .map_err(|_| ClipboardError::LockPoisoned)?;
+            if protected
+                .as_ref()
+                .is_some_and(|(prot_token, _)| *prot_token != snapshot.change_token)
+            {
+                *protected = None;
+            }
         }
 
         let Some(payload) = snapshot.payload else {
@@ -418,18 +532,16 @@ impl ClipboardService {
                 .ok_or_else(|| ClipboardError::NotFound(id.to_string()))?
         };
 
-        let echo_window_ms = self
-            .settings
-            .read()
-            .map_err(|_| ClipboardError::LockPoisoned)?
-            .echo_window_ms;
-
         match item.kind {
             ClipKind::Text => {
                 let text = self.read_full_text(&item)?;
-                let write_sha = sha256_hex(text.as_bytes());
-                self.record_echo_suppression(&write_sha, now_ms, echo_window_ms)?;
-                self.backend.write_text(&text)?;
+                self.write_text_serialized(
+                    &text,
+                    true,
+                    ClipboardWriteOrigin::Local,
+                    Some(&item.sha256),
+                    now_ms,
+                )?;
             }
             ClipKind::Image => {
                 let blob_path_str = item.blob_path.as_deref().ok_or_else(|| {
@@ -439,16 +551,24 @@ impl ClipboardService {
                     ))
                 })?;
                 let png_bytes = self.blob_store.read_blob_as_png(Path::new(blob_path_str))?;
-                let png_sha = sha256_hex(&png_bytes);
-                self.record_echo_suppression(&png_sha, now_ms, echo_window_ms)?;
-                self.backend.write_image_png(&png_bytes)?;
+                self.write_image_serialized(
+                    &png_bytes,
+                    true,
+                    ClipboardWriteOrigin::Local,
+                    Some(&item.sha256),
+                    now_ms,
+                )?;
             }
             ClipKind::FileRef => {
                 if item.blob_path.is_some() || item.inline_text.is_some() {
                     let text = self.read_full_text(&item)?;
-                    let write_sha = sha256_hex(text.as_bytes());
-                    self.record_echo_suppression(&write_sha, now_ms, echo_window_ms)?;
-                    self.backend.write_text(&text)?;
+                    self.write_text_serialized(
+                        &text,
+                        true,
+                        ClipboardWriteOrigin::Local,
+                        Some(&item.sha256),
+                        now_ms,
+                    )?;
                 } else {
                     return Err(ClipboardError::UnsupportedItem(
                         "file_ref item has no inline path text".to_string(),
@@ -804,16 +924,305 @@ impl ClipboardService {
         suppress_echo: bool,
         now_ms: i64,
     ) -> ClipboardResult<()> {
-        if suppress_echo {
-            let echo_window_ms = self
-                .settings
-                .read()
-                .map_err(|_| ClipboardError::LockPoisoned)?
-                .echo_window_ms;
-            let sha = sha256_hex(text.as_bytes());
-            self.record_echo_suppression(&sha, now_ms, echo_window_ms)?;
+        let _ = self.write_text_serialized(
+            text,
+            suppress_echo,
+            ClipboardWriteOrigin::Local,
+            None,
+            now_ms,
+        )?;
+        Ok(())
+    }
+
+    /// Seamlessly replaces the OS clipboard with remote UTF-8 plain text while enforcing the
+    /// concealed/password privacy shield, optional stale-token guard, OS remote-sync markers,
+    /// self-write change token tracking, and multi-slot [`EchoGuard`].
+    pub fn apply_remote_text_to_clipboard(
+        &self,
+        text: &str,
+        expected_token: Option<u64>,
+    ) -> ClipboardResult<RemoteReplaceOutcome> {
+        self.apply_remote_text_to_clipboard_at(text, expected_token, now_epoch_ms())
+    }
+
+    /// Deterministic-clock variant of [`Self::apply_remote_text_to_clipboard`].
+    pub fn apply_remote_text_to_clipboard_at(
+        &self,
+        text: &str,
+        expected_token: Option<u64>,
+        now_ms: i64,
+    ) -> ClipboardResult<RemoteReplaceOutcome> {
+        if text.is_empty() {
+            return Ok(RemoteReplaceOutcome::SkippedEmpty);
         }
-        self.backend.write_text(text)
+        let echo_window_ms = self
+            .settings
+            .read()
+            .map_err(|_| ClipboardError::LockPoisoned)?
+            .echo_window_ms;
+
+        let _io_guard = self
+            .clipboard_io_lock
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        let current_token = self.backend.change_token()?;
+        if expected_token.is_some_and(|exp| exp != current_token) {
+            return Ok(RemoteReplaceOutcome::SkippedStaleLocalChange);
+        }
+        if self.is_privacy_shield_active_locked(current_token, now_ms)? {
+            return Ok(RemoteReplaceOutcome::SkippedPrivacyShield);
+        }
+
+        let write_sha = sha256_hex(text.as_bytes());
+        self.record_echo_suppression(&write_sha, now_ms, echo_window_ms)?;
+        self.backend
+            .write_text_with_origin(text, ClipboardWriteOrigin::RemoteSync)?;
+        self.record_self_write_token_locked(&write_sha)?;
+        Ok(RemoteReplaceOutcome::Replaced { sha256: write_sha })
+    }
+
+    /// Seamlessly replaces the OS clipboard with a locally materialized remote image while
+    /// enforcing the privacy shield, stale-token guard, and three-layer echo suppression.
+    pub fn apply_remote_image_to_clipboard(
+        &self,
+        id: &str,
+        expected_token: Option<u64>,
+    ) -> ClipboardResult<RemoteReplaceOutcome> {
+        self.apply_remote_image_to_clipboard_at(id, expected_token, now_epoch_ms())
+    }
+
+    /// Deterministic-clock variant of [`Self::apply_remote_image_to_clipboard`].
+    pub fn apply_remote_image_to_clipboard_at(
+        &self,
+        id: &str,
+        expected_token: Option<u64>,
+        now_ms: i64,
+    ) -> ClipboardResult<RemoteReplaceOutcome> {
+        let item = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ClipboardError::LockPoisoned)?;
+            store
+                .get_by_id(id)?
+                .ok_or_else(|| ClipboardError::NotFound(id.to_string()))?
+        };
+        if item.kind != ClipKind::Image {
+            return Ok(RemoteReplaceOutcome::SkippedEmpty);
+        }
+        let Some(blob_path_str) = item.blob_path.as_deref() else {
+            return Ok(RemoteReplaceOutcome::SkippedEmpty);
+        };
+        // Decode/transcode image blob outside clipboard_io_lock so local polling stays responsive.
+        let png_bytes = self.blob_store.read_blob_as_png(Path::new(blob_path_str))?;
+        if png_bytes.is_empty() {
+            return Ok(RemoteReplaceOutcome::SkippedEmpty);
+        }
+
+        let echo_window_ms = self
+            .settings
+            .read()
+            .map_err(|_| ClipboardError::LockPoisoned)?
+            .echo_window_ms;
+
+        let _io_guard = self
+            .clipboard_io_lock
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        let current_token = self.backend.change_token()?;
+        if expected_token.is_some_and(|exp| exp != current_token) {
+            return Ok(RemoteReplaceOutcome::SkippedStaleLocalChange);
+        }
+        if self.is_privacy_shield_active_locked(current_token, now_ms)? {
+            return Ok(RemoteReplaceOutcome::SkippedPrivacyShield);
+        }
+
+        let png_sha = sha256_hex(&png_bytes);
+        self.record_echo_suppression(&item.sha256, now_ms, echo_window_ms)?;
+        if png_sha != item.sha256 {
+            self.record_echo_suppression(&png_sha, now_ms, echo_window_ms)?;
+        }
+        self.backend
+            .write_image_png_with_origin(&png_bytes, ClipboardWriteOrigin::RemoteSync)?;
+        self.record_self_write_token_locked(&png_sha)?;
+        Ok(RemoteReplaceOutcome::Replaced { sha256: png_sha })
+    }
+
+    /// Persists lazily fetched full UTF-8 text bytes (`> 64 KiB`) in [`BlobStore`] after
+    /// verifying UTF-8 validity, byte length, and SHA-256 digest against entry `id`.
+    pub fn attach_remote_text_bytes(
+        &self,
+        id: &str,
+        bytes: &[u8],
+    ) -> ClipboardResult<StoredClipItem> {
+        let existing = self
+            .get_item(id)?
+            .ok_or_else(|| ClipboardError::NotFound(id.to_string()))?;
+        let text = std::str::from_utf8(bytes).map_err(|err| {
+            ClipboardError::Backend(format!("remote text blob is not valid UTF-8: {err}"))
+        })?;
+        let actual_sha = sha256_hex(bytes);
+        if bytes.len() as u64 != existing.byte_size || actual_sha != existing.sha256 {
+            return Err(ClipboardError::IncompleteText {
+                id: id.to_string(),
+                reason: format!(
+                    "remote text blob integrity mismatch (expected {} bytes / {}, got {} bytes / {})",
+                    existing.byte_size,
+                    existing.sha256,
+                    bytes.len(),
+                    actual_sha
+                ),
+            });
+        }
+
+        let blob_path = self.blob_store.store_text_bytes(text)?;
+        let blob_path_str = blob_path.to_string_lossy().into_owned();
+        let attached = {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| ClipboardError::LockPoisoned)?;
+            store.attach_blob(id, &blob_path_str, None, None)?
+        };
+        match attached {
+            Some(item) => Ok(item),
+            None => {
+                let is_referenced = {
+                    let store = self
+                        .store
+                        .lock()
+                        .map_err(|_| ClipboardError::LockPoisoned)?;
+                    store.is_blob_path_referenced(&blob_path_str)?
+                };
+                if !is_referenced {
+                    let _ = self.blob_store.delete_blob_and_thumb(&blob_path);
+                }
+                Err(ClipboardError::NotFound(id.to_string()))
+            }
+        }
+    }
+
+    fn write_text_serialized(
+        &self,
+        text: &str,
+        suppress_echo: bool,
+        origin: ClipboardWriteOrigin,
+        extra_echo_sha: Option<&str>,
+        now_ms: i64,
+    ) -> ClipboardResult<String> {
+        let echo_window_ms = self
+            .settings
+            .read()
+            .map_err(|_| ClipboardError::LockPoisoned)?
+            .echo_window_ms;
+        let _io_guard = self
+            .clipboard_io_lock
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        let write_sha = sha256_hex(text.as_bytes());
+        if suppress_echo {
+            if let Some(extra) = extra_echo_sha
+                && extra != write_sha
+            {
+                self.record_echo_suppression(extra, now_ms, echo_window_ms)?;
+            }
+            self.record_echo_suppression(&write_sha, now_ms, echo_window_ms)?;
+        }
+        self.backend.write_text_with_origin(text, origin)?;
+        if suppress_echo {
+            self.record_self_write_token_locked(&write_sha)?;
+        } else {
+            self.clear_self_write_and_shield_locked()?;
+        }
+        Ok(write_sha)
+    }
+
+    fn write_image_serialized(
+        &self,
+        png_bytes: &[u8],
+        suppress_echo: bool,
+        origin: ClipboardWriteOrigin,
+        extra_echo_sha: Option<&str>,
+        now_ms: i64,
+    ) -> ClipboardResult<String> {
+        let echo_window_ms = self
+            .settings
+            .read()
+            .map_err(|_| ClipboardError::LockPoisoned)?
+            .echo_window_ms;
+        let _io_guard = self
+            .clipboard_io_lock
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        let png_sha = sha256_hex(png_bytes);
+        if suppress_echo {
+            if let Some(extra) = extra_echo_sha
+                && extra != png_sha
+            {
+                self.record_echo_suppression(extra, now_ms, echo_window_ms)?;
+            }
+            self.record_echo_suppression(&png_sha, now_ms, echo_window_ms)?;
+        }
+        self.backend.write_image_png_with_origin(png_bytes, origin)?;
+        if suppress_echo {
+            self.record_self_write_token_locked(&png_sha)?;
+        } else {
+            self.clear_self_write_and_shield_locked()?;
+        }
+        Ok(png_sha)
+    }
+
+    fn record_self_write_token_locked(&self, sha256: &str) -> ClipboardResult<()> {
+        if let Ok(after_token) = self.backend.change_token() {
+            let mut self_write = self
+                .last_self_write
+                .lock()
+                .map_err(|_| ClipboardError::LockPoisoned)?;
+            *self_write = Some((after_token, sha256.to_string()));
+        }
+        let mut protected = self
+            .last_protected_token
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        *protected = None;
+        Ok(())
+    }
+
+    fn clear_self_write_and_shield_locked(&self) -> ClipboardResult<()> {
+        let mut self_write = self
+            .last_self_write
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        *self_write = None;
+        let mut protected = self
+            .last_protected_token
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        *protected = None;
+        Ok(())
+    }
+
+    fn is_privacy_shield_active_locked(
+        &self,
+        current_token: u64,
+        now_ms: i64,
+    ) -> ClipboardResult<bool> {
+        if self.backend.has_concealed_marker()? {
+            return Ok(true);
+        }
+        let mut protected = self
+            .last_protected_token
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        if let Some((prot_token, observed_ms)) = *protected {
+            if prot_token == current_token
+                && now_ms.saturating_sub(observed_ms) <= DEFAULT_PRIVACY_SHIELD_WINDOW_MS
+            {
+                return Ok(true);
+            }
+            *protected = None;
+        }
+        Ok(false)
     }
 
     /// Registers a remote sync write in [`EchoGuard`] for Phase 2 sync integration.
@@ -1163,16 +1572,26 @@ impl ClipboardService {
 }
 
 /// Low-power cooperative background watcher invoking a callback whenever an item is captured.
+///
+/// On Windows with [`crate::WindowsClipboardBackend`], uses native `AddClipboardFormatListener`
+/// (`WM_CLIPBOARDUPDATE`) on a dedicated hidden message-only window (`HWND_MESSAGE`) for
+/// 0 idle wakeups/sec and sub-10ms capture latency, falling back cleanly to cooperative polling
+/// if listener creation is unavailable. On macOS and mock backends, polls `change_token()` at
+/// [`DEFAULT_POLL_INTERVAL`] (750ms => `< 1.5` idle wakeups/sec).
 pub struct ClipboardWatcher {
     shutdown: Arc<AtomicBool>,
     wake_pair: Arc<(Mutex<bool>, Condvar)>,
+    #[cfg(target_os = "windows")]
+    win32_hwnd: Arc<std::sync::atomic::AtomicUsize>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ClipboardWatcher {
-    /// Starts the background polling loop with the given `poll_interval` and `on_captured` hook.
+    /// Starts the background clipboard watcher with `poll_interval` and `on_captured` hook.
     ///
-    /// Use [`DEFAULT_POLL_INTERVAL`] (750ms) in production to stay below 1.5 idle wakeups/sec.
+    /// Use [`DEFAULT_POLL_INTERVAL`] (750ms) in production to stay below 1.5 idle wakeups/sec
+    /// on polling platforms; Windows native backends automatically switch to event-driven
+    /// `WM_CLIPBOARDUPDATE` notifications.
     pub fn start<F>(
         service: Arc<ClipboardService>,
         poll_interval: Duration,
@@ -1189,32 +1608,40 @@ impl ClipboardWatcher {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
+        #[cfg(target_os = "windows")]
+        let win32_hwnd = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_wake = Arc::clone(&wake_pair);
+        #[cfg(target_os = "windows")]
+        let thread_hwnd = Arc::clone(&win32_hwnd);
 
         let handle = thread::Builder::new()
             .name("palex-clipboard-watcher".to_string())
             .spawn(move || {
-                while !thread_shutdown.load(Ordering::Acquire) {
-                    if let Ok(CaptureOutcome::Captured(item)) = service.poll_once() {
-                        on_captured(*item);
+                #[cfg(target_os = "windows")]
+                {
+                    if service.supports_os_change_events() {
+                        let handled = win32_listener::run_event_loop(
+                            Arc::clone(&service),
+                            &on_captured,
+                            Arc::clone(&thread_shutdown),
+                            Arc::clone(&thread_hwnd),
+                        );
+                        if handled || thread_shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
                     }
-
-                    let (lock, cvar) = &*thread_wake;
-                    let Ok(guard) = lock.lock() else {
-                        break;
-                    };
-                    if *guard || thread_shutdown.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let _ = cvar.wait_timeout(guard, interval);
                 }
+
+                run_polling_loop(&service, &on_captured, &thread_shutdown, &thread_wake, interval);
             })?;
 
         Ok(Self {
             shutdown,
             wake_pair,
+            #[cfg(target_os = "windows")]
+            win32_hwnd,
             handle: Some(handle),
         })
     }
@@ -1231,6 +1658,10 @@ impl ClipboardWatcher {
 
     fn stop_inner(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        #[cfg(target_os = "windows")]
+        {
+            win32_listener::signal_shutdown(&self.win32_hwnd);
+        }
         let (lock, cvar) = &*self.wake_pair;
         if let Ok(mut stopped) = lock.lock() {
             *stopped = true;
@@ -1238,6 +1669,280 @@ impl ClipboardWatcher {
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
+        }
+    }
+}
+
+fn run_polling_loop<F>(
+    service: &ClipboardService,
+    on_captured: &F,
+    shutdown: &AtomicBool,
+    wake_pair: &(Mutex<bool>, Condvar),
+    interval: Duration,
+) where
+    F: Fn(StoredClipItem),
+{
+    while !shutdown.load(Ordering::Acquire) {
+        if let Ok(CaptureOutcome::Captured(item)) = service.poll_once() {
+            on_captured(*item);
+        }
+
+        let (lock, cvar) = wake_pair;
+        let Ok(guard) = lock.lock() else {
+            break;
+        };
+        if *guard || shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let _ = cvar.wait_timeout(guard, interval);
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win32_listener {
+    use std::cell::RefCell;
+    use std::ptr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    use windows_sys::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::DataExchange::{
+        AddClipboardFormatListener, RemoveClipboardFormatListener,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        HWND_MESSAGE, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
+        TranslateMessage, UnregisterClassW, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_TIMER,
+        WNDCLASSEXW,
+    };
+
+    use crate::os_clipboard::encode_utf16_nul_terminated;
+    use crate::store::StoredClipItem;
+    use crate::watcher::{CaptureOutcome, ClipboardService};
+
+    const RETRY_TIMER_ID: usize = 1;
+    const RETRY_DELAY_MS: u32 = 60;
+    static NEXT_CLASS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct ListenerContext {
+        service: Arc<ClipboardService>,
+        on_captured: Box<dyn Fn(StoredClipItem)>,
+        shutdown: Arc<AtomicBool>,
+    }
+
+    thread_local! {
+        static ACTIVE_CTX: RefCell<Option<ListenerContext>> = const { RefCell::new(None) };
+    }
+
+    struct CtxGuard;
+    impl Drop for CtxGuard {
+        fn drop(&mut self) {
+            ACTIVE_CTX.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+
+    pub fn signal_shutdown(hwnd_slot: &AtomicUsize) {
+        let raw = hwnd_slot.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = raw as HWND;
+            // SAFETY: Posting WM_CLOSE to a live HWND_MESSAGE window is thread-safe and wakes
+            // the blocking GetMessageW loop immediately.
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+
+    /// Runs a zero-idle-wakeup Win32 `WM_CLIPBOARDUPDATE` message loop on the current thread.
+    ///
+    /// Returns `true` if the native listener ran cleanly until shutdown, or `false` if window
+    /// or listener initialization failed and the caller should fall back to timer polling.
+    pub fn run_event_loop<F>(
+        service: Arc<ClipboardService>,
+        on_captured: &F,
+        shutdown: Arc<AtomicBool>,
+        hwnd_slot: Arc<AtomicUsize>,
+    ) -> bool
+    where
+        F: Fn(StoredClipItem) + ?Sized,
+    {
+        if shutdown.load(Ordering::Acquire) {
+            return true;
+        }
+
+        // SAFETY: `GetModuleHandleW(null)` retrieves the current executable's HINSTANCE.
+        let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
+        let seq = NEXT_CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let class_name_str = format!("PalexClipboardListener_{}_{}", std::process::id(), seq);
+        let class_name = encode_utf16_nul_terminated(&class_name_str);
+        let title = encode_utf16_nul_terminated("PalexClipboardListener");
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: ptr::null_mut(),
+            hCursor: ptr::null_mut(),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: ptr::null_mut(),
+        };
+
+        // SAFETY: `wc` is fully initialized and `class_name` stays alive until UnregisterClassW.
+        let atom = unsafe { RegisterClassExW(&wc) };
+        if atom == 0 {
+            return false;
+        }
+
+        // SAFETY: Creates a hidden message-only window (`HWND_MESSAGE`) owned by this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                hinstance,
+                ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            unsafe {
+                let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
+            }
+            return false;
+        }
+
+        // SAFETY: `hwnd` is a valid message-only window created on this thread.
+        if unsafe { AddClipboardFormatListener(hwnd) } == FALSE {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+                let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
+            }
+            return false;
+        }
+
+        // SAFETY: `on_captured` outlives the message loop because `CtxGuard` clears `ACTIVE_CTX`
+        // before `run_event_loop` returns.
+        let callback_ptr: *const F = on_captured;
+        let boxed_cb: Box<dyn Fn(StoredClipItem)> = Box::new(move |item| {
+            // SAFETY: `callback_ptr` remains valid for the entire stack frame of `run_event_loop`.
+            unsafe { (&*callback_ptr)(item) }
+        });
+
+        ACTIVE_CTX.with(|cell| {
+            *cell.borrow_mut() = Some(ListenerContext {
+                service,
+                on_captured: boxed_cb,
+                shutdown: Arc::clone(&shutdown),
+            });
+        });
+        let _ctx_guard = CtxGuard;
+
+        hwnd_slot.store(hwnd as usize, Ordering::Release);
+        if shutdown.load(Ordering::Acquire) {
+            signal_shutdown(&hwnd_slot);
+        }
+
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: Standard Win32 blocking message pump; returns 0 on WM_QUIT, -1 on error.
+            let res = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
+            if res <= 0 {
+                break;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+
+        hwnd_slot.store(0, Ordering::Release);
+        // SAFETY: Unregisters the unique window class after the window has been destroyed.
+        unsafe {
+            let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
+        }
+        true
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_CLIPBOARDUPDATE => {
+                handle_clipboard_event(hwnd, true);
+                0
+            }
+            WM_TIMER if wparam == RETRY_TIMER_ID => {
+                // SAFETY: Cancels the one-shot retry timer so idle wakeups stay at 0/sec.
+                unsafe {
+                    let _ = KillTimer(hwnd, RETRY_TIMER_ID);
+                }
+                handle_clipboard_event(hwnd, false);
+                0
+            }
+            WM_CLOSE => {
+                // SAFETY: Destroys our message-only window, triggering WM_DESTROY -> PostQuitMessage.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                0
+            }
+            WM_DESTROY => {
+                // SAFETY: Unregisters clipboard notifications and terminates this thread's pump.
+                unsafe {
+                    let _ = KillTimer(hwnd, RETRY_TIMER_ID);
+                    let _ = RemoveClipboardFormatListener(hwnd);
+                    PostQuitMessage(0);
+                }
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn handle_clipboard_event(hwnd: HWND, allow_retry: bool) {
+        let mut schedule_retry = false;
+        ACTIVE_CTX.with(|cell| {
+            let borrow = cell.borrow();
+            let Some(ctx) = borrow.as_ref() else {
+                return;
+            };
+            if ctx.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            match ctx.service.poll_once() {
+                Ok(CaptureOutcome::Captured(item)) => {
+                    (ctx.on_captured)(*item);
+                }
+                Ok(_) => {}
+                Err(_) if allow_retry => {
+                    // Another app briefly held OpenClipboard during WM_CLIPBOARDUPDATE; retry once.
+                    schedule_retry = true;
+                }
+                Err(_) => {}
+            }
+        });
+        if schedule_retry {
+            // SAFETY: Arms a single one-shot timer on our message-only window.
+            unsafe {
+                let _ = SetTimer(hwnd, RETRY_TIMER_ID, RETRY_DELAY_MS, None);
+            }
         }
     }
 }
