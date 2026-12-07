@@ -705,4 +705,76 @@ describe("Palex Phase 1 UI", () => {
     await user.click(screen.getByRole("button", { name: "Download & Restart" }));
     expect(await screen.findByText("Restarting...")).toBeInTheDocument();
   });
+
+  it("configures seamless clipboard replacement mode, image size cap, reconnect catch-up, and paused resume CTA", async () => {
+    window.history.replaceState(null, "", "/?view=settings&section=sync");
+    mockBackend.reset({
+      settings: {
+        locale: "en",
+        theme: "light",
+        syncEnabled: true,
+        autoReplaceMode: "text_and_images",
+        autoReplaceMaxImageMb: 4,
+        autoReplaceCatchup: false,
+      },
+      syncStatus: {
+        mode: "relay",
+        state: "connected",
+        latestSeq: 20,
+        latencyMs: 6,
+        pendingCount: 0,
+        connectedPeers: 0,
+        listenPort: null,
+        peers: [],
+        message: null,
+        autoReplacePaused: true,
+      },
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByText("Seamless Clipboard Replacement")).toBeInTheDocument();
+    expect(screen.getByText("Paused in tray")).toBeInTheDocument();
+
+    // Resume directly from Settings when paused in tray.
+    await user.click(screen.getByRole("button", { name: "Resume" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Paused in tray")).not.toBeInTheDocument();
+    });
+
+    // Change image auto-replace limit from 4 MB to 10 MB.
+    await user.click(screen.getByRole("button", { name: "10 MB" }));
+    await waitFor(() => {
+      expect(mockBackend.getSettings().autoReplaceMaxImageMb).toBe(10);
+    });
+
+    // Toggle reconnect catch-up replace switch.
+    const catchupSwitch = screen.getByRole("switch", {
+      name: "Replace Latest Clip on Reconnect",
+    });
+    expect(catchupSwitch).toHaveAttribute("aria-checked", "false");
+    await user.click(catchupSwitch);
+    await waitFor(() => {
+      expect(catchupSwitch).toHaveAttribute("aria-checked", "true");
+      expect(mockBackend.getSettings().autoReplaceCatchup).toBe(true);
+    });
+
+    // Switching to Text Only hides the image size cap row but keeps reconnect catch-up.
+    await user.click(screen.getByRole("button", { name: "Text Only" }));
+    await waitFor(() => {
+      expect(mockBackend.getSettings().autoReplaceMode).toBe("text_only");
+      expect(mockBackend.getSettings().autoCopyRemoteText).toBe(true);
+    });
+    expect(screen.queryByText("Auto-Replace Image Size Limit")).not.toBeInTheDocument();
+    expect(screen.getByText("Replace Latest Clip on Reconnect")).toBeInTheDocument();
+
+    // Switching to History Only hides both dependent rows and sets legacy flag false.
+    await user.click(screen.getByRole("button", { name: "History Only" }));
+    await waitFor(() => {
+      expect(mockBackend.getSettings().autoReplaceMode).toBe("off");
+      expect(mockBackend.getSettings().autoCopyRemoteText).toBe(false);
+    });
+    expect(screen.queryByText("Replace Latest Clip on Reconnect")).not.toBeInTheDocument();
+  });
 });

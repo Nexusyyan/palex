@@ -252,6 +252,14 @@ html.palex-theme-switching *::after {
   font-size: 12.5px;
 }
 
+.palex-btn--xs {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--ui-radius-pill);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
 .palex-btn--primary {
   background-color: var(--ui-accent);
   color: var(--ui-on-accent);
@@ -2576,6 +2584,13 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   flex-wrap: wrap;
 }
 
+.palex-inline-status-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .palex-swatch-row {
   display: flex;
   flex-wrap: wrap;
@@ -2970,7 +2985,7 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
 }
 
 /* ----------------------------------------------------------------------------
-   Custom Warm Paper System Tray Popover (`?view=tray`, 312x444)
+   Custom Warm Paper System Tray Popover (`?view=tray`, 312x496)
    ---------------------------------------------------------------------------- */
 
 .palex-viewport--tray {
@@ -2993,7 +3008,7 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
 
 .palex-tray-shell {
   width: 312px;
-  height: 456px;
+  height: 496px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -3115,6 +3130,22 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
   font-size: 12px;
   font-weight: 600;
   color: var(--ui-text-primary);
+  white-space: nowrap;
+}
+
+.palex-tray-subrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--ui-border-subtle);
+}
+
+.palex-tray-sub-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ui-text-secondary);
   white-space: nowrap;
 }
 

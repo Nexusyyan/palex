@@ -12,11 +12,11 @@ use palex_clipboard::{
     CaptureOutcome, ClipboardConfig, ClipboardService, MemoryClipboardBackend,
 };
 use palex_core::{FrecencyStore, LauncherEngine};
-use palex_lib::settings::{AppSettings, SyncMode};
+use palex_lib::settings::{AppSettings, AutoReplaceClipboardMode, SyncMode};
 use palex_lib::state::{DesktopState, ExecuteMode, PaletteCategory};
 use palex_lib::sync_manager::{LanDiscoverySourceDto, SyncStateKind};
 use palex_lib::token_store::MemoryTokenStore;
-use palex_protocol::{ClipKind, DevicePlatform};
+use palex_protocol::{ClipKind, DevicePlatform, MAX_INLINE_TEXT_BYTES};
 use palex_relay::{RelayConfig, start_server};
 use tempfile::TempDir;
 
@@ -87,6 +87,11 @@ fn lan_settings(auto_copy_remote_text: bool, manual_peers: Vec<String>) -> AppSe
         sync_enabled: true,
         sync_mode: SyncMode::LanP2p,
         auto_copy_remote_text,
+        auto_replace_mode: if auto_copy_remote_text {
+            AutoReplaceClipboardMode::TextOnly
+        } else {
+            AutoReplaceClipboardMode::Off
+        },
         lan_port: 0,
         lan_discovery_enabled: false,
         lan_peers: manual_peers,
@@ -796,4 +801,125 @@ async fn dual_mode_free_switching_relay_to_lan_and_back_preserves_both_keychain_
     lan_peer.state.shutdown_async().await;
     relay_peer.state.shutdown_async().await;
     relay.shutdown().await.expect("clean relay shutdown");
+}
+
+#[tokio::test]
+async fn lan_p2p_seamless_auto_replace_large_text_and_thresholded_image() {
+    let mut cfg_a = lan_settings(false, Vec::new());
+    cfg_a.auto_replace_mode = AutoReplaceClipboardMode::Off;
+    let dev_a = TestDevice::new(
+        "mac-lan-seamless-a",
+        DevicePlatform::Macos,
+        cfg_a,
+        None,
+        Some(TEST_LAN_SECRET),
+    );
+    let status_a = dev_a.state.sync_manager().reconcile(false).await;
+    let port_a = status_a.listen_port.expect("node A bound port");
+
+    let mut cfg_b = lan_settings(true, vec![format!("127.0.0.1:{port_a}")]);
+    cfg_b.auto_replace_mode = AutoReplaceClipboardMode::TextAndImages;
+    cfg_b.auto_replace_max_image_mb = 4;
+    let dev_b = TestDevice::new(
+        "win-lan-seamless-b",
+        DevicePlatform::Windows,
+        cfg_b,
+        None,
+        Some(TEST_LAN_SECRET),
+    );
+    dev_b.state.sync_manager().reconcile(false).await;
+
+    wait_until(Duration::from_secs(6), "LAN seamless peers connected", || {
+        dev_a.state.get_sync_status().state == SyncStateKind::Connected
+            && dev_b.state.get_sync_status().state == SyncStateKind::Connected
+            && dev_a.state.get_sync_status().connected_peers == 1
+            && dev_b.state.get_sync_status().connected_peers == 1
+    })
+    .await;
+
+    // 1. > 64 KiB UTF-8 text transfers over encrypted LAN blob chunks and replaces B byte-exact!
+    let mut large_text = "L".repeat(MAX_INLINE_TEXT_BYTES + 512);
+    large_text.push_str("-\u{4e2d}\u{6587}-\u{1F680}-LAN-EXACT-END");
+    dev_a
+        .backend
+        .push_text(large_text.clone(), Vec::new(), Some("Code".to_string()), None);
+    let large_clip = match dev_a
+        .state
+        .poll_clipboard_once_and_sync()
+        .await
+        .expect("capture large LAN text")
+    {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected large text capture, got {other:?}"),
+    };
+
+    wait_until(
+        Duration::from_secs(6),
+        "B fetched full LAN text blob and replaced clipboard byte-exact",
+        || dev_b.backend.written_texts().last().map(String::as_str) == Some(large_text.as_str()),
+    )
+    .await;
+    assert!(
+        dev_b
+            .state
+            .clipboard()
+            .get_item(&large_clip.id)
+            .expect("get large clip on B")
+            .expect("large clip on B")
+            .blob_path
+            .is_some()
+    );
+    assert!(matches!(
+        dev_b
+            .state
+            .poll_clipboard_once_and_sync()
+            .await
+            .expect("echo check large LAN text"),
+        CaptureOutcome::SuppressedEcho { .. }
+    ));
+
+    // 2. Multi-chunk (> 256 KiB, within 4 MiB cap) PNG auto-downloads and replaces B's clipboard!
+    let png_bytes = encode_multi_chunk_png(360, 260);
+    assert!(png_bytes.len() > 256 * 1024 && png_bytes.len() < 4 * 1024 * 1024);
+    dev_a.backend.push_image(
+        png_bytes.clone(),
+        "image/png",
+        Vec::new(),
+        Some("Screenshot".to_string()),
+        None,
+    );
+    let img_clip = match dev_a
+        .state
+        .poll_clipboard_once_and_sync()
+        .await
+        .expect("capture LAN image")
+    {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected image capture, got {other:?}"),
+    };
+
+    wait_until(
+        Duration::from_secs(6),
+        "B auto-downloaded multi-chunk PNG over encrypted LAN and replaced clipboard",
+        || dev_b.backend.written_images().last() == Some(&png_bytes),
+    )
+    .await;
+    let stored_img_b = dev_b
+        .state
+        .clipboard()
+        .get_item(&img_clip.id)
+        .expect("get img on B")
+        .expect("img on B");
+    assert!(stored_img_b.blob_path.is_some());
+    assert!(matches!(
+        dev_b
+            .state
+            .poll_clipboard_once_and_sync()
+            .await
+            .expect("echo check LAN image"),
+        CaptureOutcome::SuppressedEcho { .. }
+    ));
+
+    dev_b.state.shutdown_async().await;
+    dev_a.state.shutdown_async().await;
 }

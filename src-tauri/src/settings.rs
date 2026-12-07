@@ -22,6 +22,15 @@ pub const MAX_QUICKLINKS: usize = 128;
 /// Maximum number of disabled plugin IDs persisted in `settings.json`.
 pub const MAX_DISABLED_PLUGINS: usize = 128;
 
+/// Default maximum image size (MiB) eligible for background auto-replace onto the OS clipboard.
+pub const DEFAULT_AUTO_REPLACE_MAX_IMAGE_MB: u32 = 4;
+
+/// Minimum configurable image auto-replace cap (MiB).
+pub const MIN_AUTO_REPLACE_MAX_IMAGE_MB: u32 = 1;
+
+/// Maximum configurable image auto-replace cap (MiB), aligned with `MAX_BLOB_BYTES`.
+pub const MAX_AUTO_REPLACE_MAX_IMAGE_MB: u32 = 20;
+
 /// Active cross-device sync transport mode matching `src/types/ipc.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +38,19 @@ pub enum SyncMode {
     #[default]
     Relay,
     LanP2p,
+}
+
+/// Seamless OS clipboard replacement mode for incoming remote clips matching `src/types/ipc.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoReplaceClipboardMode {
+    /// Never modify the local OS clipboard automatically; remote items enter history only.
+    Off,
+    /// Seamlessly replace the local OS clipboard for incoming remote text clips only.
+    TextOnly,
+    /// Seamlessly replace the local OS clipboard for incoming remote text and thresholded images.
+    #[default]
+    TextAndImages,
 }
 
 /// Supported color themes matching `src/types/ipc.ts`.
@@ -579,8 +601,14 @@ pub struct AppSettings {
     pub relay_url: String,
     #[serde(default = "generate_default_device_id")]
     pub device_id: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_copy_remote_text: bool,
+    #[serde(default)]
+    pub auto_replace_mode: AutoReplaceClipboardMode,
+    #[serde(default = "default_auto_replace_max_image_mb")]
+    pub auto_replace_max_image_mb: u32,
+    #[serde(default)]
+    pub auto_replace_catchup: bool,
     #[serde(default, skip_deserializing)]
     pub has_sync_token: bool,
     #[serde(default = "default_lan_port")]
@@ -638,6 +666,9 @@ struct PersistedAppSettings<'a> {
     relay_url: &'a str,
     device_id: &'a str,
     auto_copy_remote_text: bool,
+    auto_replace_mode: AutoReplaceClipboardMode,
+    auto_replace_max_image_mb: u32,
+    auto_replace_catchup: bool,
     lan_port: u16,
     lan_discovery_enabled: bool,
     lan_peers: &'a [String],
@@ -646,6 +677,10 @@ struct PersistedAppSettings<'a> {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_auto_replace_max_image_mb() -> u32 {
+    DEFAULT_AUTO_REPLACE_MAX_IMAGE_MB
 }
 
 fn default_hotkey() -> String {
@@ -768,7 +803,10 @@ impl Default for AppSettings {
             sync_mode: SyncMode::Relay,
             relay_url: String::new(),
             device_id: generate_default_device_id(),
-            auto_copy_remote_text: false,
+            auto_copy_remote_text: true,
+            auto_replace_mode: AutoReplaceClipboardMode::TextAndImages,
+            auto_replace_max_image_mb: default_auto_replace_max_image_mb(),
+            auto_replace_catchup: false,
             has_sync_token: false,
             lan_port: default_lan_port(),
             lan_discovery_enabled: default_lan_discovery_enabled(),
@@ -845,6 +883,11 @@ impl AppSettings {
         }
         self.lan_peers = deduped_peers;
 
+        self.auto_replace_max_image_mb = self
+            .auto_replace_max_image_mb
+            .clamp(MIN_AUTO_REPLACE_MAX_IMAGE_MB, MAX_AUTO_REPLACE_MAX_IMAGE_MB);
+        self.auto_copy_remote_text = self.auto_replace_mode != AutoReplaceClipboardMode::Off;
+
         self.extensions = self.extensions.sanitized();
 
         self
@@ -882,6 +925,11 @@ impl AppSettings {
 }
 
 /// Loads settings from `path`, auto-detecting the OS locale when no settings file exists yet.
+///
+/// Seamlessly migrates legacy `settings.json` files that predate `autoReplaceMode`:
+/// - Legacy `"autoCopyRemoteText": true` upgrades to `AutoReplaceClipboardMode::TextAndImages`.
+/// - Legacy `"autoCopyRemoteText": false` preserves `AutoReplaceClipboardMode::Off`.
+/// - Brand-new or Phase 1 configs without either key default to `TextAndImages`.
 pub fn load_settings(path: &Path) -> AppSettings {
     let Ok(raw) = fs::read_to_string(path) else {
         return AppSettings {
@@ -889,12 +937,24 @@ pub fn load_settings(path: &Path) -> AppSettings {
             ..AppSettings::default()
         };
     };
-    serde_json::from_str::<AppSettings>(&raw)
-        .unwrap_or_else(|_| AppSettings {
-            locale: detect_system_locale(),
-            ..AppSettings::default()
-        })
-        .sanitized()
+    let raw_value = serde_json::from_str::<serde_json::Value>(&raw).ok();
+    let mut parsed = serde_json::from_str::<AppSettings>(&raw).unwrap_or_else(|_| AppSettings {
+        locale: detect_system_locale(),
+        ..AppSettings::default()
+    });
+
+    if let Some(obj) = raw_value.as_ref().and_then(|v| v.as_object())
+        && !obj.contains_key("autoReplaceMode")
+        && let Some(legacy_auto_copy) = obj.get("autoCopyRemoteText").and_then(|v| v.as_bool())
+    {
+        parsed.auto_replace_mode = if legacy_auto_copy {
+            AutoReplaceClipboardMode::TextAndImages
+        } else {
+            AutoReplaceClipboardMode::Off
+        };
+    }
+
+    parsed.sanitized()
 }
 
 /// Persists non-secret settings atomically via a temporary sibling file and rename.
@@ -923,7 +983,10 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> 
         sync_mode: settings.sync_mode,
         relay_url: &settings.relay_url,
         device_id: &settings.device_id,
-        auto_copy_remote_text: settings.auto_copy_remote_text,
+        auto_copy_remote_text: settings.auto_replace_mode != AutoReplaceClipboardMode::Off,
+        auto_replace_mode: settings.auto_replace_mode,
+        auto_replace_max_image_mb: settings.auto_replace_max_image_mb,
+        auto_replace_catchup: settings.auto_replace_catchup,
         lan_port: settings.lan_port,
         lan_discovery_enabled: settings.lan_discovery_enabled,
         lan_peers: &settings.lan_peers,
@@ -987,7 +1050,16 @@ mod tests {
         assert!(!loaded.sync_enabled);
         assert_eq!(loaded.sync_mode, SyncMode::Relay);
         assert!(loaded.relay_url.is_empty());
-        assert!(!loaded.auto_copy_remote_text);
+        assert!(loaded.auto_copy_remote_text);
+        assert_eq!(
+            loaded.auto_replace_mode,
+            AutoReplaceClipboardMode::TextAndImages
+        );
+        assert_eq!(
+            loaded.auto_replace_max_image_mb,
+            DEFAULT_AUTO_REPLACE_MAX_IMAGE_MB
+        );
+        assert!(!loaded.auto_replace_catchup);
         assert!(!loaded.has_sync_token);
         assert_eq!(loaded.lan_port, DEFAULT_LAN_PORT);
         assert!(loaded.lan_discovery_enabled);
@@ -1057,7 +1129,16 @@ mod tests {
         assert!(!loaded.sync_enabled);
         assert_eq!(loaded.sync_mode, SyncMode::Relay);
         assert_eq!(loaded.relay_url, "");
-        assert!(!loaded.auto_copy_remote_text);
+        assert!(loaded.auto_copy_remote_text);
+        assert_eq!(
+            loaded.auto_replace_mode,
+            AutoReplaceClipboardMode::TextAndImages
+        );
+        assert_eq!(
+            loaded.auto_replace_max_image_mb,
+            DEFAULT_AUTO_REPLACE_MAX_IMAGE_MB
+        );
+        assert!(!loaded.auto_replace_catchup);
         assert!(!loaded.has_sync_token);
         assert_eq!(loaded.lan_port, DEFAULT_LAN_PORT);
         assert!(loaded.lan_discovery_enabled);
@@ -1089,6 +1170,10 @@ mod tests {
         assert_eq!(loaded_p2.relay_url, "https://relay.example.com");
         assert_eq!(loaded_p2.device_id, "mac-phase2id");
         assert!(loaded_p2.auto_copy_remote_text);
+        assert_eq!(
+            loaded_p2.auto_replace_mode,
+            AutoReplaceClipboardMode::TextAndImages
+        );
         assert_eq!(loaded_p2.lan_port, DEFAULT_LAN_PORT);
         assert!(loaded_p2.lan_discovery_enabled);
         assert!(loaded_p2.lan_peers.is_empty());
@@ -1119,6 +1204,8 @@ mod tests {
         let loaded_p3 = load_settings(&path);
         assert_eq!(loaded_p3.sync_mode, SyncMode::LanP2p);
         assert_eq!(loaded_p3.device_id, "win-phase3id");
+        assert!(!loaded_p3.auto_copy_remote_text);
+        assert_eq!(loaded_p3.auto_replace_mode, AutoReplaceClipboardMode::Off);
         assert_eq!(loaded_p3.extensions, ExtensionsSettings::default());
 
         // Forged translator secret flags in settings.json must also be ignored on load.
@@ -1505,5 +1592,84 @@ mod tests {
             load_settings(&path).auto_clear_search,
             AutoClearSearchMode::After1m
         );
+    }
+
+    #[test]
+    fn auto_replace_clipboard_mode_migration_clamping_and_persistence() {
+        let defaults = AppSettings::default();
+        assert_eq!(
+            defaults.auto_replace_mode,
+            AutoReplaceClipboardMode::TextAndImages
+        );
+        assert_eq!(
+            defaults.auto_replace_max_image_mb,
+            DEFAULT_AUTO_REPLACE_MAX_IMAGE_MB
+        );
+        assert!(!defaults.auto_replace_catchup);
+        assert!(defaults.auto_copy_remote_text);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.json");
+
+        // Fresh/minimal JSON without either field defaults to TextAndImages.
+        fs::write(&path, r#"{"theme":"dark"}"#).expect("write minimal");
+        let fresh = load_settings(&path);
+        assert_eq!(
+            fresh.auto_replace_mode,
+            AutoReplaceClipboardMode::TextAndImages
+        );
+        assert!(fresh.auto_copy_remote_text);
+
+        // Legacy settings.json with autoCopyRemoteText=true upgrades to TextAndImages.
+        fs::write(&path, r#"{"autoCopyRemoteText":true}"#).expect("write legacy true");
+        let migrated_true = load_settings(&path);
+        assert_eq!(
+            migrated_true.auto_replace_mode,
+            AutoReplaceClipboardMode::TextAndImages
+        );
+        assert!(migrated_true.auto_copy_remote_text);
+
+        // Legacy settings.json with autoCopyRemoteText=false migrates to Off.
+        fs::write(&path, r#"{"autoCopyRemoteText":false}"#).expect("write legacy false");
+        let migrated_false = load_settings(&path);
+        assert_eq!(migrated_false.auto_replace_mode, AutoReplaceClipboardMode::Off);
+        assert!(!migrated_false.auto_copy_remote_text);
+
+        // Bounds clamping and synced legacy flag in sanitized().
+        let low = AppSettings {
+            auto_replace_mode: AutoReplaceClipboardMode::Off,
+            auto_copy_remote_text: true,
+            auto_replace_max_image_mb: 0,
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_eq!(low.auto_replace_max_image_mb, MIN_AUTO_REPLACE_MAX_IMAGE_MB);
+        assert!(!low.auto_copy_remote_text);
+
+        let high = AppSettings {
+            auto_replace_mode: AutoReplaceClipboardMode::TextAndImages,
+            auto_copy_remote_text: false,
+            auto_replace_max_image_mb: 99,
+            auto_replace_catchup: true,
+            ..AppSettings::default()
+        }
+        .sanitized();
+        assert_eq!(high.auto_replace_max_image_mb, MAX_AUTO_REPLACE_MAX_IMAGE_MB);
+        assert!(high.auto_copy_remote_text);
+        assert!(high.auto_replace_catchup);
+
+        // Persistence round-trip writes camelCase keys and reloads identically.
+        save_settings(&path, &high).expect("save auto_replace settings");
+        let raw = fs::read_to_string(&path).expect("read settings.json");
+        assert!(raw.contains("\"autoReplaceMode\": \"text_and_images\""));
+        assert!(raw.contains("\"autoReplaceMaxImageMb\": 20"));
+        assert!(raw.contains("\"autoReplaceCatchup\": true"));
+        let reloaded = load_settings(&path);
+        assert_eq!(
+            reloaded.auto_replace_mode,
+            AutoReplaceClipboardMode::TextAndImages
+        );
+        assert_eq!(reloaded.auto_replace_max_image_mb, 20);
+        assert!(reloaded.auto_replace_catchup);
     }
 }

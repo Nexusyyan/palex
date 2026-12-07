@@ -281,6 +281,7 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::get_sync_status,
+            commands::set_auto_replace_paused,
             commands::save_sync_token,
             commands::clear_sync_token,
             commands::test_sync_connection,

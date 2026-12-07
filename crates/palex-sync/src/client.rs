@@ -57,6 +57,15 @@ pub enum SyncEvent {
     CursorAdvanced(u64),
 }
 
+/// Delivery context indicating whether a remote item arrived live or via offline catch-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteDeliveryMode {
+    /// Real-time item pushed while connected (`ServerFrame::ItemEvent` or live LAN broadcast).
+    Live,
+    /// Historical item replayed during handshake/reconnect (`ServerFrame::SyncBatch`).
+    CatchUp,
+}
+
 /// Durable local event applier invoked before advancing the persisted `last_seq` sync cursor.
 ///
 /// Returning `Err` prevents `last_seq` from advancing past the failing event so the relay
@@ -64,6 +73,19 @@ pub enum SyncEvent {
 pub trait RemoteEventApplier: Send + Sync + 'static {
     /// Persists a replicated remote clipboard item to durable local storage.
     fn apply_remote_item(&self, item: &ClipItem) -> Result<(), String>;
+
+    /// Persists a replicated remote item with explicit live vs offline catch-up context.
+    fn apply_remote_item_with_mode(
+        &self,
+        item: &ClipItem,
+        _mode: RemoteDeliveryMode,
+    ) -> Result<(), String> {
+        self.apply_remote_item(item)
+    }
+
+    /// Invoked once after an entire `SyncBatch` catch-up completes and its cursor commits,
+    /// receiving the latest non-deleted remote item from that batch (if any).
+    fn on_sync_batch_complete(&self, _latest_remote_item: Option<&ClipItem>) {}
 
     /// Applies a replicated remote tombstone deletion to durable local storage.
     fn apply_remote_delete(&self, id: &str, seq: u64) -> Result<(), String>;
@@ -877,19 +899,28 @@ impl SyncWorker {
         items.sort_by_key(|item| item.seq);
 
         let mut max_seq = latest_seq;
+        let mut latest_remote_item: Option<ClipItem> = None;
         for item in items {
             let item_seq = item.seq;
             max_seq = max_seq.max(item_seq);
             if item.deleted {
                 self.apply_remote_delete_durable(&item.id, item_seq).await?;
                 self.persist_advanced_seq(item_seq)?;
+                if latest_remote_item
+                    .as_ref()
+                    .is_some_and(|candidate| candidate.id == item.id)
+                {
+                    latest_remote_item = None;
+                }
                 self.emit(SyncEvent::RemoteItemDeleted {
                     id: item.id,
                     seq: item_seq,
                 });
             } else if item.origin_device_id != self.config.device_id {
-                self.apply_remote_item_durable(&item).await?;
+                self.apply_remote_item_durable(&item, RemoteDeliveryMode::CatchUp)
+                    .await?;
                 self.persist_advanced_seq(item_seq)?;
+                latest_remote_item = Some(item.clone());
                 self.emit(SyncEvent::RemoteItemReceived(item));
             } else {
                 self.persist_advanced_seq(item_seq)?;
@@ -897,6 +928,14 @@ impl SyncWorker {
         }
 
         self.persist_advanced_seq(max_seq)?;
+        if let Some(ref applier) = self.applier {
+            let applier = Arc::clone(applier);
+            let latest_clone = latest_remote_item;
+            let _ = tokio::task::spawn_blocking(move || {
+                applier.on_sync_batch_complete(latest_clone.as_ref());
+            })
+            .await;
+        }
         Ok(())
     }
 
@@ -910,7 +949,8 @@ impl SyncWorker {
                 seq: item_seq,
             });
         } else if item.origin_device_id != self.config.device_id {
-            self.apply_remote_item_durable(&item).await?;
+            self.apply_remote_item_durable(&item, RemoteDeliveryMode::Live)
+                .await?;
             self.persist_advanced_seq(item_seq)?;
             self.emit(SyncEvent::RemoteItemReceived(item));
         } else {
@@ -919,13 +959,17 @@ impl SyncWorker {
         Ok(())
     }
 
-    async fn apply_remote_item_durable(&self, item: &ClipItem) -> Result<(), SyncError> {
+    async fn apply_remote_item_durable(
+        &self,
+        item: &ClipItem,
+        mode: RemoteDeliveryMode,
+    ) -> Result<(), SyncError> {
         let Some(ref applier) = self.applier else {
             return Ok(());
         };
         let applier = Arc::clone(applier);
         let item_clone = item.clone();
-        tokio::task::spawn_blocking(move || applier.apply_remote_item(&item_clone))
+        tokio::task::spawn_blocking(move || applier.apply_remote_item_with_mode(&item_clone, mode))
             .await
             .map_err(|err| SyncError::Apply(format!("remote apply task failed: {err}")))?
             .map_err(SyncError::Apply)

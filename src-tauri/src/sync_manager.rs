@@ -3,22 +3,26 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use palex_clipboard::{ClipboardError, ClipboardService, StoredClipItem, sha256_hex};
+use palex_clipboard::{
+    CaptureOutcome, ClipboardError, ClipboardService, RemoteReplaceOutcome, StoredClipItem,
+    now_epoch_ms, sha256_hex,
+};
 use palex_plugin_api::{SearchPatchEvent, TaskStreamEvent};
-use palex_protocol::{ClipItem, ClipKind, DevicePlatform};
+use palex_protocol::{ClipItem, ClipKind, DevicePlatform, MAX_BLOB_BYTES, MAX_INLINE_TEXT_BYTES};
 use palex_sync::{
     DEFAULT_LAN_DISCOVERY_PORT, LanConfig, LanDiscoverySource, LanEvent, LanHandle, LanNode,
-    LanPeerInfo, LanStatus, LocalBlobProvider, RelayBlobClient, RemoteEventApplier, SyncClient,
-    SyncConfig, SyncError, SyncEvent, SyncHandle, SyncStateStore, SyncStatus, is_valid_sha256_hex,
+    LanPeerInfo, LanStatus, LocalBlobProvider, RelayBlobClient, RemoteDeliveryMode,
+    RemoteEventApplier, SyncClient, SyncConfig, SyncError, SyncEvent, SyncHandle, SyncStateStore,
+    SyncStatus, is_valid_sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
-use crate::settings::{AppSettings, SyncMode};
+use crate::settings::{AppSettings, AutoReplaceClipboardMode, SyncMode};
 use crate::token_store::{TokenStore, validate_and_trim_token};
 
 /// Optional environment variable overriding the LAN P2P bind IP (defaults to `0.0.0.0`).
@@ -27,7 +31,10 @@ pub const LAN_BIND_ADDR_ENV: &str = "PALEX_LAN_BIND_ADDR";
 /// Optional environment variable overriding the LAN P2P UDP discovery port (defaults to `48788`).
 pub const LAN_DISCOVERY_PORT_ENV: &str = "PALEX_LAN_DISCOVERY_PORT";
 
-const KNOWN_BLOB_EXTS: &[&str] = &["png", "webp", "jpg", "jpeg"];
+/// Freshness window (milliseconds) for optional reconnect `SyncBatch` auto-replace (2 minutes).
+pub const CATCHUP_FRESHNESS_WINDOW_MS: i64 = 120_000;
+
+const KNOWN_BLOB_EXTS: &[&str] = &["png", "webp", "jpg", "jpeg", "txt"];
 
 /// Sync connection state serialized in snake_case matching `src/types/ipc.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -98,6 +105,8 @@ pub struct SyncStatusDto {
     pub listen_port: Option<u16>,
     pub peers: Vec<LanPeerDto>,
     pub message: Option<String>,
+    #[serde(default)]
+    pub auto_replace_paused: bool,
 }
 
 /// Response DTO for `save_sync_token` and `clear_sync_token`.
@@ -254,8 +263,46 @@ enum ActiveHandle {
     Lan(LanHandle),
 }
 
+#[derive(Default)]
+struct AutoReplaceState {
+    paused: AtomicBool,
+    replace_gen: AtomicU64,
+    last_local_capture_ms: AtomicI64,
+}
+
+impl AutoReplaceState {
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+        if paused {
+            self.replace_gen.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn bump_gen(&self) -> u64 {
+        self.replace_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.replace_gen.load(Ordering::Acquire)
+    }
+
+    fn note_local_capture(&self, captured_at_ms: i64) {
+        self.replace_gen.fetch_add(1, Ordering::AcqRel);
+        self.last_local_capture_ms
+            .fetch_max(captured_at_ms, Ordering::AcqRel);
+    }
+
+    fn last_local_capture_ms(&self) -> i64 {
+        self.last_local_capture_ms.load(Ordering::Acquire)
+    }
+}
+
 /// Coordinates background Relay (`SyncClient`) and LAN P2P (`LanNode`) lifecycles,
-/// lazy blob fetch/upload, and UI status updates.
+/// lazy blob fetch/upload, seamless OS clipboard replacement, and UI status updates.
 pub struct SyncManager {
     runtime: SyncRuntime,
     clipboard: Arc<ClipboardService>,
@@ -266,6 +313,7 @@ pub struct SyncManager {
     generation: Arc<AtomicU64>,
     status: Arc<RwLock<SyncStatusDto>>,
     active_handle: Arc<RwLock<Option<ActiveHandle>>>,
+    auto_replace: Arc<AutoReplaceState>,
     session_lock: Arc<tokio::sync::Mutex<Option<ActiveTransport>>>,
     lan_bind_addr_override: RwLock<Option<IpAddr>>,
     lan_discovery_port_override: RwLock<Option<u16>>,
@@ -310,6 +358,7 @@ impl SyncManager {
             listen_port: None,
             peers: Vec::new(),
             message: None,
+            auto_replace_paused: false,
         };
 
         Self {
@@ -322,6 +371,7 @@ impl SyncManager {
             generation: Arc::new(AtomicU64::new(0)),
             status: Arc::new(RwLock::new(initial_status)),
             active_handle: Arc::new(RwLock::new(None)),
+            auto_replace: Arc::new(AutoReplaceState::default()),
             session_lock: Arc::new(tokio::sync::Mutex::new(None)),
             lan_bind_addr_override: RwLock::new(None),
             lan_discovery_port_override: RwLock::new(None),
@@ -367,6 +417,26 @@ impl SyncManager {
         self.runtime.handle()
     }
 
+    /// Returns whether automated remote clipboard replacement is temporarily paused in this session.
+    pub fn is_auto_replace_paused(&self) -> bool {
+        self.auto_replace.is_paused()
+    }
+
+    /// Toggles temporary runtime pause for automated OS clipboard replacement without mutating
+    /// persisted `settings.json`, broadcasting the updated sync status immediately.
+    pub fn set_auto_replace_paused(&self, paused: bool) -> SyncStatusDto {
+        self.auto_replace.set_paused(paused);
+        let dto = self.status();
+        self.set_and_emit_status(dto.clone());
+        dto
+    }
+
+    /// Records a local user clipboard capture, cancelling any older in-flight remote blob
+    /// materialization so slower remote downloads never clobber a newer local copy.
+    pub fn note_local_clip_captured(&self, captured_at_ms: i64) {
+        self.auto_replace.note_local_capture(captured_at_ms);
+    }
+
     /// Returns a snapshot of the current live sync status (enriched with live cursor or peer metrics).
     pub fn status(&self) -> SyncStatusDto {
         let mut snapshot = self
@@ -374,6 +444,7 @@ impl SyncManager {
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default();
+        snapshot.auto_replace_paused = self.auto_replace.is_paused();
         if let Ok(guard) = self.active_handle.read() {
             match *guard {
                 Some(ActiveHandle::Relay(ref handle)) if snapshot.mode == SyncMode::Relay => {
@@ -472,6 +543,7 @@ impl SyncManager {
                 listen_port: None,
                 peers: Vec::new(),
                 message: None,
+                auto_replace_paused: self.auto_replace.is_paused(),
             };
             self.set_and_emit_status(dto.clone());
             return dto;
@@ -508,6 +580,7 @@ impl SyncManager {
                 listen_port: None,
                 peers: Vec::new(),
                 message: Some("Relay URL is required to enable sync.".to_string()),
+                auto_replace_paused: self.auto_replace.is_paused(),
             };
             self.set_and_emit_status(dto.clone());
             return dto;
@@ -527,6 +600,7 @@ impl SyncManager {
                     listen_port: None,
                     peers: Vec::new(),
                     message: Some("Save a relay Bearer token in Keychain to sync.".to_string()),
+                    auto_replace_paused: self.auto_replace.is_paused(),
                 };
                 self.set_and_emit_status(dto.clone());
                 return dto;
@@ -543,6 +617,7 @@ impl SyncManager {
                     listen_port: None,
                     peers: Vec::new(),
                     message: Some(sanitize_message(&err, None)),
+                    auto_replace_paused: self.auto_replace.is_paused(),
                 };
                 self.set_and_emit_status(dto.clone());
                 return dto;
@@ -569,6 +644,7 @@ impl SyncManager {
                 listen_port: None,
                 peers: Vec::new(),
                 message: Some(sanitize_message(&err.to_string(), Some(&token))),
+                auto_replace_paused: self.auto_replace.is_paused(),
             };
             self.set_and_emit_status(dto.clone());
             return dto;
@@ -588,6 +664,7 @@ impl SyncManager {
                     listen_port: None,
                     peers: Vec::new(),
                     message: Some(sanitize_message(&err.to_string(), Some(&token))),
+                    auto_replace_paused: self.auto_replace.is_paused(),
                 };
                 self.set_and_emit_status(dto.clone());
                 return dto;
@@ -608,6 +685,7 @@ impl SyncManager {
                     listen_port: None,
                     peers: Vec::new(),
                     message: Some(sanitize_message(&err.to_string(), Some(&token))),
+                    auto_replace_paused: self.auto_replace.is_paused(),
                 };
                 self.set_and_emit_status(dto.clone());
                 return dto;
@@ -634,17 +712,29 @@ impl SyncManager {
         // Stop any active LAN or previous Relay transport cleanly before starting the new Relay session.
         stop_transport(session_guard, &self.active_handle, &self.generation).await;
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.auto_replace.bump_gen();
+
+        let rt_handle = self.runtime.handle();
+        let coordinator = Arc::new(AutoReplaceCoordinator {
+            clipboard: Arc::clone(&self.clipboard),
+            settings: Arc::clone(&self.settings),
+            sink: Arc::clone(&self.event_sink),
+            active_handle: Arc::clone(&self.active_handle),
+            runtime: rt_handle.clone(),
+            session_gen: Arc::clone(&self.generation),
+            expected_session_gen: next_gen,
+            auto_replace: Arc::clone(&self.auto_replace),
+        });
 
         let applier: Arc<dyn RemoteEventApplier> = Arc::new(ClipboardRemoteApplier {
             local_device_id: device_id.clone(),
             clipboard: Arc::clone(&self.clipboard),
-            settings: Arc::clone(&self.settings),
             sink: Arc::clone(&self.event_sink),
+            coordinator,
             generation: Arc::clone(&self.generation),
             expected_gen: next_gen,
         });
 
-        let rt_handle = self.runtime.handle();
         let start_res = {
             let _guard = rt_handle.enter();
             SyncClient::start_with_applier(config, applier)
@@ -664,6 +754,7 @@ impl SyncManager {
                     listen_port: None,
                     peers: Vec::new(),
                     message: Some(sanitize_message(&err.to_string(), Some(&token))),
+                    auto_replace_paused: self.auto_replace.is_paused(),
                 };
                 self.set_and_emit_status(dto.clone());
                 return dto;
@@ -674,14 +765,19 @@ impl SyncManager {
             *guard = Some(ActiveHandle::Relay(Box::new(handle.clone())));
         }
 
-        let initial_dto =
-            map_relay_status(&handle.status(), handle.last_seq(), handle.pending_count());
+        let initial_dto = map_relay_status(
+            &handle.status(),
+            handle.last_seq(),
+            handle.pending_count(),
+            self.auto_replace.is_paused(),
+        );
         self.set_and_emit_status(initial_dto.clone());
 
         let pump_handle = handle.clone();
         let pump_sink = Arc::clone(&self.event_sink);
         let pump_status = Arc::clone(&self.status);
         let pump_gen = Arc::clone(&self.generation);
+        let pump_auto_replace = Arc::clone(&self.auto_replace);
 
         let event_task = rt_handle.spawn(async move {
             while let Some(event) = event_rx.recv().await {
@@ -699,6 +795,7 @@ impl SyncManager {
                                 &next_status,
                                 pump_handle.last_seq(),
                                 pump_handle.pending_count(),
+                                pump_auto_replace.is_paused(),
                             );
                             store_and_emit_status(&pump_status, &pump_sink, dto);
                         }
@@ -709,6 +806,7 @@ impl SyncManager {
                                 &pump_handle.status(),
                                 pump_handle.last_seq(),
                                 pump_handle.pending_count(),
+                                pump_auto_replace.is_paused(),
                             );
                             store_and_emit_status(&pump_status, &pump_sink, dto);
                         }
@@ -748,6 +846,7 @@ impl SyncManager {
                     message: Some(
                         "LAN pairing key is required to enable LAN P2P sync.".to_string(),
                     ),
+                    auto_replace_paused: self.auto_replace.is_paused(),
                 };
                 self.set_and_emit_status(dto.clone());
                 return dto;
@@ -764,6 +863,7 @@ impl SyncManager {
                     listen_port: None,
                     peers: Vec::new(),
                     message: Some(sanitize_message(&err, None)),
+                    auto_replace_paused: self.auto_replace.is_paused(),
                 };
                 self.set_and_emit_status(dto.clone());
                 return dto;
@@ -784,6 +884,7 @@ impl SyncManager {
                     listen_port: None,
                     peers: Vec::new(),
                     message: Some(sanitize_message(&err, Some(&secret))),
+                    auto_replace_paused: self.auto_replace.is_paused(),
                 };
                 self.set_and_emit_status(dto.clone());
                 return dto;
@@ -804,6 +905,7 @@ impl SyncManager {
                     listen_port: None,
                     peers: Vec::new(),
                     message: Some(sanitize_message(&err, Some(&secret))),
+                    auto_replace_paused: self.auto_replace.is_paused(),
                 };
                 self.set_and_emit_status(dto.clone());
                 return dto;
@@ -835,6 +937,7 @@ impl SyncManager {
                 listen_port: None,
                 peers: Vec::new(),
                 message: Some(sanitize_message(&err.to_string(), Some(&secret))),
+                auto_replace_paused: self.auto_replace.is_paused(),
             };
             self.set_and_emit_status(dto.clone());
             return dto;
@@ -863,6 +966,7 @@ impl SyncManager {
         // Stop any active Relay or previous LAN transport cleanly BEFORE starting the new LanNode.
         stop_transport(session_guard, &self.active_handle, &self.generation).await;
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.auto_replace.bump_gen();
 
         let blob_provider: Arc<dyn LocalBlobProvider> =
             Arc::new(ClipboardBlobProvider(Arc::clone(&self.clipboard)));
@@ -885,6 +989,7 @@ impl SyncManager {
                     listen_port: None,
                     peers: Vec::new(),
                     message: Some(sanitize_message(&err.to_string(), Some(&secret))),
+                    auto_replace_paused: self.auto_replace.is_paused(),
                 };
                 self.set_and_emit_status(dto.clone());
                 return dto;
@@ -895,16 +1000,26 @@ impl SyncManager {
             *guard = Some(ActiveHandle::Lan(handle.clone()));
         }
 
-        let initial_dto = map_lan_status(&handle.status());
+        let initial_dto = map_lan_status(&handle.status(), self.auto_replace.is_paused());
         self.set_and_emit_status(initial_dto.clone());
 
         let pump_handle = handle.clone();
         let pump_clipboard = Arc::clone(&self.clipboard);
-        let pump_settings = Arc::clone(&self.settings);
         let pump_sink = Arc::clone(&self.event_sink);
         let pump_status = Arc::clone(&self.status);
         let pump_gen = Arc::clone(&self.generation);
+        let pump_auto_replace = Arc::clone(&self.auto_replace);
         let local_device_id = device_id;
+        let coordinator = Arc::new(AutoReplaceCoordinator {
+            clipboard: Arc::clone(&self.clipboard),
+            settings: Arc::clone(&self.settings),
+            sink: Arc::clone(&self.event_sink),
+            active_handle: Arc::clone(&self.active_handle),
+            runtime: rt_handle.clone(),
+            session_gen: Arc::clone(&self.generation),
+            expected_session_gen: next_gen,
+            auto_replace: Arc::clone(&self.auto_replace),
+        });
 
         let event_task = rt_handle.spawn(async move {
             while let Some(event) = event_rx.recv().await {
@@ -918,7 +1033,7 @@ impl SyncManager {
                             item,
                             &local_device_id,
                             &pump_clipboard,
-                            &pump_settings,
+                            &coordinator,
                             &pump_sink,
                         );
                     }
@@ -927,13 +1042,14 @@ impl SyncManager {
                     }
                     LanEvent::StatusChanged(lan_status) => {
                         if pump_gen.load(Ordering::Acquire) == next_gen {
-                            let dto = map_lan_status(&lan_status);
+                            let dto = map_lan_status(&lan_status, pump_auto_replace.is_paused());
                             store_and_emit_status(&pump_status, &pump_sink, dto);
                         }
                     }
                     LanEvent::PeerAuthRejected { address: _ } => {
                         if pump_gen.load(Ordering::Acquire) == next_gen {
-                            let mut dto = map_lan_status(&pump_handle.status());
+                            let mut dto =
+                                map_lan_status(&pump_handle.status(), pump_auto_replace.is_paused());
                             if dto.connected_peers == 0 {
                                 dto.state = SyncStateKind::AuthError;
                             }
@@ -1004,77 +1120,24 @@ impl SyncManager {
     }
 
     /// Dispatches a locally captured item to the active transport:
-    /// - Relay mode: uploads full image blob first, then pushes metadata frame.
+    /// - Relay mode: uploads full image or `> 64 KiB` text blob first, then pushes metadata frame.
     /// - LAN P2P mode: pushes metadata (+ <= 16 KB thumbnail + `blob_sha256`) directly without
-    ///   eagerly uploading full image bytes; peers fetch full image chunks lazily on demand.
+    ///   eagerly uploading full media bytes; peers fetch full blob chunks lazily or via auto-replace.
     pub async fn push_captured_item_async(&self, item: StoredClipItem) -> Result<(), String> {
         let Some(active) = self.current_handle() else {
             return Ok(());
         };
-
-        let (retention_days, device_id) = self
-            .settings
-            .read()
-            .map(|s| (s.clipboard_retention_days, s.device_id.clone()))
-            .unwrap_or((30, item.origin_device_id.clone()));
-
-        let ttl_ms = i64::from(retention_days.max(1)).saturating_mul(86_400_000);
-        let ttl_expires_at_ms = item.created_at_ms.saturating_add(ttl_ms);
-
-        let mut protocol_item = item
-            .to_protocol_item(0, ttl_expires_at_ms)
-            .map_err(|err| format!("failed to build protocol item: {err}"))?;
-        protocol_item.origin_device_id = device_id;
-        protocol_item.origin_platform = self
-            .clipboard
-            .platform()
-            .unwrap_or(protocol_item.origin_platform);
-
-        match active {
-            ActiveHandle::Relay(handle) => {
-                if item.kind == ClipKind::Image {
-                    let Some(blob_path) = item.blob_path.as_deref() else {
-                        return Err(format!("local image item {} is missing blob_path", item.id));
-                    };
-                    let blob_path = PathBuf::from(blob_path);
-                    if !blob_path.is_file() {
-                        return Err(format!(
-                            "local image blob for item {} does not exist on disk",
-                            item.id
-                        ));
-                    }
-                    // Durably persist the pending upload task BEFORE attempting network upload so
-                    // offline copies survive restarts and upload -> push -> ack in order on reconnect.
-                    handle
-                        .push_item_with_blob(protocol_item, blob_path)
-                        .map_err(|err| {
-                            sanitize_message(
-                                &format!("failed to enqueue pending image sync push: {err}"),
-                                None,
-                            )
-                        })?;
-                } else {
-                    handle.push_item(protocol_item).map_err(|err| {
-                        sanitize_message(&format!("failed to enqueue sync push: {err}"), None)
-                    })?;
-                }
-
-                let dto = map_relay_status(
-                    &handle.status(),
-                    handle.last_seq(),
-                    handle.pending_count(),
-                );
-                self.set_and_emit_status(dto);
-                Ok(())
-            }
-            ActiveHandle::Lan(handle) => {
-                // LAN P2P never eagerly pushes full image payloads; only metadata + bounded thumbnail.
-                handle.push_item(protocol_item).map_err(|err| {
-                    sanitize_message(&format!("failed to broadcast LAN clip item: {err}"), None)
-                })?;
-                Ok(())
-            }
+        let status_update = push_item_with_active_handle(
+            &active,
+            &self.clipboard,
+            &self.settings,
+            item,
+            self.auto_replace.is_paused(),
+        )?;
+        if let Some(dto) = status_update {
+            self.set_and_emit_status(dto);
         }
+        Ok(())
     }
 
     /// Enqueues or broadcasts a remote tombstone delete if either sync transport is active.
@@ -1092,6 +1155,7 @@ impl SyncManager {
                     &handle.status(),
                     handle.last_seq(),
                     handle.pending_count(),
+                    self.auto_replace.is_paused(),
                 );
                 self.set_and_emit_status(dto);
             }
@@ -1326,6 +1390,7 @@ impl SyncManager {
             listen_port: None,
             peers: Vec::new(),
             message: None,
+            auto_replace_paused: self.auto_replace.is_paused(),
         };
         self.set_and_emit_status(dto);
     }
@@ -1351,8 +1416,376 @@ impl SyncManager {
         }
     }
 
-    fn set_and_emit_status(&self, dto: SyncStatusDto) {
+    fn set_and_emit_status(&self, mut dto: SyncStatusDto) {
+        dto.auto_replace_paused = self.auto_replace.is_paused();
         store_and_emit_status(&self.status, &self.event_sink, dto);
+    }
+}
+
+fn push_item_with_active_handle(
+    active: &ActiveHandle,
+    clipboard: &Arc<ClipboardService>,
+    settings: &Arc<RwLock<AppSettings>>,
+    item: StoredClipItem,
+    auto_replace_paused: bool,
+) -> Result<Option<SyncStatusDto>, String> {
+    let (retention_days, device_id) = settings
+        .read()
+        .map(|s| (s.clipboard_retention_days, s.device_id.clone()))
+        .unwrap_or((30, item.origin_device_id.clone()));
+
+    let ttl_ms = i64::from(retention_days.max(1)).saturating_mul(86_400_000);
+    let ttl_expires_at_ms = item.created_at_ms.saturating_add(ttl_ms);
+
+    let mut protocol_item = item
+        .to_protocol_item(0, ttl_expires_at_ms)
+        .map_err(|err| format!("failed to build protocol item: {err}"))?;
+    protocol_item.origin_device_id = device_id;
+    protocol_item.origin_platform = clipboard
+        .platform()
+        .unwrap_or(protocol_item.origin_platform);
+
+    match active {
+        ActiveHandle::Relay(handle) => {
+            let needs_blob_upload = protocol_item.blob_sha256.is_some()
+                && matches!(item.kind, ClipKind::Image | ClipKind::Text);
+            if needs_blob_upload {
+                let Some(blob_path) = item.blob_path.as_deref() else {
+                    return Err(format!("local blob item {} is missing blob_path", item.id));
+                };
+                let blob_path = PathBuf::from(blob_path);
+                if !blob_path.is_file() {
+                    return Err(format!(
+                        "local blob for item {} does not exist on disk",
+                        item.id
+                    ));
+                }
+                // Durably persist the pending upload task BEFORE attempting network upload so
+                // offline copies survive restarts and upload -> push -> ack in order on reconnect.
+                handle
+                    .push_item_with_blob(protocol_item, blob_path)
+                    .map_err(|err| {
+                        sanitize_message(
+                            &format!("failed to enqueue pending blob sync push: {err}"),
+                            None,
+                        )
+                    })?;
+            } else {
+                handle.push_item(protocol_item).map_err(|err| {
+                    sanitize_message(&format!("failed to enqueue sync push: {err}"), None)
+                })?;
+            }
+
+            let dto = map_relay_status(
+                &handle.status(),
+                handle.last_seq(),
+                handle.pending_count(),
+                auto_replace_paused,
+            );
+            Ok(Some(dto))
+        }
+        ActiveHandle::Lan(handle) => {
+            // LAN P2P never eagerly pushes full blob payloads; peers fetch blobs on demand.
+            handle.push_item(protocol_item).map_err(|err| {
+                sanitize_message(&format!("failed to broadcast LAN clip item: {err}"), None)
+            })?;
+            Ok(None)
+        }
+    }
+}
+
+/// Coordinates seamless OS clipboard replacement with privacy-shield checks, local-copy preservation,
+/// catch-up gating, and cancellable background materialization for images and `> 64 KiB` text blobs.
+struct AutoReplaceCoordinator {
+    clipboard: Arc<ClipboardService>,
+    settings: Arc<RwLock<AppSettings>>,
+    sink: Arc<RwLock<Arc<dyn DesktopEventSink>>>,
+    active_handle: Arc<RwLock<Option<ActiveHandle>>>,
+    runtime: tokio::runtime::Handle,
+    session_gen: Arc<AtomicU64>,
+    expected_session_gen: u64,
+    auto_replace: Arc<AutoReplaceState>,
+}
+
+impl AutoReplaceCoordinator {
+    fn is_session_current(&self) -> bool {
+        self.session_gen.load(Ordering::Acquire) == self.expected_session_gen
+    }
+
+    fn flush_local_before_replace(&self) {
+        if let Ok(CaptureOutcome::Captured(local_item)) = self.clipboard.poll_once() {
+            // Persist & sync any unpolled local copy BEFORE overwriting the OS clipboard so the
+            // user never loses a copy made within the previous watcher interval.
+            self.auto_replace
+                .last_local_capture_ms
+                .fetch_max(local_item.created_at_ms, Ordering::AcqRel);
+            emit_clipboard(&self.sink);
+            if let Ok(guard) = self.active_handle.read()
+                && let Some(active) = guard.as_ref()
+            {
+                let _ = push_item_with_active_handle(
+                    active,
+                    &self.clipboard,
+                    &self.settings,
+                    *local_item,
+                    self.auto_replace.is_paused(),
+                );
+            }
+        }
+    }
+
+    fn maybe_apply_remote(self: &Arc<Self>, item: &ClipItem, delivery: RemoteDeliveryMode) {
+        if !self.is_session_current() || self.auto_replace.is_paused() {
+            return;
+        }
+        let (mode, max_image_mb, catchup_enabled) = match self.settings.read() {
+            Ok(s) => (
+                s.auto_replace_mode,
+                s.auto_replace_max_image_mb,
+                s.auto_replace_catchup,
+            ),
+            Err(_) => return,
+        };
+        if mode == AutoReplaceClipboardMode::Off {
+            return;
+        }
+        if delivery == RemoteDeliveryMode::CatchUp {
+            if !catchup_enabled {
+                return;
+            }
+            let now_ms = now_epoch_ms();
+            if now_ms.saturating_sub(item.created_at_ms) > CATCHUP_FRESHNESS_WINDOW_MS {
+                return;
+            }
+            let last_local = self.auto_replace.last_local_capture_ms();
+            if last_local > 0 && item.created_at_ms <= last_local {
+                return;
+            }
+        }
+
+        match item.kind {
+            ClipKind::Text => {
+                let inline_complete = item.byte_size <= MAX_INLINE_TEXT_BYTES as u64
+                    && item
+                        .inline_text
+                        .as_deref()
+                        .is_some_and(|t| !t.is_empty() && t.len() as u64 == item.byte_size);
+                if inline_complete {
+                    let Some(text) = item.inline_text.as_deref() else {
+                        return;
+                    };
+                    let _ = self.auto_replace.bump_gen();
+                    self.flush_local_before_replace();
+                    match self.clipboard.apply_remote_text_to_clipboard(text, None) {
+                        Ok(RemoteReplaceOutcome::Replaced { .. })
+                        | Ok(RemoteReplaceOutcome::SkippedPrivacyShield)
+                        | Ok(RemoteReplaceOutcome::SkippedStaleLocalChange)
+                        | Ok(RemoteReplaceOutcome::SkippedEmpty) => {}
+                        Err(err) => {
+                            eprintln!("[palex] warning: seamless remote text replace failed: {err}");
+                        }
+                    }
+                    return;
+                }
+
+                // Never overwrite the OS clipboard with truncated >64 KiB inline text; fetch the
+                // complete content-addressed text blob asynchronously and verify SHA-256 first.
+                let Some(blob_sha) = item.blob_sha256.clone() else {
+                    return;
+                };
+                if item.byte_size == 0 || item.byte_size > MAX_BLOB_BYTES {
+                    return;
+                }
+                self.spawn_async_text_blob_replace(item.clone(), blob_sha);
+            }
+            ClipKind::Image => {
+                if mode != AutoReplaceClipboardMode::TextAndImages {
+                    return;
+                }
+                let max_image_bytes = u64::from(max_image_mb).saturating_mul(1024 * 1024);
+                if item.byte_size == 0 || item.byte_size > max_image_bytes {
+                    return;
+                }
+                let Some(blob_sha) = item.blob_sha256.clone() else {
+                    return;
+                };
+                self.spawn_async_image_blob_replace(item.clone(), blob_sha);
+            }
+            ClipKind::FileRef => {}
+        }
+    }
+
+    fn spawn_async_text_blob_replace(self: &Arc<Self>, item: ClipItem, blob_sha: String) {
+        self.flush_local_before_replace();
+        let Ok(start_token) = self.clipboard.current_change_token() else {
+            return;
+        };
+        let my_gen = self.auto_replace.bump_gen();
+        let coord = Arc::clone(self);
+        self.runtime.spawn(async move {
+            if !coord.is_candidate_active(my_gen) {
+                return;
+            }
+            let needs_fetch = coord
+                .clipboard
+                .get_item(&item.id)
+                .ok()
+                .flatten()
+                .and_then(|stored| stored.blob_path)
+                .is_none_or(|path| !Path::new(&path).is_file());
+            if needs_fetch {
+                let bytes = match coord
+                    .fetch_blob_active(&blob_sha, Some(&item.origin_device_id))
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        eprintln!(
+                            "[palex] warning: seamless large-text blob fetch failed for {}: {err}",
+                            item.id
+                        );
+                        return;
+                    }
+                };
+                if !coord.is_candidate_active(my_gen) {
+                    return;
+                }
+                if let Err(err) = coord.clipboard.attach_remote_text_bytes(&item.id, &bytes) {
+                    eprintln!(
+                        "[palex] warning: failed to attach remote large-text blob {}: {err}",
+                        item.id
+                    );
+                    return;
+                }
+                emit_clipboard(&coord.sink);
+            }
+
+            if !coord.is_candidate_active(my_gen) {
+                return;
+            }
+            let clipboard = Arc::clone(&coord.clipboard);
+            let item_id = item.id.clone();
+            let coord_blocking = Arc::clone(&coord);
+            let _ = tokio::task::spawn_blocking(move || {
+                if !coord_blocking.is_candidate_active(my_gen) {
+                    return;
+                }
+                coord_blocking.flush_local_before_replace();
+                if !coord_blocking.is_candidate_active(my_gen) {
+                    return;
+                }
+                let Ok(Some(full_text)) = clipboard.get_full_text(&item_id) else {
+                    return;
+                };
+                if let Err(err) =
+                    clipboard.apply_remote_text_to_clipboard(&full_text, Some(start_token))
+                {
+                    eprintln!("[palex] warning: seamless large-text replace failed: {err}");
+                }
+            })
+            .await;
+        });
+    }
+
+    fn spawn_async_image_blob_replace(self: &Arc<Self>, item: ClipItem, blob_sha: String) {
+        self.flush_local_before_replace();
+        let Ok(start_token) = self.clipboard.current_change_token() else {
+            return;
+        };
+        let my_gen = self.auto_replace.bump_gen();
+        let coord = Arc::clone(self);
+        self.runtime.spawn(async move {
+            if !coord.is_candidate_active(my_gen) {
+                return;
+            }
+            let needs_fetch = coord
+                .clipboard
+                .get_item(&item.id)
+                .ok()
+                .flatten()
+                .and_then(|stored| stored.blob_path)
+                .is_none_or(|path| !Path::new(&path).is_file());
+            if needs_fetch {
+                let bytes = match coord
+                    .fetch_blob_active(&blob_sha, Some(&item.origin_device_id))
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        eprintln!(
+                            "[palex] warning: seamless image blob fetch failed for {}: {err}",
+                            item.id
+                        );
+                        return;
+                    }
+                };
+                if !coord.is_candidate_active(my_gen) {
+                    return;
+                }
+                if let Err(err) = coord
+                    .clipboard
+                    .attach_remote_image_bytes(&item.id, &bytes, Some(&item.mime))
+                {
+                    eprintln!(
+                        "[palex] warning: failed to attach remote image blob {}: {err}",
+                        item.id
+                    );
+                    return;
+                }
+                emit_clipboard(&coord.sink);
+            }
+
+            if !coord.is_candidate_active(my_gen) {
+                return;
+            }
+            let clipboard = Arc::clone(&coord.clipboard);
+            let item_id = item.id.clone();
+            let coord_blocking = Arc::clone(&coord);
+            let _ = tokio::task::spawn_blocking(move || {
+                if !coord_blocking.is_candidate_active(my_gen) {
+                    return;
+                }
+                coord_blocking.flush_local_before_replace();
+                if !coord_blocking.is_candidate_active(my_gen) {
+                    return;
+                }
+                if let Err(err) =
+                    clipboard.apply_remote_image_to_clipboard(&item_id, Some(start_token))
+                {
+                    eprintln!("[palex] warning: seamless image replace failed: {err}");
+                }
+            })
+            .await;
+        });
+    }
+
+    fn is_candidate_active(&self, my_gen: u64) -> bool {
+        self.is_session_current()
+            && !self.auto_replace.is_paused()
+            && self.auto_replace.current_gen() == my_gen
+    }
+
+    async fn fetch_blob_active(
+        &self,
+        sha256: &str,
+        preferred_device_id: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        let active = self
+            .active_handle
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+        match active {
+            Some(ActiveHandle::Relay(handle)) => handle
+                .fetch_blob(sha256)
+                .await
+                .map_err(|err| sanitize_message(&err.to_string(), None)),
+            Some(ActiveHandle::Lan(handle)) => handle
+                .fetch_blob(sha256, preferred_device_id)
+                .await
+                .map_err(|err| sanitize_message(&err.to_string(), None)),
+            None => Err("sync transport is no longer active".to_string()),
+        }
     }
 }
 
@@ -1382,7 +1815,7 @@ fn handle_remote_item_received(
     item: ClipItem,
     local_device_id: &str,
     clipboard: &Arc<ClipboardService>,
-    settings: &Arc<RwLock<AppSettings>>,
+    coordinator: &Arc<AutoReplaceCoordinator>,
     sink: &Arc<RwLock<Arc<dyn DesktopEventSink>>>,
 ) {
     if item.origin_device_id == local_device_id {
@@ -1390,20 +1823,7 @@ fn handle_remote_item_received(
     }
     match clipboard.upsert_remote_item(&item) {
         Ok(_stored) => {
-            let auto_copy = settings
-                .read()
-                .map(|s| s.auto_copy_remote_text)
-                .unwrap_or(false);
-            if auto_copy
-                && item.kind == ClipKind::Text
-                && let Some(text) = item.inline_text.as_deref()
-                && !text.is_empty()
-            {
-                // Arms EchoGuard inside ClipboardService so local watcher never echoes back.
-                if let Err(err) = clipboard.copy_plain_text(text, true) {
-                    eprintln!("[palex] warning: auto-copy remote text failed: {err}");
-                }
-            }
+            coordinator.maybe_apply_remote(&item, RemoteDeliveryMode::Live);
             emit_clipboard(sink);
         }
         Err(err) => {
@@ -1428,14 +1848,22 @@ fn handle_remote_item_deleted(
 struct ClipboardRemoteApplier {
     local_device_id: String,
     clipboard: Arc<ClipboardService>,
-    settings: Arc<RwLock<AppSettings>>,
     sink: Arc<RwLock<Arc<dyn DesktopEventSink>>>,
+    coordinator: Arc<AutoReplaceCoordinator>,
     generation: Arc<AtomicU64>,
     expected_gen: u64,
 }
 
 impl RemoteEventApplier for ClipboardRemoteApplier {
     fn apply_remote_item(&self, item: &ClipItem) -> Result<(), String> {
+        self.apply_remote_item_with_mode(item, RemoteDeliveryMode::Live)
+    }
+
+    fn apply_remote_item_with_mode(
+        &self,
+        item: &ClipItem,
+        mode: RemoteDeliveryMode,
+    ) -> Result<(), String> {
         if self.generation.load(Ordering::Acquire) != self.expected_gen {
             return Err("sync session superseded".to_string());
         }
@@ -1446,23 +1874,25 @@ impl RemoteEventApplier for ClipboardRemoteApplier {
             .upsert_remote_item(item)
             .map_err(|err| format!("failed to persist remote clip item: {err}"))?;
 
-        let auto_copy = self
-            .settings
-            .read()
-            .map(|s| s.auto_copy_remote_text)
-            .unwrap_or(false);
-        if auto_copy
-            && item.kind == ClipKind::Text
-            && let Some(text) = item.inline_text.as_deref()
-            && !text.is_empty()
-        {
-            // Arms EchoGuard inside ClipboardService so local watcher never echoes back.
-            if let Err(err) = self.clipboard.copy_plain_text(text, true) {
-                eprintln!("[palex] warning: auto-copy remote text failed: {err}");
-            }
+        // CatchUp items persist to SQLite first and are evaluated ONCE after batch completion
+        // inside `on_sync_batch_complete` to prevent reconnect clipboard storms.
+        if mode == RemoteDeliveryMode::Live {
+            self.coordinator.maybe_apply_remote(item, mode);
         }
         emit_clipboard(&self.sink);
         Ok(())
+    }
+
+    fn on_sync_batch_complete(&self, latest_remote_item: Option<&ClipItem>) {
+        if self.generation.load(Ordering::Acquire) != self.expected_gen {
+            return;
+        }
+        if let Some(latest) = latest_remote_item
+            && latest.origin_device_id != self.local_device_id
+        {
+            self.coordinator
+                .maybe_apply_remote(latest, RemoteDeliveryMode::CatchUp);
+        }
     }
 
     fn apply_remote_delete(&self, id: &str, _seq: u64) -> Result<(), String> {
@@ -1515,7 +1945,12 @@ fn read_persisted_sync_counters(sync_state_path: &Path) -> (u64, usize) {
     }
 }
 
-fn map_relay_status(status: &SyncStatus, latest_seq: u64, pending_count: usize) -> SyncStatusDto {
+fn map_relay_status(
+    status: &SyncStatus,
+    latest_seq: u64,
+    pending_count: usize,
+    auto_replace_paused: bool,
+) -> SyncStatusDto {
     match status {
         SyncStatus::Disabled => SyncStatusDto {
             mode: SyncMode::Relay,
@@ -1527,6 +1962,7 @@ fn map_relay_status(status: &SyncStatus, latest_seq: u64, pending_count: usize) 
             listen_port: None,
             peers: Vec::new(),
             message: None,
+            auto_replace_paused,
         },
         SyncStatus::Connecting => SyncStatusDto {
             mode: SyncMode::Relay,
@@ -1538,6 +1974,7 @@ fn map_relay_status(status: &SyncStatus, latest_seq: u64, pending_count: usize) 
             listen_port: None,
             peers: Vec::new(),
             message: None,
+            auto_replace_paused,
         },
         SyncStatus::Connected {
             latest_seq: seq,
@@ -1552,6 +1989,7 @@ fn map_relay_status(status: &SyncStatus, latest_seq: u64, pending_count: usize) 
             listen_port: None,
             peers: Vec::new(),
             message: None,
+            auto_replace_paused,
         },
         SyncStatus::Reconnecting { message, .. } => SyncStatusDto {
             mode: SyncMode::Relay,
@@ -1563,6 +2001,7 @@ fn map_relay_status(status: &SyncStatus, latest_seq: u64, pending_count: usize) 
             listen_port: None,
             peers: Vec::new(),
             message: Some(sanitize_message(message, None)),
+            auto_replace_paused,
         },
         SyncStatus::AuthError { message } => SyncStatusDto {
             mode: SyncMode::Relay,
@@ -1574,11 +2013,12 @@ fn map_relay_status(status: &SyncStatus, latest_seq: u64, pending_count: usize) 
             listen_port: None,
             peers: Vec::new(),
             message: Some(sanitize_message(message, None)),
+            auto_replace_paused,
         },
     }
 }
 
-fn map_lan_status(status: &LanStatus) -> SyncStatusDto {
+fn map_lan_status(status: &LanStatus, auto_replace_paused: bool) -> SyncStatusDto {
     match status {
         LanStatus::Disabled => SyncStatusDto {
             mode: SyncMode::LanP2p,
@@ -1590,6 +2030,7 @@ fn map_lan_status(status: &LanStatus) -> SyncStatusDto {
             listen_port: None,
             peers: Vec::new(),
             message: None,
+            auto_replace_paused,
         },
         LanStatus::Listening { listen_port, peers } => {
             let mapped_peers: Vec<LanPeerDto> =
@@ -1604,6 +2045,7 @@ fn map_lan_status(status: &LanStatus) -> SyncStatusDto {
                 listen_port: Some(*listen_port),
                 peers: mapped_peers,
                 message: None,
+                auto_replace_paused,
             }
         }
         LanStatus::Connected {
@@ -1624,6 +2066,7 @@ fn map_lan_status(status: &LanStatus) -> SyncStatusDto {
                 listen_port: Some(*listen_port),
                 peers: mapped_peers,
                 message: None,
+                auto_replace_paused,
             }
         }
         LanStatus::Error { message } => SyncStatusDto {
@@ -1636,6 +2079,7 @@ fn map_lan_status(status: &LanStatus) -> SyncStatusDto {
             listen_port: None,
             peers: Vec::new(),
             message: Some(sanitize_message(message, None)),
+            auto_replace_paused,
         },
     }
 }
@@ -1699,11 +2143,14 @@ mod tests {
             last_seen_ms: 1_795_755_000_000,
             discovered_via: LanDiscoverySource::Multicast,
         };
-        let dto = map_lan_status(&LanStatus::Connected {
-            listen_port: 48787,
-            latency_ms: Some(2),
-            peers: vec![peer],
-        });
+        let dto = map_lan_status(
+            &LanStatus::Connected {
+                listen_port: 48787,
+                latency_ms: Some(2),
+                peers: vec![peer],
+            },
+            false,
+        );
         assert_eq!(dto.mode, SyncMode::LanP2p);
         assert_eq!(dto.state, SyncStateKind::Connected);
         assert_eq!(dto.connected_peers, 1);

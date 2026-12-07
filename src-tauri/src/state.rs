@@ -550,6 +550,8 @@ impl DesktopState {
 
     /// Handles a locally captured clipboard item from `ClipboardWatcher`: notifies UI and pushes to sync.
     pub fn on_local_clip_captured(&self, item: StoredClipItem) {
+        self.sync_manager
+            .note_local_clip_captured(item.created_at_ms);
         if let Ok(guard) = self.event_sink.read() {
             guard.emit_clipboard_updated();
         }
@@ -563,6 +565,8 @@ impl DesktopState {
             .poll_once()
             .map_err(|err| format!("failed to poll clipboard: {err}"))?;
         if let CaptureOutcome::Captured(ref item) = outcome {
+            self.sync_manager
+                .note_local_clip_captured(item.created_at_ms);
             if let Ok(guard) = self.event_sink.read() {
                 guard.emit_clipboard_updated();
             }
@@ -889,23 +893,33 @@ impl DesktopState {
                 .clipboard
                 .get_item(raw_id)
                 .map_err(|err| format!("failed to read clipboard item: {err}"))?;
-            if let Some(item) = maybe_item
-                && item.kind == ClipKind::Image
-            {
-                let needs_fetch = match item.blob_path.as_deref() {
-                    Some(path) => !Path::new(path).is_file(),
-                    None => true,
-                };
-                if needs_fetch {
+            if let Some(item) = maybe_item {
+                if item.kind == ClipKind::Image {
+                    let needs_fetch = match item.blob_path.as_deref() {
+                        Some(path) => !Path::new(path).is_file(),
+                        None => true,
+                    };
+                    if needs_fetch {
+                        let preferred_device = (!item.origin_device_id.trim().is_empty())
+                            .then_some(item.origin_device_id.as_str());
+                        let bytes = self
+                            .sync_manager
+                            .fetch_blob(&item.sha256, preferred_device)
+                            .await?;
+                        self.clipboard
+                            .attach_remote_image_bytes(&item.id, &bytes, Some(&item.mime))
+                            .map_err(|err| format!("failed to store fetched remote image: {err}"))?;
+                    }
+                } else if item.kind == ClipKind::Text && !is_text_entry_complete_fast(&item) {
                     let preferred_device = (!item.origin_device_id.trim().is_empty())
                         .then_some(item.origin_device_id.as_str());
-                    let bytes = self
+                    if let Ok(bytes) = self
                         .sync_manager
                         .fetch_blob(&item.sha256, preferred_device)
-                        .await?;
-                    self.clipboard
-                        .attach_remote_image_bytes(&item.id, &bytes, Some(&item.mime))
-                        .map_err(|err| format!("failed to store fetched remote image: {err}"))?;
+                        .await
+                    {
+                        let _ = self.clipboard.attach_remote_text_bytes(&item.id, &bytes);
+                    }
                 }
             }
         }
@@ -1362,6 +1376,11 @@ impl DesktopState {
     /// Returns live sync status DTO.
     pub fn get_sync_status(&self) -> SyncStatusDto {
         self.sync_manager.status()
+    }
+
+    /// Toggles runtime pause for seamless remote OS clipboard replacement.
+    pub fn set_auto_replace_paused(&self, paused: bool) -> SyncStatusDto {
+        self.sync_manager.set_auto_replace_paused(paused)
     }
 
     /// Returns currently discovered and connected LAN P2P peers.

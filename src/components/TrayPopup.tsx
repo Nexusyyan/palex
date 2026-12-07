@@ -45,6 +45,7 @@ interface TrayPopupProps {
   updateStatus?: UpdateStatusDto;
   resolvedTheme: ResolvedTheme;
   onUpdateSettings: (next: AppSettings, toastMessage?: string) => Promise<void>;
+  onSetAutoReplacePaused: (paused: boolean) => Promise<void>;
   onOpenPalette: () => void;
   onOpenSettings: (section?: SettingsSectionId) => void;
   onRefreshState: () => Promise<void>;
@@ -57,6 +58,7 @@ export function TrayPopup({
   updateStatus,
   resolvedTheme,
   onUpdateSettings,
+  onSetAutoReplacePaused,
   onOpenPalette,
   onOpenSettings,
   onRefreshState,
@@ -226,6 +228,10 @@ export function TrayPopup({
     );
   };
 
+  const handleToggleAutoReplacePause = () => {
+    void onSetAutoReplacePaused(!Boolean(syncStatus.autoReplacePaused));
+  };
+
   const handleThemeChange = (nextTheme: ThemeMode) => {
     if (nextTheme === settings.theme) return;
     void onUpdateSettings({ ...settings, theme: nextTheme });
@@ -346,6 +352,35 @@ export function TrayPopup({
                 { value: "lan_p2p", label: t("settings.syncFields.modeLanLabel") },
               ]}
             />
+
+            {settings.syncEnabled && settings.autoReplaceMode !== "off" && (
+              <div className="palex-tray-subrow">
+                <div className="palex-tray-card-label">
+                  <span className="palex-tray-sub-title">{t("tray.autoReplaceTitle")}</span>
+                  <span
+                    className={`palex-tag ${
+                      syncStatus.autoReplacePaused ? "palex-tag--butter" : "palex-tag--sage"
+                    }`}
+                  >
+                    {syncStatus.autoReplacePaused
+                      ? t("tray.autoReplacePaused")
+                      : t("tray.autoReplaceActive")}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={!syncStatus.autoReplacePaused}
+                  aria-label={t("tray.autoReplaceToggleAria")}
+                  className="palex-switch-pill"
+                  onClick={handleToggleAutoReplacePause}
+                >
+                  <span className="palex-switch-track">
+                    <span className="palex-switch-knob" />
+                  </span>
+                </button>
+              </div>
+            )}
 
             {hasSyncFault && (
               <button

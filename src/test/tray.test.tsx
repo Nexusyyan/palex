@@ -129,4 +129,67 @@ describe("Custom Warm Paper Tray Popover", () => {
     render(<App initialView="tray" />);
     expect(await screen.findByText("v0.1.2")).toBeInTheDocument();
   });
+
+  it("toggles runtime seamless auto-replace pause in tray when sync and auto-replace are active", async () => {
+    const user = userEvent.setup();
+    mockBackend.reset({
+      settings: {
+        theme: "light",
+        locale: "en",
+        syncEnabled: true,
+        syncMode: "relay",
+        autoReplaceMode: "text_and_images",
+      },
+      syncStatus: {
+        mode: "relay",
+        state: "connected",
+        latestSeq: 12,
+        latencyMs: 5,
+        pendingCount: 0,
+        connectedPeers: 0,
+        listenPort: null,
+        peers: [],
+        message: null,
+        autoReplacePaused: false,
+      },
+    });
+
+    render(<App initialView="tray" />);
+
+    const pauseSwitch = await screen.findByRole("switch", {
+      name: "Toggle seamless clipboard replacement",
+    });
+    expect(pauseSwitch).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText("Active")).toBeInTheDocument();
+
+    await user.click(pauseSwitch);
+    await waitFor(() => {
+      expect(pauseSwitch).toHaveAttribute("aria-checked", "false");
+      expect(screen.getByText("Paused")).toBeInTheDocument();
+    });
+
+    await user.click(pauseSwitch);
+    await waitFor(() => {
+      expect(pauseSwitch).toHaveAttribute("aria-checked", "true");
+      expect(screen.getByText("Active")).toBeInTheDocument();
+    });
+  });
+
+  it("hides seamless auto-replace toggle in tray when autoReplaceMode is off", async () => {
+    mockBackend.reset({
+      settings: {
+        theme: "light",
+        locale: "en",
+        syncEnabled: true,
+        syncMode: "relay",
+        autoReplaceMode: "off",
+      },
+    });
+
+    render(<App initialView="tray" />);
+    expect(await screen.findByLabelText("Palex system tray controls")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("switch", { name: "Toggle seamless clipboard replacement" }),
+    ).not.toBeInTheDocument();
+  });
 });

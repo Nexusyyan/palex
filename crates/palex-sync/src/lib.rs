@@ -9,7 +9,8 @@ pub mod lan;
 
 pub use blob_client::{ConnectionTestReport, RelayBlobClient, UploadResult};
 pub use client::{
-    RemoteEventApplier, SyncClient, SyncEvent, SyncHandle, SyncStatus, compute_backoff_ms,
+    RemoteDeliveryMode, RemoteEventApplier, SyncClient, SyncEvent, SyncHandle, SyncStatus,
+    compute_backoff_ms,
 };
 pub use config::{
     AUTH_PROBE_DIGEST, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_HTTP_TIMEOUT_SECS,

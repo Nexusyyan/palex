@@ -32,7 +32,7 @@ pub const TRAY_POPUP_LABEL: &str = "tray-popup";
 pub const TRAY_POPUP_WIDTH: f64 = 312.0;
 
 /// Logical height of the custom tray popover in CSS pixels.
-pub const TRAY_POPUP_HEIGHT: f64 = 456.0;
+pub const TRAY_POPUP_HEIGHT: f64 = 496.0;
 
 const TRAY_ANCHOR_MARGIN_LOGICAL: f64 = 10.0;
 
@@ -83,7 +83,7 @@ pub fn tray_icon_state_for_sync(status: &SyncStatusDto) -> (bool, bool) {
 
 /// Formats a concise human-readable tray tooltip reflecting current sync state.
 pub fn format_tray_tooltip(status: &SyncStatusDto) -> String {
-    match status.state {
+    let base = match status.state {
         SyncStateKind::Connected => match status.mode {
             SyncMode::LanP2p => {
                 if status.connected_peers == 1 {
@@ -101,6 +101,11 @@ pub fn format_tray_tooltip(status: &SyncStatusDto) -> String {
         SyncStateKind::Reconnecting => "Palex - Sync Reconnecting".to_string(),
         SyncStateKind::AuthError => "Palex - Sync Auth Error".to_string(),
         SyncStateKind::Disabled => "Palex - Local Ready".to_string(),
+    };
+    if status.auto_replace_paused && status.state == SyncStateKind::Connected {
+        format!("{base} (Auto-Replace Paused)")
+    } else {
+        base
     }
 }
 
@@ -400,8 +405,8 @@ mod tests {
         let (x, y) = compute_tray_popup_position(1850.0, 1060.0, 0, 0, 1920, 1040, 1.0);
         // Right-clamped: 1920 - 312 - 10 = 1598
         assert_eq!(x, 1598);
-        // Anchored above click and clamped inside work_area: 1040 - 456 - 10 = 574
-        assert_eq!(y, 574);
+        // Anchored above click and clamped inside work_area: 1040 - 496 - 10 = 534
+        assert_eq!(y, 534);
     }
 
     #[test]

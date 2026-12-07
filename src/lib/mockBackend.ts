@@ -1,6 +1,7 @@
 import type {
   AppSettings,
   AutoClearSearchMode,
+  AutoReplaceClipboardMode,
   CancelStreamTaskParams,
   CancelStreamTaskResponse,
   ClearProviderSecretParams,
@@ -1477,6 +1478,19 @@ function buildManualPeerDtos(manualPeers: string[], nowMs: number): LanPeerDto[]
   });
 }
 
+const DEFAULT_AUTO_REPLACE_MAX_IMAGE_MB = 4;
+
+function isAutoReplaceClipboardMode(value: unknown): value is AutoReplaceClipboardMode {
+  return value === "off" || value === "text_only" || value === "text_and_images";
+}
+
+function clampAutoReplaceMaxImageMb(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.max(1, Math.min(20, Math.round(value)));
+  }
+  return DEFAULT_AUTO_REPLACE_MAX_IMAGE_MB;
+}
+
 function isAutoClearSearchMode(value: unknown): value is AutoClearSearchMode {
   return (
     value === "immediately" ||
@@ -1502,7 +1516,10 @@ function createDefaultSettings(): AppSettings {
     syncMode: "relay",
     relayUrl: "",
     deviceId: "mac-studio01",
-    autoCopyRemoteText: false,
+    autoCopyRemoteText: true,
+    autoReplaceMode: "text_and_images",
+    autoReplaceMaxImageMb: DEFAULT_AUTO_REPLACE_MAX_IMAGE_MB,
+    autoReplaceCatchup: false,
     hasSyncToken: false,
     lanPort: DEFAULT_LAN_PORT,
     lanDiscoveryEnabled: true,
@@ -1549,6 +1566,15 @@ function loadPersistedSettings(): AppSettings {
         parsed.syncMode === "relay" || parsed.syncMode === "lan_p2p"
           ? parsed.syncMode
           : defaults.syncMode;
+      const resolvedAutoReplaceMode: AutoReplaceClipboardMode = isAutoReplaceClipboardMode(
+        parsed.autoReplaceMode,
+      )
+        ? parsed.autoReplaceMode
+        : typeof parsed.autoCopyRemoteText === "boolean"
+          ? parsed.autoCopyRemoteText
+            ? "text_and_images"
+            : "off"
+          : defaults.autoReplaceMode;
       base = {
         theme: validTheme,
         locale: validLocale,
@@ -1590,10 +1616,13 @@ function loadPersistedSettings(): AppSettings {
           typeof parsed.deviceId === "string" && parsed.deviceId.trim()
             ? parsed.deviceId.trim()
             : defaults.deviceId,
-        autoCopyRemoteText:
-          typeof parsed.autoCopyRemoteText === "boolean"
-            ? parsed.autoCopyRemoteText
-            : defaults.autoCopyRemoteText,
+        autoCopyRemoteText: resolvedAutoReplaceMode !== "off",
+        autoReplaceMode: resolvedAutoReplaceMode,
+        autoReplaceMaxImageMb: clampAutoReplaceMaxImageMb(parsed.autoReplaceMaxImageMb),
+        autoReplaceCatchup:
+          typeof parsed.autoReplaceCatchup === "boolean"
+            ? parsed.autoReplaceCatchup
+            : defaults.autoReplaceCatchup,
         hasSyncToken: false,
         lanPort: clampLanPort(parsed.lanPort),
         lanDiscoveryEnabled:
@@ -1680,8 +1709,15 @@ function persistSettings(settings: AppSettings): void {
   }
 }
 
+function resolveInitialPreviewAutoReplacePaused(): boolean {
+  if (typeof window === "undefined") return false;
+  const raw = new URLSearchParams(window.location.search).get("autoReplacePaused");
+  return raw === "true" || raw === "1";
+}
+
 function resolveInitialPreviewSyncStatus(settings: AppSettings): SyncStatusDto {
   const mode = settings.syncMode;
+  const autoReplacePaused = resolveInitialPreviewAutoReplacePaused();
   if (typeof window !== "undefined") {
     const params = new URLSearchParams(window.location.search);
     const raw = params.get("syncState") as SyncStateKind | null;
@@ -1701,6 +1737,7 @@ function resolveInitialPreviewSyncStatus(settings: AppSettings): SyncStatusDto {
           listenPort: settings.lanPort,
           peers,
           message: null,
+          autoReplacePaused,
         };
       }
       if (raw === "connecting") {
@@ -1714,6 +1751,7 @@ function resolveInitialPreviewSyncStatus(settings: AppSettings): SyncStatusDto {
           listenPort: settings.lanPort,
           peers: [],
           message: null,
+          autoReplacePaused,
         };
       }
       if (raw === "auth_error") {
@@ -1727,6 +1765,7 @@ function resolveInitialPreviewSyncStatus(settings: AppSettings): SyncStatusDto {
           listenPort: settings.lanPort,
           peers: [],
           message: "LAN peer rejected pairing key (handshake auth failed)",
+          autoReplacePaused,
         };
       }
     } else {
@@ -1741,6 +1780,7 @@ function resolveInitialPreviewSyncStatus(settings: AppSettings): SyncStatusDto {
           listenPort: null,
           peers: [],
           message: null,
+          autoReplacePaused,
         };
       }
       if (raw === "reconnecting") {
@@ -1754,6 +1794,7 @@ function resolveInitialPreviewSyncStatus(settings: AppSettings): SyncStatusDto {
           listenPort: null,
           peers: [],
           message: "Relay unreachable; retrying with backoff",
+          autoReplacePaused,
         };
       }
       if (raw === "auth_error") {
@@ -1767,6 +1808,7 @@ function resolveInitialPreviewSyncStatus(settings: AppSettings): SyncStatusDto {
           listenPort: null,
           peers: [],
           message: "Relay rejected Bearer token (401 unauthorized)",
+          autoReplacePaused,
         };
       }
       if (raw === "connecting") {
@@ -1780,6 +1822,7 @@ function resolveInitialPreviewSyncStatus(settings: AppSettings): SyncStatusDto {
           listenPort: null,
           peers: [],
           message: null,
+          autoReplacePaused,
         };
       }
     }
@@ -1794,6 +1837,7 @@ function resolveInitialPreviewSyncStatus(settings: AppSettings): SyncStatusDto {
     listenPort: null,
     peers: [],
     message: null,
+    autoReplacePaused,
   };
 }
 
@@ -1915,6 +1959,7 @@ class MockPalexBackend {
       ? "palex-demo-94k2-m7p3"
       : null;
   private providerSecrets = new Map<string, string>();
+  private autoReplacePaused = resolveInitialPreviewAutoReplacePaused();
   private syncStatus: SyncStatusDto = resolveInitialPreviewSyncStatus(this.settings);
   private updateStatus: UpdateStatusDto = resolveInitialPreviewUpdateStatus();
   private readonly clipboardListeners = new Set<ClipboardListener>();
@@ -1978,9 +2023,25 @@ class MockPalexBackend {
         hasDeeplKey: this.providerSecrets.has("translator:deepl_api_key"),
       },
     );
+    const resolvedAutoReplaceMode: AutoReplaceClipboardMode = isAutoReplaceClipboardMode(
+      overrides?.settings?.autoReplaceMode,
+    )
+      ? overrides.settings.autoReplaceMode
+      : typeof overrides?.settings?.autoCopyRemoteText === "boolean"
+        ? overrides.settings.autoCopyRemoteText
+          ? "text_and_images"
+          : "off"
+        : defaults.autoReplaceMode;
     this.settings = {
       ...defaults,
       ...overrides?.settings,
+      autoReplaceMode: resolvedAutoReplaceMode,
+      autoCopyRemoteText: resolvedAutoReplaceMode !== "off",
+      autoReplaceMaxImageMb: clampAutoReplaceMaxImageMb(
+        overrides?.settings?.autoReplaceMaxImageMb ?? defaults.autoReplaceMaxImageMb,
+      ),
+      autoReplaceCatchup:
+        overrides?.settings?.autoReplaceCatchup ?? defaults.autoReplaceCatchup,
       denylistApps: overrides?.settings?.denylistApps
         ? [...overrides.settings.denylistApps]
         : [...defaults.denylistApps],
@@ -1992,10 +2053,14 @@ class MockPalexBackend {
       hasLanSecret: this.lanSecret !== null,
       extensions: normalizedExt,
     };
+    this.autoReplacePaused = overrides?.syncStatus
+      ? Boolean(overrides.syncStatus.autoReplacePaused)
+      : resolveInitialPreviewAutoReplacePaused();
     this.syncStatus = overrides?.syncStatus
       ? {
           ...overrides.syncStatus,
           peers: overrides.syncStatus.peers.map((p) => ({ ...p })),
+          autoReplacePaused: this.autoReplacePaused,
         }
       : resolveInitialPreviewSyncStatus(this.settings);
     this.updateStatus = overrides?.updateStatus
@@ -2071,9 +2136,11 @@ class MockPalexBackend {
   }
 
   setSyncStatusForTest(next: SyncStatusDto): void {
+    this.autoReplacePaused = Boolean(next.autoReplacePaused);
     this.syncStatus = {
       ...next,
       peers: next.peers.map((p) => ({ ...p })),
+      autoReplacePaused: this.autoReplacePaused,
     };
     this.emitSyncStatus();
   }
@@ -2126,6 +2193,7 @@ class MockPalexBackend {
     return {
       ...this.syncStatus,
       peers: this.syncStatus.peers.map((p) => ({ ...p })),
+      autoReplacePaused: this.autoReplacePaused,
     };
   }
 
@@ -4427,6 +4495,13 @@ class MockPalexBackend {
     const cleanedDeviceId = params.settings.deviceId.trim() || this.settings.deviceId;
     const nextMode: SyncMode =
       params.settings.syncMode === "lan_p2p" ? "lan_p2p" : "relay";
+    const nextAutoReplaceMode: AutoReplaceClipboardMode = isAutoReplaceClipboardMode(
+      params.settings.autoReplaceMode,
+    )
+      ? params.settings.autoReplaceMode
+      : params.settings.autoCopyRemoteText
+        ? "text_only"
+        : "off";
     const normalizedExt = normalizeExtensionsSettings(
       params.settings.extensions ?? this.settings.extensions,
       {
@@ -4449,6 +4524,10 @@ class MockPalexBackend {
       autoCheckUpdates: Boolean(params.settings.autoCheckUpdates),
       relayUrl: params.settings.relayUrl.trim(),
       deviceId: cleanedDeviceId,
+      autoReplaceMode: nextAutoReplaceMode,
+      autoCopyRemoteText: nextAutoReplaceMode !== "off",
+      autoReplaceMaxImageMb: clampAutoReplaceMaxImageMb(params.settings.autoReplaceMaxImageMb),
+      autoReplaceCatchup: Boolean(params.settings.autoReplaceCatchup),
       hasSyncToken: this.syncToken !== null,
       lanPort: clampLanPort(params.settings.lanPort),
       lanDiscoveryEnabled: Boolean(params.settings.lanDiscoveryEnabled),
@@ -4463,6 +4542,16 @@ class MockPalexBackend {
   }
 
   getSyncStatus(): SyncStatusDto {
+    return this.cloneSyncStatus();
+  }
+
+  setAutoReplacePaused(paused: boolean): SyncStatusDto {
+    this.autoReplacePaused = Boolean(paused);
+    this.syncStatus = {
+      ...this.syncStatus,
+      autoReplacePaused: this.autoReplacePaused,
+    };
+    this.emitSyncStatus();
     return this.cloneSyncStatus();
   }
 

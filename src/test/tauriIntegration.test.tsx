@@ -59,7 +59,10 @@ function makeDefaultTauriSettings(overrides: Record<string, unknown> = {}) {
     syncMode: "relay",
     relayUrl: "",
     deviceId: "mac-a1b2c3d4",
-    autoCopyRemoteText: false,
+    autoCopyRemoteText: true,
+    autoReplaceMode: "text_and_images",
+    autoReplaceMaxImageMb: 4,
+    autoReplaceCatchup: false,
     hasSyncToken: false,
     lanPort: 48787,
     lanDiscoveryEnabled: true,
@@ -80,6 +83,7 @@ function makeDefaultTauriSyncStatus(overrides: Partial<SyncStatusDto> = {}): Syn
     listenPort: null,
     peers: [],
     message: null,
+    autoReplacePaused: false,
     ...overrides,
   };
 }
@@ -1704,6 +1708,72 @@ describe("Tauri runtime integration", () => {
     });
     await waitFor(() => {
       expect(screen.getByRole("tab", { name: /^All$/i })).toHaveAttribute("aria-selected", "true");
+    });
+  });
+
+  it("invokes set_auto_replace_paused from TrayPopup and allows resuming from Settings", async () => {
+    const user = userEvent.setup();
+    setTauriRuntime(true);
+    window.history.replaceState(null, "", "/?view=tray&locale=en");
+
+    let pausedState = false;
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_settings") {
+        return makeDefaultTauriSettings({
+          syncEnabled: true,
+          autoReplaceMode: "text_and_images",
+        });
+      }
+      if (cmd === "get_sync_status") {
+        return makeDefaultTauriSyncStatus({
+          state: "connected",
+          autoReplacePaused: pausedState,
+        });
+      }
+      if (cmd === "set_auto_replace_paused") {
+        pausedState = Boolean(args?.paused);
+        return makeDefaultTauriSyncStatus({
+          state: "connected",
+          autoReplacePaused: pausedState,
+        });
+      }
+      if (cmd === "search_palette") {
+        return {
+          items: [],
+          totalCount: 0,
+          indexedAppCount: 4,
+          clipboardCount: 2,
+          pinnedCount: 0,
+          hasMore: false,
+          commandCount: 0,
+        };
+      }
+      return undefined;
+    });
+
+    const { unmount } = render(<App initialView="tray" />);
+    const toggle = await screen.findByRole("switch", {
+      name: "Toggle seamless clipboard replacement",
+    });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText("Active")).toBeInTheDocument();
+
+    await user.click(toggle);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("set_auto_replace_paused", { paused: true });
+      expect(toggle).toHaveAttribute("aria-checked", "false");
+      expect(screen.getByText("Paused")).toBeInTheDocument();
+    });
+    unmount();
+
+    // Open Settings -> Sync and verify paused badge + Resume button unpauses via IPC.
+    window.history.replaceState(null, "", "/?view=settings&section=sync&locale=en");
+    render(<App initialView="settings" />);
+    expect(await screen.findByText("Paused in tray")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Resume" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("set_auto_replace_paused", { paused: false });
+      expect(screen.queryByText("Paused in tray")).not.toBeInTheDocument();
     });
   });
 });

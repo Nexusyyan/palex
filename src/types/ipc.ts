@@ -46,6 +46,8 @@ export interface PaletteOpenedEvent {
 
 export type SyncMode = "relay" | "lan_p2p";
 
+export type AutoReplaceClipboardMode = "off" | "text_only" | "text_and_images";
+
 export type LanDiscoverySource = "multicast" | "manual";
 
 export type SyncStateKind =
@@ -325,6 +327,9 @@ export interface AppSettings {
   relayUrl: string;
   deviceId: string;
   autoCopyRemoteText: boolean;
+  autoReplaceMode: AutoReplaceClipboardMode;
+  autoReplaceMaxImageMb: number;
+  autoReplaceCatchup: boolean;
   hasSyncToken: boolean;
   lanPort: number;
   lanDiscoveryEnabled: boolean;
@@ -370,6 +375,7 @@ export interface SyncStatusDto {
   listenPort?: number | null;
   peers: LanPeerDto[];
   message?: string | null;
+  autoReplacePaused?: boolean;
 }
 
 export type SettingFieldKind =

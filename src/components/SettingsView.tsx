@@ -16,6 +16,7 @@ import { DEFAULT_DENYLIST_APPS } from "../lib/mockBackend";
 import type {
   AppSettings,
   AutoClearSearchMode,
+  AutoReplaceClipboardMode,
   LocaleCode,
   OriginPlatform,
   ResolvedTheme,
@@ -130,6 +131,7 @@ interface SettingsViewProps {
   resolvedTheme: ResolvedTheme;
   onSectionChange: (next: SettingsSectionId) => void;
   onUpdateSettings: (next: AppSettings, toastMessage?: string) => Promise<void>;
+  onSetAutoReplacePaused: (paused: boolean) => Promise<void>;
   onRefreshState: () => Promise<void>;
   onCheckForUpdates: () => Promise<void>;
   onInstallUpdate: () => Promise<void>;
@@ -158,6 +160,7 @@ export function SettingsView({
   resolvedTheme,
   onSectionChange,
   onUpdateSettings,
+  onSetAutoReplacePaused,
   onRefreshState,
   onCheckForUpdates,
   onInstallUpdate,
@@ -421,13 +424,41 @@ export function SettingsView({
     );
   };
 
-  const handleToggleAutoCopy = () => {
+  const handleAutoReplaceModeChange = (nextMode: AutoReplaceClipboardMode) => {
+    if (nextMode === settings.autoReplaceMode) return;
     void onUpdateSettings(
       {
         ...settings,
         relayUrl: relayUrlDraft.trim(),
         deviceId: deviceIdDraft.trim() || settings.deviceId,
-        autoCopyRemoteText: !settings.autoCopyRemoteText,
+        autoReplaceMode: nextMode,
+        autoCopyRemoteText: nextMode !== "off",
+      },
+      t("toast.settingsSaved"),
+    );
+  };
+
+  const handleAutoReplaceMaxImageChange = (nextRaw: string) => {
+    const nextMb = Number(nextRaw);
+    if (!Number.isFinite(nextMb) || nextMb === settings.autoReplaceMaxImageMb) return;
+    void onUpdateSettings(
+      {
+        ...settings,
+        relayUrl: relayUrlDraft.trim(),
+        deviceId: deviceIdDraft.trim() || settings.deviceId,
+        autoReplaceMaxImageMb: nextMb,
+      },
+      t("toast.settingsSaved"),
+    );
+  };
+
+  const handleToggleAutoReplaceCatchup = () => {
+    void onUpdateSettings(
+      {
+        ...settings,
+        relayUrl: relayUrlDraft.trim(),
+        deviceId: deviceIdDraft.trim() || settings.deviceId,
+        autoReplaceCatchup: !settings.autoReplaceCatchup,
       },
       t("toast.settingsSaved"),
     );
@@ -1553,28 +1584,108 @@ export function SettingsView({
 
                   <div className="palex-card-row">
                     <div className="palex-field-info">
-                      <span className="palex-field-title">
-                        {t("settings.syncFields.autoCopyTitle")}
-                      </span>
+                      <div className="palex-callout-head">
+                        <span className="palex-field-title">
+                          {t("settings.syncFields.autoReplaceTitle")}
+                        </span>
+                        {syncStatus.autoReplacePaused && settings.autoReplaceMode !== "off" && (
+                          <span className="palex-inline-status-action">
+                            <span className="palex-tag palex-tag--butter">
+                              {t("settings.syncFields.autoReplacePausedBadge")}
+                            </span>
+                            <button
+                              type="button"
+                              className="palex-btn palex-btn--xs"
+                              onClick={() => void onSetAutoReplacePaused(false)}
+                            >
+                              {t("settings.syncFields.autoReplaceResumeButton")}
+                            </button>
+                          </span>
+                        )}
+                      </div>
                       <span className="palex-field-desc">
-                        {t("settings.syncFields.autoCopyDesc")}
+                        {t("settings.syncFields.autoReplaceDesc")}
                       </span>
                     </div>
                     <div className="palex-field-control">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={settings.autoCopyRemoteText}
-                        aria-label={t("settings.syncFields.autoCopyTitle")}
-                        className="palex-switch-pill"
-                        onClick={handleToggleAutoCopy}
-                      >
-                        <span className="palex-switch-track">
-                          <span className="palex-switch-knob" />
-                        </span>
-                      </button>
+                      <SegmentedControl<AutoReplaceClipboardMode>
+                        ariaLabel={t("settings.syncFields.autoReplaceTitle")}
+                        compact
+                        value={settings.autoReplaceMode}
+                        onChange={handleAutoReplaceModeChange}
+                        options={[
+                          {
+                            value: "off",
+                            label: t("settings.syncFields.autoReplaceModeOff"),
+                          },
+                          {
+                            value: "text_only",
+                            label: t("settings.syncFields.autoReplaceModeTextOnly"),
+                          },
+                          {
+                            value: "text_and_images",
+                            label: t("settings.syncFields.autoReplaceModeTextAndImages"),
+                          },
+                        ]}
+                      />
                     </div>
                   </div>
+
+                  {settings.autoReplaceMode === "text_and_images" && (
+                    <div className="palex-card-row">
+                      <div className="palex-field-info">
+                        <span className="palex-field-title">
+                          {t("settings.syncFields.autoReplaceMaxImageTitle")}
+                        </span>
+                        <span className="palex-field-desc">
+                          {t("settings.syncFields.autoReplaceMaxImageDesc")}
+                        </span>
+                      </div>
+                      <div className="palex-field-control">
+                        <SegmentedControl<string>
+                          ariaLabel={t("settings.syncFields.autoReplaceMaxImageTitle")}
+                          compact
+                          value={String(settings.autoReplaceMaxImageMb)}
+                          onChange={handleAutoReplaceMaxImageChange}
+                          options={Array.from(
+                            new Set([2, 4, 10, 20, settings.autoReplaceMaxImageMb]),
+                          )
+                            .sort((a, b) => a - b)
+                            .map((mb) => ({
+                              value: String(mb),
+                              label: t("settings.syncFields.autoReplaceImageSizeOption", { mb }),
+                            }))}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {settings.autoReplaceMode !== "off" && (
+                    <div className="palex-card-row">
+                      <div className="palex-field-info">
+                        <span className="palex-field-title">
+                          {t("settings.syncFields.autoReplaceCatchupTitle")}
+                        </span>
+                        <span className="palex-field-desc">
+                          {t("settings.syncFields.autoReplaceCatchupDesc")}
+                        </span>
+                      </div>
+                      <div className="palex-field-control">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={settings.autoReplaceCatchup}
+                          aria-label={t("settings.syncFields.autoReplaceCatchupTitle")}
+                          className="palex-switch-pill"
+                          onClick={handleToggleAutoReplaceCatchup}
+                        >
+                          <span className="palex-switch-track">
+                            <span className="palex-switch-knob" />
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <form className="palex-card-row palex-card-row--stacked" onSubmit={handleEndpointSubmit}>
                     <div className="palex-field-info">

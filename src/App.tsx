@@ -14,6 +14,7 @@ import {
   isTauriRuntime,
   openReleasePage,
   openSettingsWindow,
+  setAutoReplacePaused,
   subscribeSettingsSection,
   subscribeSettingsUpdated,
   subscribeSyncStatus,
@@ -115,7 +116,10 @@ function createFallbackSettings(): AppSettings {
     syncMode: "relay",
     relayUrl: "",
     deviceId: "mac-local",
-    autoCopyRemoteText: false,
+    autoCopyRemoteText: true,
+    autoReplaceMode: "text_and_images",
+    autoReplaceMaxImageMb: 4,
+    autoReplaceCatchup: false,
     hasSyncToken: false,
     lanPort: 48787,
     lanDiscoveryEnabled: true,
@@ -135,6 +139,7 @@ const DEFAULT_SYNC_STATUS: SyncStatusDto = {
   listenPort: null,
   peers: [],
   message: null,
+  autoReplacePaused: false,
 };
 
 const DEFAULT_UPDATE_STATUS: UpdateStatusDto = {
@@ -480,6 +485,25 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
     }
   }, [notify, settings.locale]);
 
+  const handleSetAutoReplacePaused = useCallback(
+    async (paused: boolean) => {
+      try {
+        const next = await setAutoReplacePaused(paused);
+        setSyncStatus(next);
+        notify(
+          translate(
+            settings.locale,
+            next.autoReplacePaused ? "toast.autoReplacePaused" : "toast.autoReplaceResumed",
+          ),
+        );
+      } catch (err) {
+        const detail = formatIpcError(err, translate(settings.locale, "palette.errorFallback"));
+        notify(detail);
+      }
+    },
+    [notify, settings.locale],
+  );
+
   return (
     <I18nProvider locale={settings.locale}>
       {view === "settings" ? (
@@ -491,6 +515,7 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
           resolvedTheme={resolvedTheme}
           onSectionChange={handleSectionChange}
           onUpdateSettings={handleUpdateSettings}
+          onSetAutoReplacePaused={handleSetAutoReplacePaused}
           onRefreshState={refreshSettingsAndSync}
           onCheckForUpdates={handleCheckForUpdates}
           onInstallUpdate={handleInstallUpdate}
@@ -505,6 +530,7 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
           updateStatus={updateStatus}
           resolvedTheme={resolvedTheme}
           onUpdateSettings={handleUpdateSettings}
+          onSetAutoReplacePaused={handleSetAutoReplacePaused}
           onOpenPalette={handleBackToPalette}
           onOpenSettings={handleOpenSettings}
           onRefreshState={refreshSettingsAndSync}

@@ -601,6 +601,18 @@ pub fn get_sync_status(state: State<'_, Arc<DesktopState>>) -> SyncStatusDto {
 }
 
 #[tauri::command]
+pub fn set_auto_replace_paused(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    paused: bool,
+) -> SyncStatusDto {
+    let status = state.set_auto_replace_paused(paused);
+    let _ = app.emit(EVENT_SYNC_STATUS, &status);
+    crate::tray::update_tray_from_sync(&app, &status);
+    status
+}
+
+#[tauri::command]
 pub async fn save_sync_token(
     app: AppHandle,
     state: State<'_, Arc<DesktopState>>,

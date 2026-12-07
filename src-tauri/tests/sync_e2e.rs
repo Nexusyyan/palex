@@ -11,11 +11,11 @@ use palex_clipboard::{
     CaptureOutcome, ClipboardConfig, ClipboardService, MemoryClipboardBackend,
 };
 use palex_core::{FrecencyStore, LauncherEngine};
-use palex_lib::settings::AppSettings;
+use palex_lib::settings::{AppSettings, AutoReplaceClipboardMode};
 use palex_lib::state::{DesktopState, ExecuteMode, PaletteCategory};
 use palex_lib::sync_manager::SyncStateKind;
 use palex_lib::token_store::MemoryTokenStore;
-use palex_protocol::{ClipKind, DevicePlatform};
+use palex_protocol::{ClipKind, DevicePlatform, MAX_INLINE_TEXT_BYTES};
 use palex_relay::{RelayConfig, start_server};
 use tempfile::TempDir;
 
@@ -80,11 +80,17 @@ impl TestDevice {
             None => Arc::new(MemoryTokenStore::new()),
         };
 
+        let auto_replace_mode = if auto_copy_remote_text {
+            AutoReplaceClipboardMode::TextOnly
+        } else {
+            AutoReplaceClipboardMode::Off
+        };
         let settings = AppSettings {
             sync_enabled,
             relay_url: relay_url.to_string(),
             device_id: device_id.to_string(),
             auto_copy_remote_text,
+            auto_replace_mode,
             ..AppSettings::default()
         };
 
@@ -1099,4 +1105,478 @@ async fn offline_image_copy_survives_restart_and_uploads_on_relay_recovery() {
         .shutdown()
         .await
         .expect("shutdown recovered relay");
+}
+
+fn encode_high_entropy_png(width: u32, height: u32) -> Vec<u8> {
+    let mut img = RgbaImage::new(width, height);
+    let mut seed: u64 = 0x51a7_9c3d_1234_5678;
+    for pixel in img.pixels_mut() {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let r = (seed >> 56) as u8;
+        let g = (seed >> 48) as u8;
+        let b = (seed >> 40) as u8;
+        *pixel = Rgba([r, g, b, 255]);
+    }
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+        .expect("encode high-entropy png");
+    out
+}
+
+#[tokio::test]
+async fn seamless_relay_auto_replace_large_text_thresholded_images_catchup_shield_and_pause() {
+    let relay_dir = tempfile::tempdir().expect("relay tempdir");
+    let token = "palex-seamless-e2e-token-2026";
+    let relay = start_server(RelayConfig::for_testing(
+        relay_dir.path().to_path_buf(),
+        token,
+    ))
+    .await
+    .expect("start relay");
+    let relay_url = format!("http://{}", relay.addr());
+
+    let dev_a = TestDevice::new(
+        "mac-sender-a",
+        DevicePlatform::Macos,
+        &relay_url,
+        Some(token),
+        true,
+        false,
+    );
+    let dev_b = TestDevice::new(
+        "win-receiver-b",
+        DevicePlatform::Windows,
+        &relay_url,
+        Some(token),
+        true,
+        true,
+    );
+
+    // Configure Device B for seamless TextAndImages with 1 MiB image cap and catch-up OFF.
+    let mut b_cfg = dev_b.state.get_settings().expect("get B settings");
+    b_cfg.auto_replace_mode = AutoReplaceClipboardMode::TextAndImages;
+    b_cfg.auto_replace_max_image_mb = 1;
+    b_cfg.auto_replace_catchup = false;
+    dev_b
+        .state
+        .update_settings_async(b_cfg.clone())
+        .await
+        .expect("configure B seamless mode");
+    dev_a.state.sync_manager().reconcile(false).await;
+
+    wait_until(Duration::from_secs(5), "both devices connected", || {
+        dev_a.state.get_sync_status().state == SyncStateKind::Connected
+            && dev_b.state.get_sync_status().state == SyncStateKind::Connected
+            && relay.server().connected_devices() == 2
+    })
+    .await;
+
+    // -------------------------------------------------------------------------
+    // 1. Pre-replace local flush preserves unpolled local copy before overwrite!
+    // -------------------------------------------------------------------------
+    let unpolled_local_b = "Unpolled local draft on B that must not be lost";
+    dev_b.backend.push_text(
+        unpolled_local_b,
+        vec!["CF_UNICODETEXT".to_string()],
+        Some("Notepad".to_string()),
+        None,
+    );
+    let incoming_live_1 = "Live remote clip #1 from A";
+    dev_a.backend.push_text(incoming_live_1, Vec::new(), Some("Notes".to_string()), None);
+    let clip_live_1 = match dev_a
+        .state
+        .poll_clipboard_once_and_sync()
+        .await
+        .expect("push live 1")
+    {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected capture, got {other:?}"),
+    };
+
+    wait_until(
+        Duration::from_secs(5),
+        "B replaced clipboard with live clip #1",
+        || dev_b.backend.written_texts().last().map(String::as_str) == Some(incoming_live_1),
+    )
+    .await;
+    assert!(
+        dev_b
+            .state
+            .clipboard()
+            .list_items(&palex_clipboard::ClipListQuery::default())
+            .expect("list B clips")
+            .iter()
+            .any(|item| item.inline_text.as_deref() == Some(unpolled_local_b)),
+        "unpolled local clipboard on B must be flushed into SQLite before seamless replace"
+    );
+    assert!(
+        dev_b
+            .state
+            .clipboard()
+            .get_item(&clip_live_1.id)
+            .expect("get live 1")
+            .is_some()
+    );
+    // Polling B immediately suppresses echo (zero ping-pong).
+    assert!(matches!(
+        dev_b
+            .state
+            .poll_clipboard_once_and_sync()
+            .await
+            .expect("echo check"),
+        CaptureOutcome::SuppressedEcho { .. }
+    ));
+
+    // -------------------------------------------------------------------------
+    // 2. Large text (> 64 KiB) syncs full blob and seamlessly replaces byte-exact!
+    // -------------------------------------------------------------------------
+    let mut large_text = "A".repeat(MAX_INLINE_TEXT_BYTES - 1);
+    large_text.push('\u{1F680}');
+    large_text.push_str(&"-\u{4e2d}\u{6587}".repeat(3_000));
+    large_text.push_str("-EXACT-TAIL-2026");
+    assert!(large_text.len() > MAX_INLINE_TEXT_BYTES);
+
+    dev_a
+        .backend
+        .push_text(large_text.clone(), Vec::new(), Some("Code".to_string()), None);
+    let large_clip = match dev_a
+        .state
+        .poll_clipboard_once_and_sync()
+        .await
+        .expect("push large text")
+    {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected large text capture, got {other:?}"),
+    };
+
+    wait_until(
+        Duration::from_secs(6),
+        "B seamlessly replaced clipboard with byte-exact >64 KiB text",
+        || dev_b.backend.written_texts().last().map(String::as_str) == Some(large_text.as_str()),
+    )
+    .await;
+    let stored_large_b = dev_b
+        .state
+        .clipboard()
+        .get_item(&large_clip.id)
+        .expect("get large on B")
+        .expect("large on B");
+    assert!(
+        stored_large_b.blob_path.is_some(),
+        "B must persist downloaded >64 KiB text blob on disk"
+    );
+    assert!(matches!(
+        dev_b
+            .state
+            .poll_clipboard_once_and_sync()
+            .await
+            .expect("echo check large text"),
+        CaptureOutcome::SuppressedEcho { .. }
+    ));
+
+    // -------------------------------------------------------------------------
+    // 3. Thresholded image auto-replace: small image auto-replaces, oversized stays lazy!
+    // -------------------------------------------------------------------------
+    let small_png = encode_test_png(140, 90);
+    assert!(small_png.len() < 1024 * 1024);
+    dev_a.backend.push_image(
+        small_png.clone(),
+        "image/png",
+        Vec::new(),
+        Some("Screenshot".to_string()),
+        None,
+    );
+    let small_img = match dev_a
+        .state
+        .poll_clipboard_once_and_sync()
+        .await
+        .expect("push small image")
+    {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected small image capture, got {other:?}"),
+    };
+
+    wait_until(
+        Duration::from_secs(6),
+        "B automatically downloaded and replaced OS clipboard with small PNG",
+        || dev_b.backend.written_images().last() == Some(&small_png),
+    )
+    .await;
+    assert!(
+        dev_b
+            .state
+            .clipboard()
+            .get_item(&small_img.id)
+            .expect("get small img on B")
+            .expect("small img on B")
+            .blob_path
+            .is_some()
+    );
+    assert!(matches!(
+        dev_b
+            .state
+            .poll_clipboard_once_and_sync()
+            .await
+            .expect("echo check small img"),
+        CaptureOutcome::SuppressedEcho { .. }
+    ));
+
+    // Oversized image (> 1 MiB cap) must remain lazy and NOT touch B's clipboard.
+    let big_png = encode_high_entropy_png(640, 640);
+    assert!(
+        big_png.len() > 1024 * 1024,
+        "expected > 1 MiB PNG fixture, got {} bytes",
+        big_png.len()
+    );
+    dev_a.backend.push_image(
+        big_png.clone(),
+        "image/png",
+        Vec::new(),
+        Some("Screenshot".to_string()),
+        None,
+    );
+    let big_img = match dev_a
+        .state
+        .poll_clipboard_once_and_sync()
+        .await
+        .expect("push oversized image")
+    {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected big image capture, got {other:?}"),
+    };
+
+    wait_until(
+        Duration::from_secs(6),
+        "oversized image metadata arrived on B",
+        || {
+            dev_b
+                .state
+                .clipboard()
+                .get_item(&big_img.id)
+                .ok()
+                .flatten()
+                .is_some()
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let lazy_big_b = dev_b
+        .state
+        .clipboard()
+        .get_item(&big_img.id)
+        .expect("get big img")
+        .expect("big img");
+    assert!(
+        lazy_big_b.blob_path.is_none(),
+        "image over auto_replace_max_image_mb must stay lazy"
+    );
+    assert_eq!(
+        dev_b.backend.written_images().len(),
+        1,
+        "oversized image must NOT replace B's clipboard automatically"
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. Privacy Shield & runtime tray pause protect local clipboard without dropping history!
+    // -------------------------------------------------------------------------
+    let texts_before_shield = dev_b.backend.written_texts().len();
+    dev_b.backend.push_text(
+        "secret-password-from-1password",
+        vec!["ExcludeClipboardContentFromMonitorProcessing".to_string()],
+        Some("1Password".to_string()),
+        None,
+    );
+    dev_a.backend.push_text(
+        "Remote clip while B holds concealed secret",
+        Vec::new(),
+        Some("Notes".to_string()),
+        None,
+    );
+    let shielded_clip = match dev_a
+        .state
+        .poll_clipboard_once_and_sync()
+        .await
+        .expect("push shielded clip")
+    {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected capture, got {other:?}"),
+    };
+    wait_until(Duration::from_secs(5), "shielded clip saved in B history", || {
+        dev_b
+            .state
+            .clipboard()
+            .get_item(&shielded_clip.id)
+            .ok()
+            .flatten()
+            .is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        dev_b.backend.written_texts().len(),
+        texts_before_shield,
+        "concealed password on B must shield OS clipboard from remote overwrite"
+    );
+
+    // Lift shield with a normal local copy, then pause via tray toggle.
+    dev_b
+        .backend
+        .push_text("Back to normal work", Vec::new(), Some("Notes".to_string()), None);
+    let _ = dev_b.state.poll_clipboard_once_and_sync().await;
+
+    let paused_status = dev_b.state.set_auto_replace_paused(true);
+    assert!(paused_status.auto_replace_paused);
+
+    dev_a
+        .backend
+        .push_text("Clip while B tray-paused", Vec::new(), None, None);
+    let paused_clip = match dev_a
+        .state
+        .poll_clipboard_once_and_sync()
+        .await
+        .expect("push paused clip")
+    {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected capture, got {other:?}"),
+    };
+    wait_until(Duration::from_secs(5), "paused clip stored in B history", || {
+        dev_b
+            .state
+            .clipboard()
+            .get_item(&paused_clip.id)
+            .ok()
+            .flatten()
+            .is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        dev_b.backend.written_texts().len(),
+        texts_before_shield,
+        "tray-paused device must NOT replace OS clipboard"
+    );
+
+    let resumed_status = dev_b.state.set_auto_replace_paused(false);
+    assert!(!resumed_status.auto_replace_paused);
+    dev_a
+        .backend
+        .push_text("Clip after B tray-resumed", Vec::new(), None, None);
+    let _ = dev_a.state.poll_clipboard_once_and_sync().await;
+    wait_until(Duration::from_secs(5), "resumed clip replaced B clipboard", || {
+        dev_b.backend.written_texts().last().map(String::as_str)
+            == Some("Clip after B tray-resumed")
+    })
+    .await;
+
+    // -------------------------------------------------------------------------
+    // 5. Offline SyncBatch catch-up: OFF never overwrites; ON replaces once with newest only!
+    // -------------------------------------------------------------------------
+    let writes_before_disconnect = dev_b.backend.written_texts().len();
+    b_cfg.sync_enabled = false;
+    dev_b
+        .state
+        .update_settings_async(b_cfg.clone())
+        .await
+        .expect("disconnect B");
+    wait_until(Duration::from_secs(5), "B disconnected", || {
+        relay.server().connected_devices() == 1
+    })
+    .await;
+
+    dev_a
+        .backend
+        .push_text("Offline catch-up A #1", Vec::new(), None, None);
+    let off1 = match dev_a.state.poll_clipboard_once_and_sync().await.expect("off1") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected capture, got {other:?}"),
+    };
+    dev_a
+        .backend
+        .push_text("Offline catch-up A #2", Vec::new(), None, None);
+    let off2 = match dev_a.state.poll_clipboard_once_and_sync().await.expect("off2") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected capture, got {other:?}"),
+    };
+    wait_until(Duration::from_secs(5), "A flushed both offline clips", || {
+        dev_a.state.get_sync_status().pending_count == 0
+    })
+    .await;
+
+    // Reconnect B with auto_replace_catchup = false -> history catches up, clipboard untouched!
+    b_cfg.sync_enabled = true;
+    b_cfg.auto_replace_catchup = false;
+    dev_b
+        .state
+        .update_settings_async(b_cfg.clone())
+        .await
+        .expect("reconnect B catchup=false");
+    wait_until(Duration::from_secs(5), "B caught up off1 and off2", || {
+        dev_b.state.clipboard().get_item(&off1.id).ok().flatten().is_some()
+            && dev_b.state.clipboard().get_item(&off2.id).ok().flatten().is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        dev_b.backend.written_texts().len(),
+        writes_before_disconnect,
+        "SyncBatch with auto_replace_catchup=false must NOT overwrite local clipboard"
+    );
+
+    // Now test auto_replace_catchup = true -> replaces ONCE with only the newest item!
+    b_cfg.sync_enabled = false;
+    b_cfg.auto_replace_catchup = true;
+    dev_b
+        .state
+        .update_settings_async(b_cfg.clone())
+        .await
+        .expect("disconnect B for catchup=true");
+    wait_until(Duration::from_secs(5), "B disconnected #2", || {
+        relay.server().connected_devices() == 1
+    })
+    .await;
+
+    dev_a
+        .backend
+        .push_text("Offline catch-up B older", Vec::new(), None, None);
+    let _ = dev_a.state.poll_clipboard_once_and_sync().await;
+    dev_a
+        .backend
+        .push_text("Offline catch-up B newest", Vec::new(), None, None);
+    let newest = match dev_a.state.poll_clipboard_once_and_sync().await.expect("newest") {
+        CaptureOutcome::Captured(item) => *item,
+        other => panic!("expected capture, got {other:?}"),
+    };
+    wait_until(Duration::from_secs(5), "A flushed second offline batch", || {
+        dev_a.state.get_sync_status().pending_count == 0
+    })
+    .await;
+
+    b_cfg.sync_enabled = true;
+    dev_b
+        .state
+        .update_settings_async(b_cfg)
+        .await
+        .expect("reconnect B catchup=true");
+    wait_until(
+        Duration::from_secs(5),
+        "B replaced clipboard once with newest offline catch-up item",
+        || {
+            dev_b.state.clipboard().get_item(&newest.id).ok().flatten().is_some()
+                && dev_b.backend.written_texts().last().map(String::as_str)
+                    == Some("Offline catch-up B newest")
+        },
+    )
+    .await;
+    assert_eq!(
+        dev_b.backend.written_texts().len(),
+        writes_before_disconnect + 1,
+        "catch-up replace must apply at most once (latest item only, never spamming earlier items)"
+    );
+
+    dev_a.state.shutdown_async().await;
+    dev_b.state.shutdown_async().await;
+    relay.shutdown().await.expect("shutdown relay");
 }

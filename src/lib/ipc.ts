@@ -264,6 +264,13 @@ export async function getSyncStatus(): Promise<SyncStatusDto> {
   return mockBackend.getSyncStatus();
 }
 
+export async function setAutoReplacePaused(paused: boolean): Promise<SyncStatusDto> {
+  if (isTauriRuntime()) {
+    return invoke<SyncStatusDto>("set_auto_replace_paused", { paused });
+  }
+  return mockBackend.setAutoReplacePaused(paused);
+}
+
 export async function saveSyncToken(
   params: SaveSyncTokenParams,
 ): Promise<SaveSyncTokenResponse> {
