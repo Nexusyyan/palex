@@ -24,9 +24,9 @@ Low-memory cross-platform command palette launcher, extensible provider hub, and
 ## Verification Commands
 
 ```bash
-# 1. Pure 7-bit ASCII source audit & UI style-drift gate
-node scripts/check-ascii.mjs --root "."
-node scripts/check-style-drift.mjs --root "."
+# 1. Pure 7-bit ASCII source audit & privacy/secret hygiene check
+node -e 'const fs=require("node:fs"),p=require("node:path"),ex=new Set(["target","node_modules","dist","dist-release","release-artifacts","release-stage",".git"]),ok=/\.(rs|ts|tsx|js|jsx|mjs|css|ps1|yml)$/i;(function w(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=p.join(d,e.name);if(e.isDirectory()){if(!ex.has(e.name))w(f)}else if(e.isFile()&&ok.test(e.name)&&fs.readFileSync(f).some(b=>b>127)){console.error("Non-ASCII:",f);process.exit(1)}}})(".");console.log("OK: pure 7-bit ASCII");'
+node scripts/check-privacy.mjs
 
 # 2. Frontend typecheck, tests, and build
 pnpm typecheck
