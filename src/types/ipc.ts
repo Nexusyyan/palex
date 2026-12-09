@@ -40,8 +40,16 @@ export type AutoClearSearchMode =
   | "after_5m"
   | "never";
 
+export type IdleMemoryReclaimMode =
+  | "after_5m"
+  | "after_15m"
+  | "after_30m"
+  | "never";
+
 export interface PaletteOpenedEvent {
   shouldClear?: boolean;
+  refreshNeeded?: boolean;
+  syncRefreshNeeded?: boolean;
 }
 
 export type SyncMode = "relay" | "lan_p2p";
@@ -160,6 +168,7 @@ export interface ClipboardEntryDto {
   previewText: string;
   inlineText?: string | null;
   thumbDataUrl?: string | null;
+  thumbPath?: string | null;
   blobPath?: string | null;
   imageWidth?: number | null;
   imageHeight?: number | null;
@@ -317,6 +326,7 @@ export interface AppSettings {
   locale: LocaleCode;
   hotkey: string;
   autoClearSearch: AutoClearSearchMode;
+  idleMemoryReclaim: IdleMemoryReclaimMode;
   maxClipboardItems: number;
   clipboardRetentionDays: number;
   denylistApps: string[];

@@ -1343,6 +1343,11 @@ impl ClipboardService {
             .platform)
     }
 
+    /// Returns the existing on-disk thumbnail file path for `sha256`, if present.
+    pub fn resolve_thumbnail_path(&self, sha256: &str) -> Option<PathBuf> {
+        self.blob_store.resolve_thumbnail_path(sha256)
+    }
+
     /// Lists stored clipboard entries using the given query filter.
     pub fn list_items(&self, query: &ClipListQuery) -> ClipboardResult<Vec<StoredClipItem>> {
         let store = self

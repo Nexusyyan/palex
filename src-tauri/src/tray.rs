@@ -8,8 +8,8 @@
 //!   non-template on macOS, `48x48` high-DPI on Windows/Linux) with knockout emerald/amber
 //!   status dots reflecting cross-device sync state.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -17,7 +17,9 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 
-use crate::commands::{EVENT_TRAY_OPENED, toggle_palette_window};
+use crate::commands::{
+    EVENT_TRAY_OPENED, resolve_tray_idle_reclaim_delay, toggle_palette_window,
+};
 use crate::settings::{LocaleCode, SyncMode, ThemeMode};
 use crate::state::DesktopState;
 use crate::sync_manager::{SyncStateKind, SyncStatusDto};
@@ -161,6 +163,8 @@ pub fn compute_tray_popup_position(
 }
 
 static LAST_VISUAL_STATE: AtomicU8 = AtomicU8::new(0);
+static LAST_TRAY_TOOLTIP: Mutex<Option<String>> = Mutex::new(None);
+static TRAY_POPUP_RECLAIM_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn load_tray_icon(state: TrayVisualState) -> Option<Image<'static>> {
     let bytes = match state {
@@ -239,6 +243,9 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     }
 
     builder.build(app)?;
+    if let Ok(mut guard) = LAST_TRAY_TOOLTIP.lock() {
+        *guard = Some(tooltip);
+    }
     Ok(())
 }
 
@@ -251,7 +258,60 @@ pub fn update_tray_from_sync(app: &AppHandle, status: &SyncStatusDto) {
     let visual = TrayVisualState::from_flags(active, warn);
     apply_tray_icon(&tray, visual, false);
     let tooltip = format_tray_tooltip(status);
-    let _ = tray.set_tooltip(Some(tooltip));
+    let tooltip_changed = match LAST_TRAY_TOOLTIP.lock() {
+        Ok(mut guard) => {
+            if guard.as_deref() == Some(tooltip.as_str()) {
+                false
+            } else {
+                *guard = Some(tooltip.clone());
+                true
+            }
+        }
+        Err(_) => true,
+    };
+    if tooltip_changed {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
+/// Cancels any pending idle WebView reclamation timer for the custom tray popover.
+pub fn cancel_tray_popup_reclaim() {
+    TRAY_POPUP_RECLAIM_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Schedules a single-shot idle reclamation task that destroys the hidden tray popover WebView
+/// once the configured idle window elapses (zero background polling).
+pub fn schedule_tray_popup_reclaim(app: &AppHandle) {
+    let generation = TRAY_POPUP_RECLAIM_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let Some(delay) = resolve_tray_idle_reclaim_delay(app) else {
+        return;
+    };
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if TRAY_POPUP_RECLAIM_GEN.load(Ordering::Acquire) != generation {
+            return;
+        }
+        if TRAY_POPUP_BUSY.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(win) = app_handle.get_webview_window(TRAY_POPUP_LABEL)
+            && !win.is_visible().unwrap_or(true)
+        {
+            let _ = win.destroy();
+        }
+    });
+}
+
+/// Re-evaluates the tray popover reclamation timer after user settings change.
+pub fn reschedule_tray_popup_reclaim(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(TRAY_POPUP_LABEL)
+        && !win.is_visible().unwrap_or(false)
+    {
+        schedule_tray_popup_reclaim(app);
+    } else {
+        cancel_tray_popup_reclaim();
+    }
 }
 
 /// Lazily creates the custom Warm Paper tray popover window so startup RAM stays minimal.
@@ -306,12 +366,14 @@ fn ensure_tray_popup(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
         WindowEvent::Focused(false) => {
             if let Some(win) = handle.get_webview_window(TRAY_POPUP_LABEL) {
                 let _ = win.hide();
+                schedule_tray_popup_reclaim(&handle);
             }
         }
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             if let Some(win) = handle.get_webview_window(TRAY_POPUP_LABEL) {
                 let _ = win.hide();
+                schedule_tray_popup_reclaim(&handle);
             }
         }
         _ => {}
@@ -343,11 +405,13 @@ pub fn toggle_tray_popup(app: &AppHandle, click_pos: PhysicalPosition<f64>) {
     let Some(_guard) = TrayBusyGuard::try_acquire(&TRAY_POPUP_BUSY) else {
         return;
     };
+    cancel_tray_popup_reclaim();
     let Ok(popup) = ensure_tray_popup(app) else {
         return;
     };
     if popup.is_visible().unwrap_or(false) {
         let _ = popup.hide();
+        schedule_tray_popup_reclaim(app);
         return;
     }
 
@@ -382,16 +446,20 @@ pub fn toggle_tray_popup(app: &AppHandle, click_pos: PhysicalPosition<f64>) {
         let _ = popup.set_position(PhysicalPosition::new(x, y));
     }
 
-    let _ = app.emit(EVENT_TRAY_OPENED, ());
+    let _ = app.emit_to(TRAY_POPUP_LABEL, EVENT_TRAY_OPENED, ());
     let _ = popup.unminimize();
     let _ = popup.show();
     let _ = popup.set_focus();
 }
 
-/// Hides the custom tray popover window if it exists.
+/// Hides the custom tray popover window if it exists and arms idle WebView reclamation.
 pub fn hide_tray_popup(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(TRAY_POPUP_LABEL) {
+        let was_visible = win.is_visible().unwrap_or(false);
         let _ = win.hide();
+        if was_visible {
+            schedule_tray_popup_reclaim(app);
+        }
     }
 }
 

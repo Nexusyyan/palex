@@ -1,18 +1,22 @@
 //! Tauri v2 IPC command handlers and window/shortcut helpers.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use palex_clipboard::{MergedTextCopyOutcome, MergedTextPlan};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent,
+};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 use crate::provider_hub::{
     CancelStreamTaskResponse, ClearProviderSecretResponse, CurrencyRatesRefreshDto,
     ExtensionSummaryDto, FileSearchTestDto, SaveProviderSecretResponse,
 };
-use crate::settings::AppSettings;
+use crate::settings::{AppSettings, IdleMemoryReclaimMode, LocaleCode, ThemeMode};
 use crate::state::{
     ClearUnpinnedClipsResponse, DeleteClipResponse, DesktopState, ExecuteMode,
     ExecutePaletteItemResponse, PaletteCategory, PaletteSearchResponse, PaletteTab,
@@ -25,6 +29,12 @@ use crate::updater::{self, UpdateStatusDto};
 
 /// Window label for the primary always-available Command Palette window.
 pub const PALETTE_WINDOW_LABEL: &str = "palette";
+
+/// Logical width of the Command Palette window in CSS pixels (matches `tauri.conf.json`).
+pub const PALETTE_WINDOW_WIDTH: f64 = 680.0;
+
+/// Logical height of the Command Palette window in CSS pixels (matches `tauri.conf.json`).
+pub const PALETTE_WINDOW_HEIGHT: f64 = 460.0;
 
 /// Window label for the lazily created, hard-destroyed Settings window.
 pub const SETTINGS_WINDOW_LABEL: &str = "settings";
@@ -59,11 +69,254 @@ pub const EVENT_PALETTE_HIDDEN: &str = "palex://palette-hidden";
 /// Event emitted whenever the in-app updater status or download progress changes.
 pub const EVENT_UPDATE_STATUS: &str = "palex://update-status";
 
-/// Payload attached to [`EVENT_PALETTE_OPENED`] telling the frontend whether to reset search state.
+/// Payload attached to [`EVENT_PALETTE_OPENED`] telling the frontend whether to reset search state
+/// or pull updates that were silenced while the Palette window was hidden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaletteOpenedPayload {
     pub should_clear: bool,
+    pub refresh_needed: bool,
+    pub sync_refresh_needed: bool,
+}
+
+static PALETTE_WINDOW_OPENING: AtomicBool = AtomicBool::new(false);
+static PALETTE_RECLAIM_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Emits an event strictly to currently visible WebView windows so hidden windows never wake up
+/// WebKit/JavaScriptCore in the background. Returns `true` if the Palette window was visible.
+pub fn emit_to_visible_webviews<S: Serialize + Clone>(
+    app: &AppHandle,
+    event: &str,
+    payload: S,
+) -> bool {
+    let mut palette_notified = false;
+    for (label, window) in app.webview_windows() {
+        if window.is_visible().unwrap_or(false) {
+            if label == PALETTE_WINDOW_LABEL {
+                palette_notified = true;
+            }
+            let _ = app.emit_to(label.as_str(), event, payload.clone());
+        }
+    }
+    palette_notified
+}
+
+/// Emits an event directly to the Palette WebView only when it exists and is visible.
+pub fn emit_to_visible_palette<S: Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
+    if let Some(window) = app.get_webview_window(PALETTE_WINDOW_LABEL)
+        && window.is_visible().unwrap_or(false)
+    {
+        let _ = app.emit_to(PALETTE_WINDOW_LABEL, event, payload);
+    }
+}
+
+/// Notifies visible WebViews that clipboard or app-index data changed, recording a dirty flag
+/// when the Palette window is hidden or reclaimed so it refreshes on next open.
+pub fn emit_clipboard_updated(app: &AppHandle) {
+    let palette_notified = emit_to_visible_webviews(app, EVENT_CLIPBOARD_UPDATED, ());
+    if !palette_notified
+        && let Some(state) = app.try_state::<Arc<DesktopState>>()
+    {
+        state.mark_palette_clipboard_dirty();
+    }
+}
+
+/// Updates the native system tray state and notifies only visible WebViews about sync status.
+pub fn emit_sync_status(app: &AppHandle, status: &SyncStatusDto) {
+    crate::tray::update_tray_from_sync(app, status);
+    let palette_notified = emit_to_visible_webviews(app, EVENT_SYNC_STATUS, status);
+    if !palette_notified
+        && let Some(state) = app.try_state::<Arc<DesktopState>>()
+    {
+        state.mark_palette_sync_dirty();
+    }
+}
+
+/// Notifies only visible WebViews about updater progress or availability.
+pub fn emit_update_status(app: &AppHandle, status: &UpdateStatusDto) {
+    let _ = emit_to_visible_webviews(app, EVENT_UPDATE_STATUS, status);
+}
+
+fn resolve_idle_reclaim_env_override() -> Option<Duration> {
+    let raw = std::env::var("PALEX_IDLE_RECLAIM_SECS").ok()?;
+    let secs = raw.trim().parse::<u64>().ok()?;
+    (secs >= 1).then(|| Duration::from_secs(secs))
+}
+
+fn current_idle_reclaim_mode(app: &AppHandle) -> IdleMemoryReclaimMode {
+    app.try_state::<Arc<DesktopState>>()
+        .and_then(|state| state.get_settings().ok())
+        .map(|s| s.idle_memory_reclaim)
+        .unwrap_or_default()
+}
+
+/// Resolves the idle reclamation duration for the hidden primary Palette WebView.
+pub fn resolve_palette_idle_reclaim_delay(app: &AppHandle) -> Option<Duration> {
+    let configured = current_idle_reclaim_mode(app).threshold()?;
+    Some(resolve_idle_reclaim_env_override().unwrap_or(configured))
+}
+
+/// Resolves the idle reclamation duration for the hidden custom tray popover WebView.
+pub fn resolve_tray_idle_reclaim_delay(app: &AppHandle) -> Option<Duration> {
+    let configured = current_idle_reclaim_mode(app).tray_threshold()?;
+    Some(resolve_idle_reclaim_env_override().unwrap_or(configured))
+}
+
+/// Cancels any pending single-shot idle reclamation task for the Palette WebView.
+pub fn cancel_palette_idle_reclaim() {
+    PALETTE_RECLAIM_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Arms a single-shot idle reclamation timer that destroys the hidden Palette WebView once the
+/// configured idle delay elapses (zero background polling).
+pub fn schedule_palette_idle_reclaim(app: &AppHandle) {
+    let generation = PALETTE_RECLAIM_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let Some(delay) = resolve_palette_idle_reclaim_delay(app) else {
+        return;
+    };
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if PALETTE_RECLAIM_GEN.load(Ordering::Acquire) != generation {
+            return;
+        }
+        if PALETTE_WINDOW_OPENING.load(Ordering::Acquire) {
+            return;
+        }
+        if resolve_palette_idle_reclaim_delay(&app_handle).is_none() {
+            return;
+        }
+        if let Some(win) = app_handle.get_webview_window(PALETTE_WINDOW_LABEL)
+            && !win.is_visible().unwrap_or(true)
+        {
+            let _ = win.destroy();
+        }
+    });
+}
+
+/// Re-evaluates pending idle WebView reclamation timers for both Palette and Tray Popup
+/// after user preferences change.
+pub fn reschedule_idle_reclaim(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(PALETTE_WINDOW_LABEL)
+        && !win.is_visible().unwrap_or(false)
+    {
+        schedule_palette_idle_reclaim(app);
+    } else {
+        cancel_palette_idle_reclaim();
+    }
+    crate::tray::reschedule_tray_popup_reclaim(app);
+}
+
+/// Attaches the hide-on-close lifecycle handler to the primary Command Palette window.
+pub fn attach_palette_window_events(app: &AppHandle, palette_window: &tauri::WebviewWindow) {
+    let close_handle = app.clone();
+    palette_window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            hide_palette(&close_handle);
+        }
+    });
+}
+
+fn build_palette_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    let (theme_param, locale_param) = app
+        .try_state::<Arc<DesktopState>>()
+        .and_then(|state| state.get_settings().ok())
+        .map(|s| (s.theme.as_str(), s.locale.as_str()))
+        .unwrap_or((ThemeMode::Light.as_str(), LocaleCode::En.as_str()));
+
+    let url = format!("index.html?theme={theme_param}&locale={locale_param}");
+    let init_script = format!(
+        "(function(){{\
+            var mode = '{theme_param}';\
+            var resolved = mode === 'system'\
+              ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')\
+              : mode;\
+            var apply = function(){{\
+              var root = document.documentElement;\
+              if (!root) return;\
+              root.setAttribute('data-theme', resolved);\
+              root.classList.toggle('dark', resolved === 'dark');\
+              root.classList.add('palex-runtime-tauri');\
+              root.dataset.runtime = 'tauri';\
+              root.dataset.view = 'palette';\
+              root.lang = '{locale_param}';\
+              root.style.background = 'transparent';\
+            }};\
+            apply();\
+            document.addEventListener('DOMContentLoaded', apply, {{ once: true }});\
+        }})();"
+    );
+
+    let window = WebviewWindowBuilder::new(app, PALETTE_WINDOW_LABEL, WebviewUrl::App(url.into()))
+        .title("Palex")
+        .inner_size(PALETTE_WINDOW_WIDTH, PALETTE_WINDOW_HEIGHT)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .shadow(true)
+        .always_on_top(false)
+        .visible(false)
+        .initialization_script(&init_script)
+        .build()?;
+
+    attach_palette_window_events(app, &window);
+    Ok(window)
+}
+
+fn present_existing_palette_window(app: &AppHandle, window: &tauri::WebviewWindow) {
+    let was_visible = window.is_visible().unwrap_or(false);
+    let (should_clear, refresh_needed, sync_refresh_needed) = if was_visible {
+        (false, false, false)
+    } else if let Some(state) = app.try_state::<Arc<DesktopState>>() {
+        (
+            state.take_should_clear_on_palette_open(),
+            state.take_palette_clipboard_dirty(),
+            state.take_palette_sync_dirty(),
+        )
+    } else {
+        (false, false, false)
+    };
+    if !was_visible {
+        center_palette_on_monitor(app, window, true);
+    }
+    let _ = window.unminimize();
+    let _ = window.show();
+    bring_palette_to_front_non_topmost(window);
+    let _ = window.set_focus();
+    let _ = app.emit_to(
+        PALETTE_WINDOW_LABEL,
+        EVENT_PALETTE_OPENED,
+        PaletteOpenedPayload {
+            should_clear,
+            refresh_needed,
+            sync_refresh_needed,
+        },
+    );
+}
+
+fn ensure_and_show_palette_window(app: &AppHandle) {
+    let Some(_guard) = AtomicFlagGuard::try_acquire(&PALETTE_WINDOW_OPENING) else {
+        return;
+    };
+    cancel_palette_idle_reclaim();
+    if let Some(existing) = app.get_webview_window(PALETTE_WINDOW_LABEL) {
+        present_existing_palette_window(app, &existing);
+        return;
+    }
+
+    let Ok(window) = build_palette_window(app) else {
+        return;
+    };
+    if let Some(state) = app.try_state::<Arc<DesktopState>>() {
+        let _ = state.take_should_clear_on_palette_open();
+        state.clear_palette_dirty_flags();
+    }
+    center_palette_on_monitor(app, &window, true);
+    let _ = window.unminimize();
+    let _ = window.show();
+    bring_palette_to_front_non_topmost(&window);
+    let _ = window.set_focus();
 }
 
 /// Computes the physical top-left `(x, y)` that centers a window of `win_w x win_h`
@@ -186,45 +439,40 @@ fn bring_palette_to_front_non_topmost(window: &tauri::WebviewWindow) {
 fn bring_palette_to_front_non_topmost(_window: &tauri::WebviewWindow) {}
 
 /// Shows and focuses the primary palette window, or hides it when currently visible.
+///
+/// Transparently recreates the Palette WebView when it was destroyed by idle memory reclamation.
 pub fn toggle_palette_window(app: &AppHandle) {
-    let Some(window) = app.get_webview_window(PALETTE_WINDOW_LABEL) else {
-        return;
-    };
-    if window.is_visible().unwrap_or(false) {
+    if let Some(window) = app.get_webview_window(PALETTE_WINDOW_LABEL)
+        && window.is_visible().unwrap_or(false)
+    {
         hide_palette(app);
-    } else {
-        show_palette_window(app);
+        return;
     }
+    show_palette_window(app);
 }
 
 /// Brings the primary palette window forward and gives it keyboard focus.
 ///
 /// Automatically re-centers the palette on the active monitor's work area whenever it
 /// transitions from hidden to visible, and raises it to the top of the normal Z-order
-/// without enabling persistent `alwaysOnTop`.
+/// without enabling persistent `alwaysOnTop`. When the Palette WebView was destroyed by
+/// idle memory reclamation, recreates it off the main event-loop callback so Windows
+/// WebView2 STA never deadlocks.
 pub fn show_palette_window(app: &AppHandle) {
     crate::tray::hide_tray_popup(app);
+    cancel_palette_idle_reclaim();
     if let Some(window) = app.get_webview_window(PALETTE_WINDOW_LABEL) {
-        let was_visible = window.is_visible().unwrap_or(false);
-        let should_clear = if was_visible {
-            false
-        } else {
-            app.try_state::<Arc<DesktopState>>()
-                .map(|state| state.take_should_clear_on_palette_open())
-                .unwrap_or(false)
-        };
-        if !was_visible {
-            center_palette_on_monitor(app, &window, true);
-        }
-        let _ = window.unminimize();
-        let _ = window.show();
-        bring_palette_to_front_non_topmost(&window);
-        let _ = window.set_focus();
-        let _ = app.emit(EVENT_PALETTE_OPENED, PaletteOpenedPayload { should_clear });
+        present_existing_palette_window(app, &window);
+        return;
     }
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_and_show_palette_window(&app_handle);
+    });
 }
 
-/// Hides the primary palette window without destroying it.
+/// Hides the primary palette window without immediately destroying it, arming the configured
+/// idle memory reclamation timer when enabled.
 pub fn hide_palette(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(PALETTE_WINDOW_LABEL) {
         let was_visible = window.is_visible().unwrap_or(false);
@@ -233,7 +481,8 @@ pub fn hide_palette(app: &AppHandle) {
             if let Some(state) = app.try_state::<Arc<DesktopState>>() {
                 state.mark_palette_hidden();
             }
-            let _ = app.emit(EVENT_PALETTE_HIDDEN, ());
+            let _ = app.emit_to(PALETTE_WINDOW_LABEL, EVENT_PALETTE_HIDDEN, ());
+            schedule_palette_idle_reclaim(app);
         }
     }
 }
@@ -287,7 +536,7 @@ pub fn open_or_focus_settings(app: &AppHandle, section: Option<&str>) -> Result<
         let _ = window.show();
         let _ = window.set_focus();
         if let Some(target_section) = valid_section {
-            let _ = app.emit(EVENT_SETTINGS_SECTION, target_section);
+            let _ = app.emit_to(SETTINGS_WINDOW_LABEL, EVENT_SETTINGS_SECTION, target_section);
         }
         return Ok(());
     }
@@ -410,7 +659,7 @@ pub async fn execute_palette_item(
         .await?;
 
     if outcome.emit_clipboard_updated {
-        let _ = app.emit(EVENT_CLIPBOARD_UPDATED, ());
+        emit_clipboard_updated(&app);
     }
     if let Some(ref updated_settings) = outcome.emit_settings_updated {
         let _ = app.emit(EVENT_SETTINGS_UPDATED, updated_settings);
@@ -428,6 +677,8 @@ pub async fn execute_palette_item(
         });
     }
     if outcome.request_quit {
+        cancel_palette_idle_reclaim();
+        crate::tray::cancel_tray_popup_reclaim();
         state.shutdown();
         app.exit(0);
     }
@@ -503,7 +754,7 @@ pub fn toggle_pin_clip(
     id: String,
 ) -> Result<TogglePinClipResponse, String> {
     let response = state.toggle_pin_clip(&id)?;
-    let _ = app.emit(EVENT_CLIPBOARD_UPDATED, ());
+    emit_clipboard_updated(&app);
     Ok(response)
 }
 
@@ -515,7 +766,7 @@ pub fn delete_clip(
 ) -> Result<DeleteClipResponse, String> {
     let response = state.delete_clip(&id)?;
     if response.deleted {
-        let _ = app.emit(EVENT_CLIPBOARD_UPDATED, ());
+        emit_clipboard_updated(&app);
     }
     Ok(response)
 }
@@ -527,7 +778,7 @@ pub fn clear_unpinned_clips(
 ) -> Result<ClearUnpinnedClipsResponse, String> {
     let response = state.clear_unpinned_clips()?;
     if response.removed_count > 0 {
-        let _ = app.emit(EVENT_CLIPBOARD_UPDATED, ());
+        emit_clipboard_updated(&app);
     }
     Ok(response)
 }
@@ -559,7 +810,7 @@ pub async fn refresh_app_index(
     let response = tauri::async_runtime::spawn_blocking(move || shared.refresh_app_index())
         .await
         .map_err(|err| format!("app refresh task join failed: {err}"))??;
-    let _ = app.emit(EVENT_CLIPBOARD_UPDATED, ());
+    emit_clipboard_updated(&app);
     Ok(response)
 }
 
@@ -589,9 +840,9 @@ pub async fn update_settings(
     {
         eprintln!("[palex] warning: failed to sync launch_at_login: {err}");
     }
+    reschedule_idle_reclaim(&app);
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &saved);
-    let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
-    crate::tray::update_tray_from_sync(&app, &sync_status);
+    emit_sync_status(&app, &sync_status);
     Ok(saved)
 }
 
@@ -607,8 +858,7 @@ pub fn set_auto_replace_paused(
     paused: bool,
 ) -> SyncStatusDto {
     let status = state.set_auto_replace_paused(paused);
-    let _ = app.emit(EVENT_SYNC_STATUS, &status);
-    crate::tray::update_tray_from_sync(&app, &status);
+    emit_sync_status(&app, &status);
     status
 }
 
@@ -620,8 +870,7 @@ pub async fn save_sync_token(
 ) -> Result<SaveSyncTokenResponse, String> {
     let (response, updated_settings, sync_status) = state.save_sync_token_async(&token).await?;
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
-    let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
-    crate::tray::update_tray_from_sync(&app, &sync_status);
+    emit_sync_status(&app, &sync_status);
     Ok(response)
 }
 
@@ -632,8 +881,7 @@ pub async fn clear_sync_token(
 ) -> Result<SaveSyncTokenResponse, String> {
     let (response, updated_settings, sync_status) = state.clear_sync_token_async().await?;
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
-    let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
-    crate::tray::update_tray_from_sync(&app, &sync_status);
+    emit_sync_status(&app, &sync_status);
     Ok(response)
 }
 
@@ -656,8 +904,7 @@ pub async fn save_lan_secret(
 ) -> Result<SaveLanSecretResponse, String> {
     let (response, updated_settings, sync_status) = state.save_lan_secret_async(&secret).await?;
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
-    let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
-    crate::tray::update_tray_from_sync(&app, &sync_status);
+    emit_sync_status(&app, &sync_status);
     Ok(response)
 }
 
@@ -668,8 +915,7 @@ pub async fn clear_lan_secret(
 ) -> Result<SaveLanSecretResponse, String> {
     let (response, updated_settings, sync_status) = state.clear_lan_secret_async().await?;
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &updated_settings);
-    let _ = app.emit(EVENT_SYNC_STATUS, &sync_status);
-    crate::tray::update_tray_from_sync(&app, &sync_status);
+    emit_sync_status(&app, &sync_status);
     Ok(response)
 }
 
@@ -737,6 +983,8 @@ pub async fn install_update(
         return Err(err);
     }
 
+    cancel_palette_idle_reclaim();
+    crate::tray::cancel_tray_popup_reclaim();
     crate::tray::hide_tray_popup(&app);
     hide_palette(&app);
     state.shutdown();
@@ -751,6 +999,8 @@ pub fn open_release_page(state: State<'_, Arc<DesktopState>>) -> Result<(), Stri
 
 #[tauri::command]
 pub fn quit_app(app: AppHandle, state: State<'_, Arc<DesktopState>>) {
+    cancel_palette_idle_reclaim();
+    crate::tray::cancel_tray_popup_reclaim();
     crate::tray::hide_tray_popup(&app);
     state.shutdown();
     app.exit(0);

@@ -17,6 +17,7 @@ import type {
   AppSettings,
   AutoClearSearchMode,
   AutoReplaceClipboardMode,
+  IdleMemoryReclaimMode,
   LocaleCode,
   OriginPlatform,
   ResolvedTheme,
@@ -944,6 +945,52 @@ export function SettingsView({
                           {
                             value: "never",
                             label: t("settings.generalFields.autoClearOptions.never"),
+                          },
+                        ]}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="palex-card-row">
+                    <div className="palex-field-info">
+                      <span className="palex-field-title">
+                        {t("settings.generalFields.idleMemoryReclaimTitle")}
+                      </span>
+                      <span className="palex-field-desc">
+                        {t("settings.generalFields.idleMemoryReclaimDesc")}
+                      </span>
+                    </div>
+                    <div className="palex-field-control">
+                      <SegmentedControl<IdleMemoryReclaimMode>
+                        ariaLabel={t("settings.generalFields.idleMemoryReclaimTitle")}
+                        compact
+                        value={settings.idleMemoryReclaim ?? "after_15m"}
+                        onChange={(nextMode) => {
+                          if (nextMode === (settings.idleMemoryReclaim ?? "after_15m")) return;
+                          void onUpdateSettings(
+                            {
+                              ...settings,
+                              idleMemoryReclaim: nextMode,
+                            },
+                            t("toast.settingsSaved"),
+                          );
+                        }}
+                        options={[
+                          {
+                            value: "after_5m",
+                            label: t("settings.generalFields.idleMemoryReclaimOptions.after5m"),
+                          },
+                          {
+                            value: "after_15m",
+                            label: t("settings.generalFields.idleMemoryReclaimOptions.after15m"),
+                          },
+                          {
+                            value: "after_30m",
+                            label: t("settings.generalFields.idleMemoryReclaimOptions.after30m"),
+                          },
+                          {
+                            value: "never",
+                            label: t("settings.generalFields.idleMemoryReclaimOptions.never"),
                           },
                         ]}
                       />

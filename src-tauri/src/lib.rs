@@ -21,13 +21,12 @@ use palex_clipboard::{
 use palex_core::{FrecencyStore, IconCache, IconCacheConfig, LauncherEngine};
 use palex_plugin_api::{SearchPatchEvent, TaskStreamEvent};
 use serde::Deserialize;
-use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
 
 use crate::commands::{
-    EVENT_CLIPBOARD_UPDATED, EVENT_SEARCH_PATCH, EVENT_SETTINGS_UPDATED, EVENT_SYNC_STATUS,
-    EVENT_TASK_STREAM, EVENT_UPDATE_STATUS, PALETTE_WINDOW_LABEL, register_global_hotkey,
-    toggle_palette_window,
+    EVENT_SEARCH_PATCH, EVENT_SETTINGS_UPDATED, EVENT_TASK_STREAM, PALETTE_WINDOW_LABEL,
+    register_global_hotkey, toggle_palette_window,
 };
 use crate::settings::{AppSettings, load_settings, save_settings};
 use crate::state::DesktopState;
@@ -41,7 +40,7 @@ struct TauriEventSink {
 
 impl DesktopEventSink for TauriEventSink {
     fn emit_clipboard_updated(&self) {
-        let _ = self.app.emit(EVENT_CLIPBOARD_UPDATED, ());
+        commands::emit_clipboard_updated(&self.app);
     }
 
     fn emit_settings_updated(&self, settings: &AppSettings) {
@@ -49,20 +48,19 @@ impl DesktopEventSink for TauriEventSink {
     }
 
     fn emit_sync_status(&self, status: &SyncStatusDto) {
-        let _ = self.app.emit(EVENT_SYNC_STATUS, status);
-        tray::update_tray_from_sync(&self.app, status);
+        commands::emit_sync_status(&self.app, status);
     }
 
     fn emit_search_patch(&self, patch: &SearchPatchEvent) {
-        let _ = self.app.emit(EVENT_SEARCH_PATCH, patch);
+        commands::emit_to_visible_palette(&self.app, EVENT_SEARCH_PATCH, patch);
     }
 
     fn emit_task_stream(&self, event: &TaskStreamEvent) {
-        let _ = self.app.emit(EVENT_TASK_STREAM, event);
+        commands::emit_to_visible_palette(&self.app, EVENT_TASK_STREAM, event);
     }
 
     fn emit_update_status(&self, status: &UpdateStatusDto) {
-        let _ = self.app.emit(EVENT_UPDATE_STATUS, status);
+        commands::emit_update_status(&self.app, status);
     }
 }
 
@@ -227,13 +225,7 @@ pub fn run() {
             // and align initial position to the usable monitor work area.
             if let Some(palette_window) = app.get_webview_window(PALETTE_WINDOW_LABEL) {
                 commands::center_palette_on_monitor(app.handle(), &palette_window, false);
-                let close_handle = app.handle().clone();
-                palette_window.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        commands::hide_palette(&close_handle);
-                    }
-                });
+                commands::attach_palette_window_events(app.handle(), &palette_window);
             }
 
             // Run initial app scan on a background thread so first paint is immediate.
@@ -243,7 +235,7 @@ pub fn run() {
                 .name("palex-initial-app-scan".to_string())
                 .spawn(move || {
                     if scan_state.refresh_app_index().is_ok() {
-                        let _ = scan_handle.emit(EVENT_CLIPBOARD_UPDATED, ());
+                        commands::emit_clipboard_updated(&scan_handle);
                     }
                 });
 
@@ -303,7 +295,16 @@ pub fn run() {
         .expect("error while building Palex desktop host");
 
     app.run(|app_handle, event| match event {
+        // Keep the resident background agent, clipboard watcher, sync client, tray icon,
+        // and global shortcut alive even after idle WebView reclamation destroys all windows.
+        // Explicit `app.exit(0)` (Quit / self-update) sets `code: Some(_)` and macOS Cmd+Q
+        // exits via NSApplication termination -> `RunEvent::Exit`.
+        RunEvent::ExitRequested { api, code, .. } if code.is_none() => {
+            api.prevent_exit();
+        }
         RunEvent::Exit => {
+            commands::cancel_palette_idle_reclaim();
+            tray::cancel_tray_popup_reclaim();
             if let Some(state) = app_handle.try_state::<Arc<DesktopState>>() {
                 state.shutdown();
             }

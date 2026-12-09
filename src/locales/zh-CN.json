@@ -390,6 +390,14 @@
         "after5m": "5分钟",
         "never": "永不"
       },
+      "idleMemoryReclaimTitle": "空闲自动回收 WebView 内存",
+      "idleMemoryReclaimDesc": "窗口隐藏超过设定时长后释放 WebView 渲染内存，同时保持剪贴板监听、跨设备同步与全局快捷键常驻。",
+      "idleMemoryReclaimOptions": {
+        "after5m": "5分钟",
+        "after15m": "15分钟",
+        "after30m": "30分钟",
+        "never": "关闭"
+      },
       "launchTitle": "登录时自动启动",
       "launchDesc": "进入系统后自动启动轻量化本地服务。",
       "indexTitle": "应用索引",

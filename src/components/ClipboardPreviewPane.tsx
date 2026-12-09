@@ -5,6 +5,7 @@ import {
   isCodeOrUrlText,
 } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { resolveIconSrc } from "../lib/ipc";
 import type { ClipboardEntryDto, OriginPlatform } from "../types/ipc";
 import { CopyIcon, PinFilledIcon, PinIcon, TrashIcon } from "./Icons";
 
@@ -58,6 +59,11 @@ export function ClipboardPreviewPane({
     daysAgo: (n) => t("time.daysAgo", { n }),
   });
 
+  const thumbSrc =
+    clip.kind === "image"
+      ? (resolveIconSrc(clip.thumbPath) ?? clip.thumbDataUrl ?? null)
+      : null;
+
   return (
     <aside className="palex-preview-pane" aria-label={t("palette.preview.title")}>
       <div className="palex-preview-header">
@@ -75,11 +81,11 @@ export function ClipboardPreviewPane({
       </div>
 
       <div className="palex-preview-content">
-        {clip.kind === "image" && clip.thumbDataUrl ? (
+        {clip.kind === "image" && thumbSrc ? (
           <div className="palex-preview-image-frame">
             <img
               className="palex-preview-thumb"
-              src={clip.thumbDataUrl}
+              src={thumbSrc}
               alt={clip.previewText || t("palette.preview.imageAlt")}
             />
           </div>

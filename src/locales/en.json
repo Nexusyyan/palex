@@ -390,6 +390,14 @@
         "after5m": "5m",
         "never": "Never"
       },
+      "idleMemoryReclaimTitle": "Idle WebView Memory Reclamation",
+      "idleMemoryReclaimDesc": "Release hidden palette and tray WebView memory after idle time while keeping clipboard watcher, sync, and hotkey active.",
+      "idleMemoryReclaimOptions": {
+        "after5m": "5m",
+        "after15m": "15m",
+        "after30m": "30m",
+        "never": "Off"
+      },
       "launchTitle": "Launch at Login",
       "launchDesc": "Start the lightweight local agent automatically when you sign in.",
       "indexTitle": "Application Index",

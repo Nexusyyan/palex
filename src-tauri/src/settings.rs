@@ -127,6 +127,39 @@ impl AutoClearSearchMode {
     }
 }
 
+/// Idle delay before destroying hidden WebView windows (`palette` / `tray-popup`) to reclaim RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum IdleMemoryReclaimMode {
+    #[serde(rename = "after_5m")]
+    After5m,
+    #[default]
+    #[serde(rename = "after_15m")]
+    After15m,
+    #[serde(rename = "after_30m")]
+    After30m,
+    #[serde(rename = "never")]
+    Never,
+}
+
+impl IdleMemoryReclaimMode {
+    /// Returns the hidden-idle duration after which the primary palette WebView is destroyed,
+    /// or `None` when WebViews should remain warm permanently.
+    pub fn threshold(self) -> Option<Duration> {
+        match self {
+            Self::After5m => Some(Duration::from_secs(5 * 60)),
+            Self::After15m => Some(Duration::from_secs(15 * 60)),
+            Self::After30m => Some(Duration::from_secs(30 * 60)),
+            Self::Never => None,
+        }
+    }
+
+    /// Returns the hidden-idle duration for the auxiliary tray popover WebView
+    /// (capped at 60s when reclamation is enabled so the popover never lingers).
+    pub fn tray_threshold(self) -> Option<Duration> {
+        self.threshold().map(|d| d.min(Duration::from_secs(60)))
+    }
+}
+
 /// Translation backend mode matching `src/types/ipc.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -583,6 +616,8 @@ pub struct AppSettings {
     pub hotkey: String,
     #[serde(default)]
     pub auto_clear_search: AutoClearSearchMode,
+    #[serde(default)]
+    pub idle_memory_reclaim: IdleMemoryReclaimMode,
     #[serde(default = "default_max_clipboard_items")]
     pub max_clipboard_items: usize,
     #[serde(default = "default_retention_days")]
@@ -656,6 +691,7 @@ struct PersistedAppSettings<'a> {
     locale: LocaleCode,
     hotkey: &'a str,
     auto_clear_search: AutoClearSearchMode,
+    idle_memory_reclaim: IdleMemoryReclaimMode,
     max_clipboard_items: usize,
     clipboard_retention_days: u32,
     denylist_apps: &'a [String],
@@ -794,6 +830,7 @@ impl Default for AppSettings {
             locale: LocaleCode::En,
             hotkey: default_hotkey(),
             auto_clear_search: AutoClearSearchMode::Immediately,
+            idle_memory_reclaim: IdleMemoryReclaimMode::After15m,
             max_clipboard_items: default_max_clipboard_items(),
             clipboard_retention_days: default_retention_days(),
             denylist_apps: default_denylist_apps(),
@@ -974,6 +1011,7 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> 
         locale: settings.locale,
         hotkey: &settings.hotkey,
         auto_clear_search: settings.auto_clear_search,
+        idle_memory_reclaim: settings.idle_memory_reclaim,
         max_clipboard_items: settings.max_clipboard_items,
         clipboard_retention_days: settings.clipboard_retention_days,
         denylist_apps: &settings.denylist_apps,
@@ -1671,5 +1709,50 @@ mod tests {
         );
         assert_eq!(reloaded.auto_replace_max_image_mb, 20);
         assert!(reloaded.auto_replace_catchup);
+    }
+
+    #[test]
+    fn idle_memory_reclaim_mode_wire_format_thresholds_and_persistence() {
+        assert_eq!(IdleMemoryReclaimMode::default(), IdleMemoryReclaimMode::After15m);
+        assert_eq!(
+            IdleMemoryReclaimMode::After5m.threshold(),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            IdleMemoryReclaimMode::After15m.threshold(),
+            Some(Duration::from_secs(900))
+        );
+        assert_eq!(
+            IdleMemoryReclaimMode::After30m.threshold(),
+            Some(Duration::from_secs(1800))
+        );
+        assert_eq!(IdleMemoryReclaimMode::Never.threshold(), None);
+        assert_eq!(
+            IdleMemoryReclaimMode::After15m.tray_threshold(),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(IdleMemoryReclaimMode::Never.tray_threshold(), None);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.json");
+
+        // Legacy settings.json without idleMemoryReclaim defaults to After15m.
+        fs::write(&path, r#"{"theme":"light"}"#).expect("write legacy");
+        assert_eq!(
+            load_settings(&path).idle_memory_reclaim,
+            IdleMemoryReclaimMode::After15m
+        );
+
+        let updated = AppSettings {
+            idle_memory_reclaim: IdleMemoryReclaimMode::After5m,
+            ..AppSettings::default()
+        };
+        save_settings(&path, &updated).expect("save idle_memory_reclaim");
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("\"idleMemoryReclaim\": \"after_5m\""));
+        assert_eq!(
+            load_settings(&path).idle_memory_reclaim,
+            IdleMemoryReclaimMode::After5m
+        );
     }
 }

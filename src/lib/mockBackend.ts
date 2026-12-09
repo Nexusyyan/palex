@@ -18,6 +18,7 @@ import type {
   ExtensionSummaryDto,
   ExtensionsSettings,
   FileSearchTestDto,
+  IdleMemoryReclaimMode,
   LanPeerDto,
   LocaleCode,
   MergeClipIssueDto,
@@ -1501,12 +1502,22 @@ function isAutoClearSearchMode(value: unknown): value is AutoClearSearchMode {
   );
 }
 
+function isIdleMemoryReclaimMode(value: unknown): value is IdleMemoryReclaimMode {
+  return (
+    value === "after_5m" ||
+    value === "after_15m" ||
+    value === "after_30m" ||
+    value === "never"
+  );
+}
+
 function createDefaultSettings(): AppSettings {
   return {
     theme: "light",
     locale: detectInitialLocale(),
     hotkey: "CmdOrCtrl+Shift+Space",
     autoClearSearch: "immediately",
+    idleMemoryReclaim: "after_15m",
     maxClipboardItems: 500,
     clipboardRetentionDays: 30,
     denylistApps: [...DEFAULT_DENYLIST_APPS],
@@ -1585,6 +1596,9 @@ function loadPersistedSettings(): AppSettings {
         autoClearSearch: isAutoClearSearchMode(parsed.autoClearSearch)
           ? parsed.autoClearSearch
           : defaults.autoClearSearch,
+        idleMemoryReclaim: isIdleMemoryReclaimMode(parsed.idleMemoryReclaim)
+          ? parsed.idleMemoryReclaim
+          : defaults.idleMemoryReclaim,
         maxClipboardItems:
           typeof parsed.maxClipboardItems === "number" && parsed.maxClipboardItems >= 50
             ? Math.min(5000, Math.round(parsed.maxClipboardItems))
@@ -4514,6 +4528,9 @@ class MockPalexBackend {
       autoClearSearch: isAutoClearSearchMode(params.settings.autoClearSearch)
         ? params.settings.autoClearSearch
         : "immediately",
+      idleMemoryReclaim: isIdleMemoryReclaimMode(params.settings.idleMemoryReclaim)
+        ? params.settings.idleMemoryReclaim
+        : "after_15m",
       syncMode: nextMode,
       maxClipboardItems: Math.max(50, Math.min(5000, Math.round(params.settings.maxClipboardItems))),
       clipboardRetentionDays: Math.max(

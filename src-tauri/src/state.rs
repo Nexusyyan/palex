@@ -1,6 +1,7 @@
 //! Shared GUI-independent desktop application state wiring `palex-core` and `palex-clipboard`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -90,6 +91,8 @@ pub struct ClipboardEntryDto {
     pub preview_text: String,
     pub inline_text: Option<String>,
     pub thumb_data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_path: Option<String>,
     pub blob_path: Option<String>,
     pub image_width: Option<u32>,
     pub image_height: Option<u32>,
@@ -102,16 +105,28 @@ pub struct ClipboardEntryDto {
     pub is_text_complete: bool,
 }
 
-impl From<StoredClipItem> for ClipboardEntryDto {
-    fn from(item: StoredClipItem) -> Self {
+impl ClipboardEntryDto {
+    /// Converts a [`StoredClipItem`] into a frontend DTO, preferring a disk `thumb_path`
+    /// (served through Tauri's `asset://` protocol) over inline Base64 `thumb_data_url`
+    /// whenever a cached thumbnail file exists on disk.
+    pub fn from_stored_with_thumb_path(
+        item: StoredClipItem,
+        disk_thumb_path: Option<PathBuf>,
+    ) -> Self {
         let is_text_complete = is_text_entry_complete_fast(&item);
-        let thumb_data_url = item.thumb_b64.map(|raw| {
-            if raw.starts_with("data:") {
-                raw
-            } else {
-                format!("data:image/webp;base64,{raw}")
+        let (thumb_data_url, thumb_path) = match disk_thumb_path {
+            Some(path) => (None, Some(path.to_string_lossy().into_owned())),
+            None => {
+                let data_url = item.thumb_b64.map(|raw| {
+                    if raw.starts_with("data:") {
+                        raw
+                    } else {
+                        format!("data:image/webp;base64,{raw}")
+                    }
+                });
+                (data_url, None)
             }
-        });
+        };
         Self {
             id: item.id,
             kind: item.kind,
@@ -121,6 +136,7 @@ impl From<StoredClipItem> for ClipboardEntryDto {
             preview_text: item.preview_text,
             inline_text: item.inline_text,
             thumb_data_url,
+            thumb_path,
             blob_path: item.blob_path,
             image_width: item.image_width,
             image_height: item.image_height,
@@ -131,6 +147,12 @@ impl From<StoredClipItem> for ClipboardEntryDto {
             pinned: item.pinned,
             is_text_complete,
         }
+    }
+}
+
+impl From<StoredClipItem> for ClipboardEntryDto {
+    fn from(item: StoredClipItem) -> Self {
+        Self::from_stored_with_thumb_path(item, None)
     }
 }
 
@@ -280,6 +302,8 @@ pub struct DesktopState {
     updater: Arc<UpdateManager>,
     last_calculator_value: Mutex<Option<String>>,
     last_palette_hidden: Mutex<Option<(Instant, SystemTime)>>,
+    palette_clipboard_dirty: AtomicBool,
+    palette_sync_dirty: AtomicBool,
     watcher: Mutex<Option<ClipboardWatcher>>,
 }
 
@@ -390,6 +414,8 @@ impl DesktopState {
             updater,
             last_calculator_value: Mutex::new(None),
             last_palette_hidden: Mutex::new(None),
+            palette_clipboard_dirty: AtomicBool::new(false),
+            palette_sync_dirty: AtomicBool::new(false),
             watcher: Mutex::new(None),
         }
     }
@@ -506,6 +532,32 @@ impl DesktopState {
                 timed.should_clear_after(mono_elapsed.max(wall_elapsed))
             }
         }
+    }
+
+    /// Marks that clipboard or app-index data changed while the Palette window was hidden.
+    pub fn mark_palette_clipboard_dirty(&self) {
+        self.palette_clipboard_dirty.store(true, Ordering::Release);
+    }
+
+    /// Consumes the hidden-clipboard dirty flag when the Palette window reopens.
+    pub fn take_palette_clipboard_dirty(&self) -> bool {
+        self.palette_clipboard_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    /// Marks that sync status changed while the Palette window was hidden.
+    pub fn mark_palette_sync_dirty(&self) {
+        self.palette_sync_dirty.store(true, Ordering::Release);
+    }
+
+    /// Consumes the hidden-sync dirty flag when the Palette window reopens.
+    pub fn take_palette_sync_dirty(&self) -> bool {
+        self.palette_sync_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    /// Clears pending hidden-dirty flags (called when a fresh Palette WebView mounts from scratch).
+    pub fn clear_palette_dirty_flags(&self) {
+        self.palette_clipboard_dirty.store(false, Ordering::Release);
+        self.palette_sync_dirty.store(false, Ordering::Release);
     }
 
     /// Schedules initial manifest discovery of `<data_dir>/plugins` without spawning child processes.
@@ -725,7 +777,12 @@ impl DesktopState {
                     let rank = offset.saturating_add(idx);
                     let score =
                         1_000_000_u32.saturating_sub(u32::try_from(rank).unwrap_or(u32::MAX));
-                    results.push(map_clip_entry(clip, score, Vec::new()));
+                    results.push(map_clip_entry(
+                        clip,
+                        score,
+                        Vec::new(),
+                        self.clipboard.as_ref(),
+                    ));
                 }
             }
             let has_more = offset.saturating_add(results.len()) < total_count;
@@ -810,9 +867,19 @@ impl DesktopState {
                             }
                             PaletteTab::Apps | PaletteTab::Commands => 0,
                         };
-                        results.push(map_clip_entry(clip, score, Vec::new()));
+                        results.push(map_clip_entry(
+                            clip,
+                            score,
+                            Vec::new(),
+                            self.clipboard.as_ref(),
+                        ));
                     } else if let Some((score, match_indices)) = score_clip_entry(trimmed, &clip) {
-                        results.push(map_clip_entry(clip, score, match_indices));
+                        results.push(map_clip_entry(
+                            clip,
+                            score,
+                            match_indices,
+                            self.clipboard.as_ref(),
+                        ));
                     }
                 }
             }
@@ -1542,10 +1609,16 @@ fn map_clip_entry(
     clip: StoredClipItem,
     score: u32,
     match_indices: Vec<usize>,
+    clipboard: &ClipboardService,
 ) -> PaletteResultItem {
     let subtitle = format_clip_subtitle(&clip);
     let title = clip.preview_text.clone();
     let prefixed_id = format!("{CLIP_ID_PREFIX}{}", clip.id);
+    let disk_thumb_path = if clip.kind == ClipKind::Image {
+        clipboard.resolve_thumbnail_path(&clip.sha256)
+    } else {
+        None
+    };
     PaletteResultItem {
         id: prefixed_id,
         title,
@@ -1557,7 +1630,10 @@ fn map_clip_entry(
         command_id: None,
         app_path: None,
         calculator_value: None,
-        clip: Some(ClipboardEntryDto::from(clip)),
+        clip: Some(ClipboardEntryDto::from_stored_with_thumb_path(
+            clip,
+            disk_thumb_path,
+        )),
         provider_id: None,
         badge: None,
         icon: None,
@@ -2293,5 +2369,73 @@ mod tests {
         assert_eq!(match_p2.items.len(), 60);
         assert_ne!(match_p1.items[0].id, match_p2.items[0].id);
         assert!(match_p2.has_more);
+    }
+
+    #[test]
+    fn clip_dto_prefers_disk_thumb_path_and_falls_back_to_data_url() {
+        let base_item = StoredClipItem {
+            id: "img-1".to_string(),
+            kind: ClipKind::Image,
+            mime: "image/png".to_string(),
+            sha256: "a".repeat(64),
+            byte_size: 4096,
+            preview_text: "Image 200x100".to_string(),
+            inline_text: None,
+            thumb_b64: Some("data:image/webp;base64,UklGRg==".to_string()),
+            blob_path: None,
+            image_width: Some(200),
+            image_height: Some(100),
+            origin_device_id: "mac-local".to_string(),
+            origin_platform: DevicePlatform::Macos,
+            source_app: None,
+            created_at_ms: 1_000,
+            last_used_at_ms: 1_000,
+            pinned: false,
+        };
+
+        let disk_dto = ClipboardEntryDto::from_stored_with_thumb_path(
+            base_item.clone(),
+            Some(PathBuf::from("/tmp/thumbs/test.webp")),
+        );
+        assert_eq!(disk_dto.thumb_path.as_deref(), Some("/tmp/thumbs/test.webp"));
+        assert_eq!(disk_dto.thumb_data_url, None);
+
+        let fallback_dto = ClipboardEntryDto::from_stored_with_thumb_path(base_item, None);
+        assert_eq!(fallback_dto.thumb_path, None);
+        assert_eq!(
+            fallback_dto.thumb_data_url.as_deref(),
+            Some("data:image/webp;base64,UklGRg==")
+        );
+    }
+
+    #[test]
+    fn palette_hidden_dirty_flags_set_consume_and_clear_atomically() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clip_cfg = palex_clipboard::ClipboardConfig::new(tmp.path().join("clip"), "dev-1");
+        let clipboard = Arc::new(
+            ClipboardService::with_default_backend(clip_cfg).expect("clipboard service"),
+        );
+        let state = DesktopState::new(
+            LauncherEngine::new(None, palex_core::FrecencyStore::new_in_memory()),
+            clipboard,
+            AppSettings::default(),
+            tmp.path().join("settings.json"),
+        );
+
+        assert!(!state.take_palette_clipboard_dirty());
+        assert!(!state.take_palette_sync_dirty());
+
+        state.mark_palette_clipboard_dirty();
+        state.mark_palette_sync_dirty();
+        assert!(state.take_palette_clipboard_dirty());
+        assert!(!state.take_palette_clipboard_dirty());
+        assert!(state.take_palette_sync_dirty());
+        assert!(!state.take_palette_sync_dirty());
+
+        state.mark_palette_clipboard_dirty();
+        state.mark_palette_sync_dirty();
+        state.clear_palette_dirty_flags();
+        assert!(!state.take_palette_clipboard_dirty());
+        assert!(!state.take_palette_sync_dirty());
     }
 }

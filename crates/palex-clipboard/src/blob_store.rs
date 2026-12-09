@@ -437,6 +437,20 @@ impl BlobStore {
         Ok(png_bytes)
     }
 
+    /// Returns the existing on-disk thumbnail file path for `sha256`, if present.
+    pub fn resolve_thumbnail_path(&self, sha256: &str) -> Option<PathBuf> {
+        if !is_valid_sha256_stem(sha256) {
+            return None;
+        }
+        for ext in KNOWN_THUMB_EXTS {
+            let candidate = self.thumbs_dir.join(format!("{sha256}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     /// Loads a thumbnail by SHA-256 from the bounded LRU cache or disk fallback.
     pub fn read_thumbnail(&self, sha256: &str) -> ClipboardResult<Option<CachedThumbnail>> {
         if !is_valid_sha256_stem(sha256) {

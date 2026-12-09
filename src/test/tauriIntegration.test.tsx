@@ -50,6 +50,7 @@ function makeDefaultTauriSettings(overrides: Record<string, unknown> = {}) {
     locale: "en",
     hotkey: "CmdOrCtrl+Shift+Space",
     autoClearSearch: "immediately",
+    idleMemoryReclaim: "after_15m",
     maxClipboardItems: 500,
     clipboardRetentionDays: 30,
     denylistApps: [...DEFAULT_DENYLIST_APPS],
@@ -1775,5 +1776,156 @@ describe("Tauri runtime integration", () => {
       expect(invokeMock).toHaveBeenCalledWith("set_auto_replace_paused", { paused: false });
       expect(screen.queryByText("Paused in tray")).not.toBeInTheDocument();
     });
+  });
+
+  it("freezes hidden palette IPC/animations, uses disk thumbPath via asset protocol, and persists idleMemoryReclaim", async () => {
+    const user = userEvent.setup();
+    setTauriRuntime(true);
+    window.history.replaceState(null, "", "/");
+
+    let currentSettings = makeDefaultTauriSettings({
+      autoClearSearch: "immediately",
+      idleMemoryReclaim: "after_15m",
+    });
+    let syncCalls = 0;
+    let searchCalls = 0;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_settings") return currentSettings;
+      if (cmd === "get_sync_status") {
+        syncCalls += 1;
+        return makeDefaultTauriSyncStatus({
+          state: "connected",
+          mode: "lan_p2p",
+          connectedPeers: syncCalls >= 2 ? 2 : 1,
+        });
+      }
+      if (cmd === "search_palette") {
+        searchCalls += 1;
+        return {
+          items: [
+            {
+              id: "clip:img-disk-1",
+              title: "Image 640x480",
+              subtitle: "48 KB",
+              category: "clipboard",
+              score: 900,
+              matchIndices: [],
+              clip: {
+                id: "img-disk-1",
+                kind: "image",
+                mime: "image/png",
+                sha256: "b".repeat(64),
+                byteSize: 49152,
+                previewText: "Image 640x480",
+                inlineText: null,
+                thumbDataUrl: null,
+                thumbPath: "/tmp/palex-thumbs/sample.webp",
+                blobPath: "/tmp/palex-blobs/sample.png",
+                imageWidth: 640,
+                imageHeight: 480,
+                originDeviceId: "mac-local",
+                originPlatform: "macos",
+                sourceApp: "Preview",
+                createdAtMs: Date.now(),
+                pinned: false,
+                isTextComplete: true,
+              },
+            },
+          ],
+          totalCount: 1,
+          indexedAppCount: 4,
+          clipboardCount: 1,
+          pinnedCount: 0,
+          hasMore: false,
+          commandCount: 10,
+          queryId: Number(args?.queryId ?? 1),
+          activeScope: null,
+          pendingProviders: [],
+        };
+      }
+      if (cmd === "update_settings") {
+        currentSettings = {
+          ...currentSettings,
+          ...((args?.settings as Record<string, unknown>) ?? {}),
+        };
+        return currentSettings;
+      }
+      return undefined;
+    });
+
+    const { unmount } = render(<App />);
+    await screen.findByText("Image 640x480");
+
+    // Disk thumbPath resolves via Tauri asset protocol without inline Base64.
+    const imgs = document.querySelectorAll("img");
+    expect(imgs.length).toBeGreaterThanOrEqual(2);
+    expect(imgs[0].getAttribute("src")).toBe("asset://localhost//tmp/palex-thumbs/sample.webp");
+
+    const searchesBeforeHide = searchCalls;
+    const syncsBeforeHide = syncCalls;
+
+    const hiddenHandler = listenHandlers.get("palex://palette-hidden");
+    const openedHandler = listenHandlers.get("palex://palette-opened");
+    const clipHandler = listenHandlers.get("palex://clipboard-updated");
+    expect(hiddenHandler).toBeDefined();
+    expect(openedHandler).toBeDefined();
+    expect(clipHandler).toBeDefined();
+
+    // Hiding pauses animations via data-window-hidden and suppresses background search IPC.
+    act(() => {
+      hiddenHandler?.({ payload: null });
+    });
+    expect(document.documentElement.dataset.windowHidden).toBe("true");
+    expect(screen.queryAllByRole("option")).toHaveLength(0);
+
+    act(() => {
+      clipHandler?.({ payload: null });
+      clipHandler?.({ payload: null });
+    });
+    expect(searchCalls).toBe(searchesBeforeHide);
+
+    // Reopening clears data-window-hidden and refreshes both search results and sync status.
+    act(() => {
+      openedHandler?.({
+        payload: {
+          shouldClear: false,
+          refreshNeeded: true,
+          syncRefreshNeeded: true,
+        },
+      });
+    });
+    expect(document.documentElement.dataset.windowHidden).toBeUndefined();
+    await waitFor(() => {
+      expect(searchCalls).toBeGreaterThan(searchesBeforeHide);
+      expect(syncCalls).toBeGreaterThan(syncsBeforeHide);
+    });
+    await screen.findByText("Image 640x480");
+    unmount();
+
+    // Settings -> General exposes the Idle WebView Memory Reclamation control and persists changes.
+    window.history.replaceState(null, "", "/?view=settings&section=general");
+    render(<App initialView="settings" />);
+    const reclaimGroup = await screen.findByRole("group", {
+      name: "Idle WebView Memory Reclamation",
+    });
+    expect(within(reclaimGroup).getByRole("button", { name: "15m" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    await user.click(within(reclaimGroup).getByRole("button", { name: "5m" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "update_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({ idleMemoryReclaim: "after_5m" }),
+        }),
+      );
+    });
+    expect(within(reclaimGroup).getByRole("button", { name: "5m" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
 });

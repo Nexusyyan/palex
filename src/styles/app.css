@@ -202,6 +202,10 @@ html.palex-theme-switching *::after {
   animation: none;
 }
 
+:root[data-window-hidden="true"] .palex-status-dot {
+  animation: none;
+}
+
 @keyframes palex-breathe {
   0%,
   100% {

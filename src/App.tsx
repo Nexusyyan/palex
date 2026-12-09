@@ -107,6 +107,7 @@ function createFallbackSettings(): AppSettings {
     locale: resolveInitialLocaleHint(),
     hotkey: "Alt+Space",
     autoClearSearch: "immediately",
+    idleMemoryReclaim: "after_15m",
     maxClipboardItems: 500,
     clipboardRetentionDays: 30,
     denylistApps: [...DEFAULT_DENYLIST_APPS],
@@ -203,6 +204,18 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
       setToast(null);
       toastTimerRef.current = null;
     }, 2400);
+  }, []);
+
+  const refreshSyncStatus = useCallback(() => {
+    void getSyncStatus()
+      .then((loadedSync) => {
+        if (loadedSync) {
+          setSyncStatus(loadedSync);
+        }
+      })
+      .catch(() => {
+        // Keep current sync status if backend is unavailable.
+      });
   }, []);
 
   const refreshSettingsAndSync = useCallback(async () => {
@@ -542,6 +555,7 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
           syncStatus={syncStatus}
           extensions={settings.extensions}
           autoClearSearch={settings.autoClearSearch}
+          onSyncRefreshNeeded={refreshSyncStatus}
           onToggleTheme={handleToggleTheme}
           onOpenSettings={handleOpenSettings}
           onCheckUpdates={handleCheckForUpdates}

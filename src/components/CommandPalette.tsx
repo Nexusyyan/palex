@@ -179,6 +179,7 @@ interface CommandPaletteProps {
   syncStatus: SyncStatusDto;
   extensions?: ExtensionsSettings;
   autoClearSearch?: AutoClearSearchMode;
+  onSyncRefreshNeeded?: () => void;
   onToggleTheme: () => void;
   onOpenSettings: (section?: SettingsSectionId) => void;
   onCheckUpdates?: () => void;
@@ -328,6 +329,7 @@ export function CommandPalette({
   syncStatus,
   extensions,
   autoClearSearch = "immediately",
+  onSyncRefreshNeeded,
   onToggleTheme,
   onOpenSettings,
   onCheckUpdates,
@@ -422,8 +424,23 @@ export function CommandPalette({
   const lastSearchKeyRef = useRef<string | null>(null);
   const autoClearSearchRef = useRef<AutoClearSearchMode>(autoClearSearch);
   autoClearSearchRef.current = autoClearSearch;
+  const onSyncRefreshNeededRef = useRef<(() => void) | undefined>(onSyncRefreshNeeded);
+  onSyncRefreshNeededRef.current = onSyncRefreshNeeded;
+  const isWindowHiddenRef = useRef(false);
+  const pendingClipboardRefreshRef = useRef(false);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const lastCenteredAtRef = useRef(0);
+
+  const setDocumentWindowHidden = useCallback((hidden: boolean) => {
+    if (typeof document === "undefined") {
+      return;
+    }
+    if (hidden) {
+      document.documentElement.dataset.windowHidden = "true";
+    } else {
+      delete document.documentElement.dataset.windowHidden;
+    }
+  }, []);
 
   const cancelPendingWindowDrag = useCallback(() => {
     if (dragCleanupRef.current) {
@@ -620,6 +637,10 @@ export function CommandPalette({
   );
 
   useEffect(() => {
+    if (isWindowHiddenRef.current) {
+      pendingClipboardRefreshRef.current = true;
+      return;
+    }
     let active = true;
     const currentQueryId = ++queryIdRef.current;
     const currentSession = ++searchSessionRef.current;
@@ -835,9 +856,12 @@ export function CommandPalette({
     let mounted = true;
 
     void subscribeClipboardUpdated(() => {
-      if (mounted) {
-        setRefreshTick((tick) => tick + 1);
+      if (!mounted) return;
+      if (isWindowHiddenRef.current) {
+        pendingClipboardRefreshRef.current = true;
+        return;
       }
+      setRefreshTick((tick) => tick + 1);
     }).then((fn) => {
       if (mounted) {
         unlistenClipboard = fn;
@@ -937,6 +961,14 @@ export function CommandPalette({
     const handleWindowFocus = () => {
       justCopiedRef.current = false;
       lockPointerSelection();
+      if (isWindowHiddenRef.current) {
+        isWindowHiddenRef.current = false;
+        setDocumentWindowHidden(false);
+        if (pendingClipboardRefreshRef.current) {
+          pendingClipboardRefreshRef.current = false;
+          setRefreshTick((tick) => tick + 1);
+        }
+      }
       inputRef.current?.focus();
     };
     const handleWindowBlur = () => {
@@ -968,12 +1000,30 @@ export function CommandPalette({
 
     void subscribePaletteHidden(() => {
       if (!mounted) return;
+      isWindowHiddenRef.current = true;
+      setDocumentWindowHidden(true);
       justCopiedRef.current = false;
       lockPointerSelection();
       if (autoClearSearchRef.current === "immediately") {
         resetPaletteState();
-      } else if (selectedClipIdsRef.current.length === 0) {
-        setClipMetaById((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+        // Release list DOM rows, SVGs, and decoded thumbnails while hidden.
+        baseItemsRef.current = [];
+        rowRefs.current = [];
+        setItems([]);
+        setBrokenIcons({});
+        pendingClipboardRefreshRef.current = true;
+      } else {
+        if (selectedClipIdsRef.current.length === 0) {
+          setClipMetaById((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+        }
+        if (itemsLengthRef.current > PALETTE_PAGE_SIZE) {
+          setItems((prev) => {
+            const trimmed = prev.slice(0, PALETTE_PAGE_SIZE);
+            baseItemsRef.current = trimmed;
+            nextOffsetRef.current = trimmed.length;
+            return trimmed;
+          });
+        }
       }
     }).then((fn) => {
       if (mounted) {
@@ -985,10 +1035,19 @@ export function CommandPalette({
 
     void subscribePaletteOpened((event) => {
       if (!mounted) return;
+      isWindowHiddenRef.current = false;
+      setDocumentWindowHidden(false);
       justCopiedRef.current = false;
       lockPointerSelection();
       if (event.shouldClear) {
         resetPaletteState();
+      }
+      if (event.shouldClear || event.refreshNeeded || pendingClipboardRefreshRef.current) {
+        pendingClipboardRefreshRef.current = false;
+        setRefreshTick((tick) => tick + 1);
+      }
+      if (event.syncRefreshNeeded) {
+        onSyncRefreshNeededRef.current?.();
       }
       inputRef.current?.focus();
     }).then((fn) => {
@@ -1001,13 +1060,14 @@ export function CommandPalette({
 
     return () => {
       mounted = false;
+      setDocumentWindowHidden(false);
       window.removeEventListener("focus", handleWindowFocus);
       window.removeEventListener("blur", handleWindowBlur);
       window.removeEventListener("mousemove", handleWindowMouseMove);
       if (unlistenHidden) unlistenHidden();
       if (unlistenOpened) unlistenOpened();
     };
-  }, [lockPointerSelection, resetPaletteState]);
+  }, [lockPointerSelection, resetPaletteState, setDocumentWindowHidden]);
 
   useEffect(() => {
     const el = listPaneRef.current;
@@ -2060,10 +2120,17 @@ export function CommandPalette({
       );
     }
     if (item.clip?.kind === "image") {
-      if (item.clip.thumbDataUrl) {
+      const thumbSrc =
+        resolveIconSrc(item.clip.thumbPath) ?? item.clip.thumbDataUrl ?? null;
+      if (thumbSrc && !brokenIcons[thumbSrc]) {
         return (
           <span className="palex-row-icon palex-tile--teal">
-            <img src={item.clip.thumbDataUrl} alt="" decoding="async" />
+            <img
+              src={thumbSrc}
+              alt=""
+              decoding="async"
+              onError={() => markIconBroken(thumbSrc)}
+            />
           </span>
         );
       }
