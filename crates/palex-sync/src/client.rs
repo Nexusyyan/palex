@@ -851,11 +851,18 @@ impl SyncWorker {
                                         _ => now_unix_ms().saturating_sub(ts_ms).max(0) as u64,
                                     };
                                     pong_timer = None;
+                                    let first_rtt = latency_ms.is_none();
                                     latency_ms = Some(rtt_ms);
-                                    self.set_status(SyncStatus::Connected {
-                                        latest_seq: self.last_seq.load(Ordering::Acquire),
-                                        latency_ms,
-                                    });
+                                    if first_rtt {
+                                        self.set_status(SyncStatus::Connected {
+                                            latest_seq: self.last_seq.load(Ordering::Acquire),
+                                            latency_ms,
+                                        });
+                                    } else {
+                                        // Update status snapshot silently on steady-state Pong
+                                        // jitter so hidden UI windows are never woken every 30s.
+                                        self.update_connected_seq(latency_ms);
+                                    }
                                 }
                                 ServerFrame::Error { code, message } => {
                                     if code.eq_ignore_ascii_case("unauthorized") {

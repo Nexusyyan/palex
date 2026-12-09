@@ -453,6 +453,9 @@ impl SyncManager {
                     snapshot.connected_peers = 0;
                     snapshot.listen_port = None;
                     snapshot.peers.clear();
+                    if let SyncStatus::Connected { latency_ms, .. } = handle.status() {
+                        snapshot.latency_ms = latency_ms;
+                    }
                 }
                 Some(ActiveHandle::Lan(ref handle)) if snapshot.mode == SyncMode::LanP2p => {
                     let peers: Vec<LanPeerDto> =

@@ -1570,6 +1570,10 @@ impl LanNodeWorker {
             *last_published = next_status.clone();
             let _ = self.status_tx.send(next_status.clone());
             let _ = self.event_tx.send(LanEvent::StatusChanged(next_status));
+        } else {
+            // Keep the watch channel snapshot fresh (live RTT / last_seen_ms) without
+            // broadcasting redundant UI status events on every 30s heartbeat jitter.
+            let _ = self.status_tx.send(next_status);
         }
     }
 }
@@ -1588,7 +1592,7 @@ fn lan_peer_semantically_eq(left: &LanPeerInfo, right: &LanPeerInfo) -> bool {
         && left.platform == right.platform
         && left.address == right.address
         && left.connected == right.connected
-        && left.latency_ms == right.latency_ms
+        && left.latency_ms.is_some() == right.latency_ms.is_some()
         && left.discovered_via == right.discovered_via
 }
 
@@ -1625,7 +1629,7 @@ fn lan_status_semantically_eq(left: &LanStatus, right: &LanStatus) -> bool {
             },
         ) => {
             lp_a == lp_b
-                && lat_a == lat_b
+                && lat_a.is_some() == lat_b.is_some()
                 && peers_a.len() == peers_b.len()
                 && peers_a
                     .iter()
@@ -2009,7 +2013,7 @@ mod tests {
     }
 
     #[test]
-    fn semantic_status_equality_ignores_last_seen_ms_only() {
+    fn semantic_status_equality_ignores_last_seen_ms_and_rtt_jitter() {
         let peer_t1 = LanPeerInfo {
             device_id: "win-desktop".to_string(),
             platform: DevicePlatform::Windows,
@@ -2035,15 +2039,26 @@ mod tests {
         assert_ne!(s1, s2);
         assert!(lan_status_semantically_eq(&s1, &s2));
 
-        // Latency change MUST count as a semantic change.
-        let mut peer_lat = peer_t2;
+        // Steady-state millisecond RTT jitter (Some(3) -> Some(9)) must NOT emit
+        // redundant StatusChanged events on every 30s heartbeat.
+        let mut peer_lat = peer_t2.clone();
         peer_lat.latency_ms = Some(9);
         let s3 = LanStatus::Connected {
             listen_port: 48787,
             latency_ms: Some(9),
             peers: vec![peer_lat],
         };
-        assert!(!lan_status_semantically_eq(&s1, &s3));
+        assert!(lan_status_semantically_eq(&s1, &s3));
+
+        // Initial RTT population (None -> Some) MUST still count as a semantic change.
+        let mut peer_no_rtt = peer_t2;
+        peer_no_rtt.latency_ms = None;
+        let s_initial = LanStatus::Connected {
+            listen_port: 48787,
+            latency_ms: None,
+            peers: vec![peer_no_rtt],
+        };
+        assert!(!lan_status_semantically_eq(&s_initial, &s1));
     }
 
     #[test]
