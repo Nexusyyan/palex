@@ -40,10 +40,39 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Computes a canonical pixel-level digest (`px:<width>x<height>:<sha256>`) over RGBA8 pixels.
+///
+/// Format-agnostic across PNG/TIFF/BMP/DIB re-encoding so loop suppression catches images
+/// transcoded by third-party remote-desktop tools that strip custom pasteboard markers.
+pub fn compute_decoded_image_pixel_digest(decoded: &DynamicImage) -> String {
+    let rgba = decoded.to_rgba8();
+    let mut hasher = Sha256::new();
+    hasher.update(rgba.width().to_be_bytes());
+    hasher.update(rgba.height().to_be_bytes());
+    hasher.update(rgba.as_raw());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("px:{}x{}:{hex}", rgba.width(), rgba.height())
+}
+
+/// Decodes an encoded image buffer and computes its canonical RGBA8 pixel digest.
+pub fn compute_image_pixel_digest(raw_bytes: &[u8]) -> Option<String> {
+    if raw_bytes.is_empty() {
+        return None;
+    }
+    let decoded = image::load_from_memory(raw_bytes).ok()?;
+    Some(compute_decoded_image_pixel_digest(&decoded))
+}
+
 /// Metadata returned when an image payload is persisted to disk and thumbnailed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredImageAsset {
     pub sha256: String,
+    pub pixel_digest: String,
     pub mime: String,
     pub byte_size: u64,
     pub width: u32,
@@ -326,6 +355,7 @@ impl BlobStore {
             .map_err(|err| ClipboardError::Image(format!("failed to decode image: {err}")))?;
         let width = decoded.width();
         let height = decoded.height();
+        let pixel_digest = compute_decoded_image_pixel_digest(&decoded);
 
         let (canonical_bytes, mime, ext) =
             normalize_blob_bytes(raw_bytes, &decoded, detected_format, preferred_mime)?;
@@ -369,6 +399,7 @@ impl BlobStore {
 
         Ok(StoredImageAsset {
             sha256,
+            pixel_digest,
             mime: mime.to_string(),
             byte_size,
             width,

@@ -1,10 +1,13 @@
 //! Cross-platform OS clipboard backend abstraction with native macOS and Win32 implementations.
 
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use image::ImageFormat;
-use palex_protocol::{DevicePlatform, MACOS_REMOTE_SYNC_MARKER, WINDOWS_REMOTE_SYNC_FORMAT};
+use palex_protocol::{
+    DevicePlatform, MACOS_REMOTE_SYNC_MARKER, MAX_FILE_TRANSFER_ITEMS, WINDOWS_REMOTE_SYNC_FORMAT,
+};
 
 use crate::error::{ClipboardError, ClipboardResult};
 use crate::privacy::{
@@ -26,6 +29,7 @@ pub enum ClipboardWriteOrigin {
 pub enum ClipboardPayload {
     Text(String),
     Image { bytes: Vec<u8>, mime: String },
+    Files(Vec<PathBuf>),
 }
 
 /// Point-in-time snapshot of the system clipboard and active source application.
@@ -73,6 +77,23 @@ pub trait ClipboardBackend: Send + Sync {
     ) -> ClipboardResult<()> {
         let _ = origin;
         self.write_image_png(png_bytes)
+    }
+
+    /// Replaces the OS clipboard contents with a list of local file paths (`CF_HDROP` / `NSURL`).
+    fn write_files(&self, paths: &[PathBuf]) -> ClipboardResult<()> {
+        self.write_files_with_origin(paths, ClipboardWriteOrigin::Local)
+    }
+
+    /// Replaces the OS clipboard contents with local file paths tagged with write `origin`.
+    fn write_files_with_origin(
+        &self,
+        paths: &[PathBuf],
+        origin: ClipboardWriteOrigin,
+    ) -> ClipboardResult<()> {
+        let _ = (paths, origin);
+        Err(ClipboardError::UnsupportedItem(
+            "writing file lists to the OS clipboard is not supported by this backend".to_string(),
+        ))
     }
 
     /// Fast O(1) metadata-only check returning true when the OS clipboard currently holds
@@ -129,6 +150,91 @@ pub const MAX_DIB_EDGE_PX: u32 = 16_384;
 
 /// Upper safety cap for Win32 `CF_UNICODETEXT` clipboard reads (4 MiB).
 pub const MAX_WIN32_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Upper safety cap for Win32 `CF_HDROP` clipboard reads (2 MiB).
+pub const MAX_WIN32_HDROP_BYTES: usize = 2 * 1024 * 1024;
+
+const DROPFILES_HEADER_BYTES: usize = 20;
+
+/// Encodes a slice of file paths into a Win32 `CF_HDROP` (`DROPFILES`, `fWide = 1`) byte buffer.
+pub fn encode_dropfiles_bytes(paths: &[PathBuf]) -> ClipboardResult<Vec<u8>> {
+    if paths.is_empty() {
+        return Err(ClipboardError::UnsupportedItem(
+            "cannot encode empty file list to CF_HDROP".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(DROPFILES_HEADER_BYTES + paths.len() * 64);
+    out.extend_from_slice(&(DROPFILES_HEADER_BYTES as u32).to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&1i32.to_le_bytes());
+
+    for path in paths.iter().take(MAX_FILE_TRANSFER_ITEMS) {
+        let s = path.to_string_lossy();
+        if s.is_empty() {
+            continue;
+        }
+        for unit in s.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Ok(out)
+}
+
+/// Decodes a Win32 `CF_HDROP` (`DROPFILES`) byte buffer into bounded file paths.
+pub fn decode_dropfiles_bytes(raw: &[u8]) -> Vec<PathBuf> {
+    if raw.len() < DROPFILES_HEADER_BYTES {
+        return Vec::new();
+    }
+    let p_files = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let f_wide = i32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+    if p_files < DROPFILES_HEADER_BYTES || p_files >= raw.len() {
+        return Vec::new();
+    }
+    let body = &raw[p_files..];
+    let mut paths = Vec::new();
+
+    if f_wide != 0 {
+        let (pairs, _) = body.as_chunks::<2>();
+        let mut current = Vec::new();
+        for pair in pairs {
+            let unit = u16::from_le_bytes(*pair);
+            if unit == 0 {
+                if current.is_empty() {
+                    break;
+                }
+                let decoded = String::from_utf16_lossy(&current);
+                if !decoded.trim().is_empty() {
+                    paths.push(PathBuf::from(decoded));
+                    if paths.len() >= MAX_FILE_TRANSFER_ITEMS {
+                        break;
+                    }
+                }
+                current.clear();
+            } else {
+                current.push(unit);
+            }
+        }
+    } else {
+        for segment in body.split(|&b| b == 0) {
+            if segment.is_empty() {
+                break;
+            }
+            let decoded = String::from_utf8_lossy(segment);
+            if !decoded.trim().is_empty() {
+                paths.push(PathBuf::from(decoded.into_owned()));
+                if paths.len() >= MAX_FILE_TRANSFER_ITEMS {
+                    break;
+                }
+            }
+        }
+    }
+
+    paths
+}
 
 const BITMAPFILEHEADER_SIZE: usize = 14;
 const BITMAPINFOHEADER_MIN_SIZE: u32 = 40;
@@ -422,6 +528,7 @@ pub enum Win32ClipboardFormat {
     CanIncludeHistory,
     CanUploadCloud,
     RemoteSyncOrigin,
+    HDrop,
     UnicodeText,
     Png,
     DibV5,
@@ -466,6 +573,16 @@ pub trait Win32ClipboardDriver: Send + Sync {
     ) -> ClipboardResult<()> {
         let _ = origin;
         self.write_image_png(png_bytes)
+    }
+    fn write_files_with_origin(
+        &self,
+        paths: &[PathBuf],
+        origin: ClipboardWriteOrigin,
+    ) -> ClipboardResult<()> {
+        let _ = (paths, origin);
+        Err(ClipboardError::UnsupportedItem(
+            "writing CF_HDROP files is not supported by this driver".to_string(),
+        ))
     }
 }
 
@@ -516,6 +633,14 @@ impl<D: Win32ClipboardDriver> ClipboardBackend for Win32DriverBackend<D> {
         origin: ClipboardWriteOrigin,
     ) -> ClipboardResult<()> {
         self.driver.write_image_png_with_origin(png_bytes, origin)
+    }
+
+    fn write_files_with_origin(
+        &self,
+        paths: &[PathBuf],
+        origin: ClipboardWriteOrigin,
+    ) -> ClipboardResult<()> {
+        self.driver.write_files_with_origin(paths, origin)
     }
 
     fn has_concealed_marker(&self) -> ClipboardResult<bool> {
@@ -657,6 +782,36 @@ pub fn read_windows_snapshot_with<D: Win32ClipboardDriver>(
             source_trust,
             payload: None,
         }));
+    }
+
+    if driver.is_format_available(&lock, Win32ClipboardFormat::HDrop) {
+        markers.push("CF_HDROP".to_string());
+        if let Some(raw_bytes) =
+            driver.read_format_bytes(&lock, Win32ClipboardFormat::HDrop, MAX_WIN32_HDROP_BYTES)?
+        {
+            let (source_app, source_bundle_id, source_trust) =
+                verify_owner_attribution(driver, &lock, change_token, owner_hwnd, &resolved_owner);
+            drop(lock);
+            let paths = decode_dropfiles_bytes(&raw_bytes);
+            if !paths.is_empty() {
+                return Ok(Some(ClipboardSnapshot {
+                    change_token,
+                    markers,
+                    source_app,
+                    source_bundle_id,
+                    source_trust,
+                    payload: Some(ClipboardPayload::Files(paths)),
+                }));
+            }
+            return Ok(Some(ClipboardSnapshot {
+                change_token,
+                markers,
+                source_app,
+                source_bundle_id,
+                source_trust,
+                payload: None,
+            }));
+        }
     }
 
     if driver.is_format_available(&lock, Win32ClipboardFormat::UnicodeText) {
@@ -827,14 +982,17 @@ pub fn read_windows_snapshot_with<D: Win32ClipboardDriver>(
 mod macos_impl {
     use std::io::Cursor;
 
+    use std::path::PathBuf;
+
     use image::ImageFormat;
-    use objc2::rc::autoreleasepool;
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{
-        NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
-        NSWorkspace,
+        NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+        NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting, NSWorkspace,
     };
-    use objc2_foundation::{NSArray, NSData, NSString};
-    use palex_protocol::MACOS_REMOTE_SYNC_MARKER;
+    use objc2_foundation::{NSArray, NSData, NSString, NSURL};
+    use palex_protocol::{MACOS_REMOTE_SYNC_MARKER, MAX_FILE_TRANSFER_ITEMS};
 
     use crate::error::{ClipboardError, ClipboardResult};
     use crate::os_clipboard::{
@@ -907,6 +1065,42 @@ mod macos_impl {
                         source_trust: ClipboardSourceTrust::Verified,
                         payload: None,
                     }));
+                }
+
+                // Prioritize file URLs before plain text / TIFF so Finder copies of files are
+                // captured as file references rather than filename strings or file icons.
+                let has_file_url = markers.iter().any(|m| m == "public.file-url");
+                if has_file_url
+                    && let Some(items) = pb.pasteboardItems()
+                {
+                    let file_url_type = unsafe { NSPasteboardTypeFileURL };
+                    let mut paths = Vec::new();
+                    for item in items.iter() {
+                        if let Some(url_str) = item.stringForType(file_url_type)
+                            && let Some(url) = NSURL::URLWithString(&url_str)
+                        {
+                            let resolved = url.filePathURL().unwrap_or(url);
+                            if let Some(path_str) = resolved.path() {
+                                let raw_path = path_str.to_string();
+                                if !raw_path.is_empty() {
+                                    paths.push(PathBuf::from(raw_path));
+                                    if paths.len() >= MAX_FILE_TRANSFER_ITEMS {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !paths.is_empty() {
+                        return Ok(Some(ClipboardSnapshot {
+                            change_token,
+                            markers,
+                            source_app,
+                            source_bundle_id,
+                            source_trust: ClipboardSourceTrust::Verified,
+                            payload: Some(ClipboardPayload::Files(paths)),
+                        }));
+                    }
                 }
 
                 let has_utf8_text = markers
@@ -1093,6 +1287,66 @@ mod macos_impl {
             })
         }
 
+        fn write_files_with_origin(
+            &self,
+            paths: &[PathBuf],
+            origin: ClipboardWriteOrigin,
+        ) -> ClipboardResult<()> {
+            if paths.is_empty() {
+                return Err(ClipboardError::UnsupportedItem(
+                    "cannot write empty file list to NSPasteboard".to_string(),
+                ));
+            }
+            autoreleasepool(|_| {
+                let pb = NSPasteboard::generalPasteboard();
+                let file_url_type = unsafe { NSPasteboardTypeFileURL };
+                let mut items: Vec<Retained<NSPasteboardItem>> = Vec::new();
+
+                for path in paths.iter().take(MAX_FILE_TRANSFER_ITEMS) {
+                    let Some(path_str) = path.to_str() else {
+                        continue;
+                    };
+                    let url = NSURL::fileURLWithPath(&NSString::from_str(path_str));
+                    let Some(url_str) = url.absoluteString() else {
+                        continue;
+                    };
+                    let item = NSPasteboardItem::new();
+                    if item.setString_forType(&url_str, file_url_type) {
+                        items.push(item);
+                    }
+                }
+
+                if items.is_empty() {
+                    return Err(ClipboardError::Backend(
+                        "no valid file URLs could be prepared for NSPasteboard".to_string(),
+                    ));
+                }
+
+                if origin == ClipboardWriteOrigin::RemoteSync
+                    && let Some(first) = items.first()
+                {
+                    let remote_type = NSString::from_str(MACOS_REMOTE_SYNC_MARKER);
+                    let auto_type = NSString::from_str(MACOS_AUTO_GENERATED_MARKER);
+                    let empty = NSData::with_bytes(&[]);
+                    let _ = first.setData_forType(&empty, &remote_type);
+                    let _ = first.setData_forType(&empty, &auto_type);
+                }
+
+                let refs: Vec<&ProtocolObject<dyn NSPasteboardWriting>> = items
+                    .iter()
+                    .map(|item| ProtocolObject::from_ref(&**item))
+                    .collect();
+                let objects = NSArray::from_slice(&refs);
+                pb.clearContents();
+                if !pb.writeObjects(&objects) {
+                    return Err(ClipboardError::Backend(
+                        "NSPasteboard::writeObjects returned false for file URLs".to_string(),
+                    ));
+                }
+                Ok(())
+            })
+        }
+
         fn has_concealed_marker(&self) -> ClipboardResult<bool> {
             autoreleasepool(|_| {
                 let pb = NSPasteboard::generalPasteboard();
@@ -1166,7 +1420,7 @@ mod windows_impl {
     use windows_sys::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
-    use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
+    use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
@@ -1179,8 +1433,9 @@ mod windows_impl {
     use crate::os_clipboard::{
         ClipboardBackend, ClipboardSnapshot, ClipboardWriteOrigin, FMT_CAN_INCLUDE_HISTORY,
         FMT_CAN_UPLOAD_CLOUD, FMT_EXCLUDE_MONITOR, FMT_PNG, Win32ClipboardDriver,
-        Win32ClipboardFormat, decode_utf16_nul_terminated, encode_utf16_nul_terminated,
-        has_windows_concealed_marker_with, png_bytes_to_dib, read_windows_snapshot_with,
+        Win32ClipboardFormat, decode_utf16_nul_terminated, encode_dropfiles_bytes,
+        encode_utf16_nul_terminated, has_windows_concealed_marker_with, png_bytes_to_dib,
+        read_windows_snapshot_with,
     };
 
     const LOCAL_OPEN_CLIPBOARD_BACKOFF_MS: &[u64] = &[10, 10, 10, 10];
@@ -1457,6 +1712,7 @@ mod windows_impl {
             Win32ClipboardFormat::CanIncludeHistory => formats.can_include_history,
             Win32ClipboardFormat::CanUploadCloud => formats.can_upload_cloud,
             Win32ClipboardFormat::RemoteSyncOrigin => formats.remote_sync_origin,
+            Win32ClipboardFormat::HDrop => u32::from(CF_HDROP),
             Win32ClipboardFormat::UnicodeText => u32::from(CF_UNICODETEXT),
             Win32ClipboardFormat::Png => formats.png,
             Win32ClipboardFormat::DibV5 => u32::from(CF_DIBV5),
@@ -1631,6 +1887,22 @@ mod windows_impl {
             }
             Ok(())
         }
+
+        fn write_files_with_origin(
+            &self,
+            paths: &[std::path::PathBuf],
+            origin: ClipboardWriteOrigin,
+        ) -> ClipboardResult<()> {
+            let dropfiles_bytes = encode_dropfiles_bytes(paths)?;
+            let lock = ClipboardLock::acquire_for_origin(origin)?;
+            empty_clipboard(&lock)?;
+            let alloc = OwnedGlobalAlloc::from_bytes(&dropfiles_bytes)?;
+            alloc.set_clipboard_data(&lock, u32::from(CF_HDROP))?;
+            if origin == ClipboardWriteOrigin::RemoteSync {
+                attach_remote_sync_markers(&lock);
+            }
+            Ok(())
+        }
     }
 
     /// Native Win32 clipboard backend backed by `user32` / `kernel32` clipboard APIs.
@@ -1679,6 +1951,14 @@ mod windows_impl {
             origin: ClipboardWriteOrigin,
         ) -> ClipboardResult<()> {
             NativeWin32ClipboardDriver.write_image_png_with_origin(png_bytes, origin)
+        }
+
+        fn write_files_with_origin(
+            &self,
+            paths: &[std::path::PathBuf],
+            origin: ClipboardWriteOrigin,
+        ) -> ClipboardResult<()> {
+            NativeWin32ClipboardDriver.write_files_with_origin(paths, origin)
         }
 
         fn has_concealed_marker(&self) -> ClipboardResult<bool> {
@@ -1741,6 +2021,7 @@ struct MemoryClipboardState {
     snapshot: Option<ClipboardSnapshot>,
     written_texts: Vec<String>,
     written_images: Vec<Vec<u8>>,
+    written_files: Vec<Vec<PathBuf>>,
     read_count: usize,
 }
 
@@ -1839,6 +2120,37 @@ impl MemoryClipboardBackend {
             }),
         });
         token
+    }
+
+    /// Simulates an external application copying one or more files to the OS clipboard.
+    pub fn push_files(
+        &self,
+        paths: Vec<PathBuf>,
+        markers: Vec<String>,
+        source_app: Option<String>,
+        source_bundle_id: Option<String>,
+    ) -> u64 {
+        let mut guard = self.state.lock().expect("memory backend lock");
+        guard.token += 1;
+        let token = guard.token;
+        guard.snapshot = Some(ClipboardSnapshot {
+            change_token: token,
+            markers,
+            source_app,
+            source_bundle_id,
+            source_trust: ClipboardSourceTrust::Verified,
+            payload: Some(ClipboardPayload::Files(paths)),
+        });
+        token
+    }
+
+    /// Returns all file lists written via `write_files*`.
+    pub fn written_files(&self) -> Vec<Vec<PathBuf>> {
+        self.state
+            .lock()
+            .expect("memory backend lock")
+            .written_files
+            .clone()
     }
 
     /// Returns how many times `read_snapshot` was called (to verify zero-read idle polls).
@@ -1946,6 +2258,34 @@ impl ClipboardBackend for MemoryClipboardBackend {
                 bytes: png_bytes.to_vec(),
                 mime: "image/png".to_string(),
             }),
+        });
+        Ok(())
+    }
+
+    fn write_files_with_origin(
+        &self,
+        paths: &[PathBuf],
+        origin: ClipboardWriteOrigin,
+    ) -> ClipboardResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        guard.token += 1;
+        let token = guard.token;
+        guard.written_files.push(paths.to_vec());
+        let mut markers = vec!["public.file-url".to_string()];
+        if origin == ClipboardWriteOrigin::RemoteSync {
+            markers.push(MACOS_REMOTE_SYNC_MARKER.to_string());
+            markers.push("org.nspasteboard.AutoGeneratedType".to_string());
+        }
+        guard.snapshot = Some(ClipboardSnapshot {
+            change_token: token,
+            markers,
+            source_app: Some("Palex".to_string()),
+            source_bundle_id: Some("com.palex.desktop".to_string()),
+            source_trust: ClipboardSourceTrust::Verified,
+            payload: Some(ClipboardPayload::Files(paths.to_vec())),
         });
         Ok(())
     }
@@ -2455,5 +2795,21 @@ mod tests {
             has_windows_concealed_marker_with(&concealed_driver).expect("concealed check"),
             "ExcludeMonitor without RemoteSyncOrigin must activate privacy shield"
         );
+    }
+
+    #[test]
+    fn dropfiles_encode_and_decode_roundtrips_unicode_paths_and_rejects_malformed() {
+        let paths = vec![
+            PathBuf::from(r"C:\Users\Alice\Report 2026.pdf"),
+            PathBuf::from(r"D:\Data\photo.png"),
+        ];
+        let encoded = encode_dropfiles_bytes(&paths).expect("encode dropfiles");
+        let decoded = decode_dropfiles_bytes(&encoded);
+        assert_eq!(decoded, paths);
+
+        assert!(decode_dropfiles_bytes(&[0u8; 8]).is_empty());
+        let mut bad_offset = vec![0u8; 24];
+        bad_offset[0..4].copy_from_slice(&100u32.to_le_bytes());
+        assert!(decode_dropfiles_bytes(&bad_offset).is_empty());
     }
 }

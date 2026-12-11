@@ -3,12 +3,44 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use palex_protocol::{ClipItem, ClipKind, DevicePlatform, MAX_INLINE_TEXT_BYTES};
+use palex_protocol::{ClipItem, ClipKind, DevicePlatform, FileRefPayload, MAX_INLINE_TEXT_BYTES};
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{ClipboardError, ClipboardResult};
+
+/// MIME type identifying structured Palex file-reference clipboard entries.
+pub const FILE_REF_MIME: &str = "application/vnd.palex.file-ref+json";
+
+/// Formats a compact human-readable byte size string (for example `2.4 MB`).
+pub fn format_human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Builds a concise display preview string for a [`FileRefPayload`].
+pub fn format_file_ref_preview(payload: &FileRefPayload) -> String {
+    let size_label = format_human_bytes(payload.total_bytes);
+    match payload.files.as_slice() {
+        [] => format!("Files ({size_label})"),
+        [single] => format!("{} ({size_label})", single.file_name),
+        [first, rest @ ..] => {
+            format!("{} +{} files ({size_label})", first.file_name, rest.len())
+        }
+    }
+}
 
 /// Default maximum character count retained in `preview_text`.
 pub const DEFAULT_PREVIEW_MAX_CHARS: usize = 280;
@@ -96,9 +128,19 @@ impl StoredClipItem {
             .map(|text| truncate_utf8_bytes(text, MAX_INLINE_TEXT_BYTES));
 
         let preview_text = match item.kind {
-            ClipKind::Text | ClipKind::FileRef => inline_text
+            ClipKind::Text => inline_text
                 .as_deref()
                 .map(|t| build_preview_text(t, DEFAULT_PREVIEW_MAX_CHARS))
+                .unwrap_or_else(|| item.mime.clone()),
+            ClipKind::FileRef => inline_text
+                .as_deref()
+                .and_then(FileRefPayload::from_json)
+                .map(|payload| format_file_ref_preview(&payload))
+                .or_else(|| {
+                    inline_text
+                        .as_deref()
+                        .map(|t| build_preview_text(t, DEFAULT_PREVIEW_MAX_CHARS))
+                })
                 .unwrap_or_else(|| item.mime.clone()),
             ClipKind::Image => match image_dimensions {
                 Some((w, h)) => format!("Image {w}x{h} ({})", item.mime),

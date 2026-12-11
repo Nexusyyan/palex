@@ -9,7 +9,8 @@ pub mod watcher;
 
 pub use blob_store::{
     BlobStore, CachedThumbnail, DEFAULT_THUMB_LRU_MAX_BYTES, GcReport, MAX_THUMB_ENCODED_BYTES,
-    StoredImageAsset, THUMB_MAX_EDGE_PX, ThumbnailLruCache, sha256_hex,
+    StoredImageAsset, THUMB_MAX_EDGE_PX, ThumbnailLruCache, compute_decoded_image_pixel_digest,
+    compute_image_pixel_digest, sha256_hex,
 };
 pub use error::{ClipboardError, ClipboardResult};
 #[cfg(target_os = "macos")]
@@ -20,9 +21,10 @@ pub use os_clipboard::StubClipboardBackend;
 pub use os_clipboard::WindowsClipboardBackend;
 pub use os_clipboard::{
     ClipboardBackend, ClipboardPayload, ClipboardSnapshot, ClipboardWriteOrigin, MAX_DIB_EDGE_PX,
-    MAX_RAW_DIB_BYTES, MAX_WIN32_TEXT_BYTES, MemoryClipboardBackend, Win32ClipboardDriver,
-    Win32ClipboardFormat, Win32DriverBackend, current_platform, decode_utf16_nul_terminated,
-    default_backend, dib_bytes_to_png, encode_utf16_nul_terminated, extract_exe_names,
+    MAX_RAW_DIB_BYTES, MAX_WIN32_HDROP_BYTES, MAX_WIN32_TEXT_BYTES, MemoryClipboardBackend,
+    Win32ClipboardDriver, Win32ClipboardFormat, Win32DriverBackend, current_platform,
+    decode_dropfiles_bytes, decode_utf16_nul_terminated, default_backend, dib_bytes_to_png,
+    encode_dropfiles_bytes, encode_utf16_nul_terminated, extract_exe_names,
     has_windows_concealed_marker_with, parse_win32_dword_flag, png_bytes_to_dib,
     read_windows_snapshot_with,
 };
@@ -32,12 +34,13 @@ pub use privacy::{
 };
 pub use store::{
     ClipListOrder, ClipListQuery, ClipboardStore, DEFAULT_PREVIEW_MAX_CHARS, DeleteOutcome,
-    NewClipItem, PruneOutcome, StoredClipItem, build_preview_text, truncate_utf8_bytes,
+    FILE_REF_MIME, NewClipItem, PruneOutcome, StoredClipItem, build_preview_text,
+    format_file_ref_preview, format_human_bytes, truncate_utf8_bytes,
 };
 pub use watcher::{
     CaptureOutcome, ClipboardConfig, ClipboardService, ClipboardWatcher, DEFAULT_ECHO_WINDOW_MS,
-    DEFAULT_MAX_UNPINNED_ITEMS, DEFAULT_POLL_INTERVAL, DEFAULT_PRIVACY_SHIELD_WINDOW_MS,
-    DEFAULT_RETENTION_DAYS, MAX_MERGED_TEXT_BYTES, MergeClipIssue, MergeClipIssueKind,
-    MergedClipEntrySummary, MergedTextCopyOutcome, MergedTextPlan, RemoteReplaceOutcome,
-    is_text_entry_complete_fast, now_epoch_ms,
+    DEFAULT_IMAGE_PIXEL_ECHO_WINDOW_MS, DEFAULT_MAX_UNPINNED_ITEMS, DEFAULT_POLL_INTERVAL,
+    DEFAULT_PRIVACY_SHIELD_WINDOW_MS, DEFAULT_RETENTION_DAYS, MAX_MERGED_TEXT_BYTES,
+    MergeClipIssue, MergeClipIssueKind, MergedClipEntrySummary, MergedTextCopyOutcome,
+    MergedTextPlan, RemoteReplaceOutcome, is_text_entry_complete_fast, now_epoch_ms,
 };

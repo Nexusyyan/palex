@@ -6,18 +6,25 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use palex_protocol::{ClipItem, ClipKind, DevicePlatform, EchoGuard, MAX_INLINE_TEXT_BYTES};
+use palex_protocol::{
+    ClipItem, ClipKind, DevicePlatform, EchoGuard, FileRefEntry, FileRefPayload,
+    FileTransferSourceMode, MAX_FILE_TRANSFER_ITEMS, MAX_INLINE_TEXT_BYTES,
+    sanitize_transfer_filename,
+};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-use crate::blob_store::{BlobStore, DEFAULT_THUMB_LRU_MAX_BYTES, GcReport, sha256_hex};
+use crate::blob_store::{
+    BlobStore, DEFAULT_THUMB_LRU_MAX_BYTES, GcReport, compute_image_pixel_digest, sha256_hex,
+};
 use crate::error::{ClipboardError, ClipboardResult};
 use crate::os_clipboard::{
     ClipboardBackend, ClipboardPayload, ClipboardWriteOrigin, current_platform, default_backend,
 };
 use crate::privacy::{PrivacyPolicy, is_remote_sync_marker};
 use crate::store::{
-    ClipListQuery, ClipboardStore, DEFAULT_PREVIEW_MAX_CHARS, NewClipItem, PruneOutcome,
-    StoredClipItem, build_preview_text, truncate_utf8_bytes,
+    ClipListQuery, ClipboardStore, DEFAULT_PREVIEW_MAX_CHARS, FILE_REF_MIME, NewClipItem,
+    PruneOutcome, StoredClipItem, build_preview_text, format_file_ref_preview, truncate_utf8_bytes,
 };
 
 /// Default low-power clipboard poll interval (750ms => <= 1.33 idle wakeups/s < 1.5 budget).
@@ -25,6 +32,12 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(750);
 
 /// Default loop-suppression window (milliseconds) for [`EchoGuard`].
 pub const DEFAULT_ECHO_WINDOW_MS: i64 = 5_000;
+
+/// Minimum loop-suppression window (milliseconds) for format-agnostic image pixel digests.
+///
+/// Covers multi-second roundtrips when external remote-desktop tools transcode clipboard
+/// images (`PNG <-> TIFF <-> DIB`) and strip custom Palex origin markers.
+pub const DEFAULT_IMAGE_PIXEL_ECHO_WINDOW_MS: i64 = 15_000;
 
 /// Duration (milliseconds) that a local privacy-denied clipboard token stays shielded from
 /// automated remote replacement while the OS clipboard change token remains unchanged.
@@ -197,6 +210,7 @@ pub struct ClipboardService {
     privacy: RwLock<PrivacyPolicy>,
     clipboard_io_lock: Mutex<()>,
     echo_guard: Mutex<EchoGuard>,
+    recent_local_image_pixels: Mutex<EchoGuard>,
     last_change_token: Mutex<Option<u64>>,
     last_self_write: Mutex<Option<(u64, String)>>,
     last_protected_token: Mutex<Option<(u64, i64)>>,
@@ -223,6 +237,7 @@ impl ClipboardService {
             privacy: RwLock::new(config.privacy),
             clipboard_io_lock: Mutex::new(()),
             echo_guard: Mutex::new(EchoGuard::default()),
+            recent_local_image_pixels: Mutex::new(EchoGuard::default()),
             last_change_token: Mutex::new(None),
             last_self_write: Mutex::new(None),
             last_protected_token: Mutex::new(None),
@@ -450,7 +465,12 @@ impl ClipboardService {
                 }
 
                 let asset = self.blob_store.store_image_bytes(&bytes, Some(&mime))?;
-                if asset.sha256 != raw_sha256 && self.is_echo_suppressed(&asset.sha256, now_ms)? {
+                let suppressed_by_sha = asset.sha256 != raw_sha256
+                    && self.is_echo_suppressed(&asset.sha256, now_ms)?;
+                let suppressed_by_pixel = self.is_echo_suppressed(&asset.pixel_digest, now_ms)?;
+                let suppressed_by_transcoded_local = asset.sha256 != raw_sha256
+                    && self.is_recent_local_image_pixel(&asset.pixel_digest, now_ms)?;
+                if suppressed_by_sha || suppressed_by_pixel || suppressed_by_transcoded_local {
                     let blob_path_str = asset.blob_path.to_string_lossy();
                     let is_referenced = {
                         let store = self
@@ -468,6 +488,11 @@ impl ClipboardService {
                     });
                 }
 
+                let pixel_window = runtime
+                    .echo_window_ms
+                    .max(DEFAULT_IMAGE_PIXEL_ECHO_WINDOW_MS);
+                self.record_recent_local_image_pixel(&asset.pixel_digest, now_ms, pixel_window)?;
+
                 let preview_text = format!(
                     "Image {}x{} ({})",
                     asset.width, asset.height, asset.mime
@@ -484,6 +509,81 @@ impl ClipboardService {
                     blob_path: Some(asset.blob_path.to_string_lossy().into_owned()),
                     image_width: Some(asset.width),
                     image_height: Some(asset.height),
+                    origin_device_id: runtime.device_id,
+                    origin_platform: runtime.platform,
+                    source_app: snapshot.source_app,
+                    now_ms,
+                    pinned: false,
+                }
+            }
+            ClipboardPayload::Files(paths) => {
+                let mut valid_paths = Vec::new();
+                let mut entries = Vec::new();
+                let mut total_bytes: u64 = 0;
+
+                for path in paths.into_iter().take(MAX_FILE_TRANSFER_ITEMS) {
+                    let Ok(meta) = std::fs::metadata(&path) else {
+                        continue;
+                    };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let byte_size = meta.len();
+                    let raw_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file");
+                    let file_name = sanitize_transfer_filename(raw_name);
+                    let mime = guess_mime_from_filename(&file_name).to_string();
+                    total_bytes = total_bytes.saturating_add(byte_size);
+                    entries.push(FileRefEntry {
+                        file_name,
+                        byte_size,
+                        sha256: String::new(),
+                        mime,
+                        relay_available: false,
+                    });
+                    valid_paths.push(path);
+                }
+
+                if valid_paths.is_empty() {
+                    return Ok(CaptureOutcome::Empty);
+                }
+
+                let files_signature = compute_file_list_signature(&valid_paths);
+                if self.is_echo_suppressed(&files_signature, now_ms)? {
+                    return Ok(CaptureOutcome::SuppressedEcho {
+                        sha256: files_signature,
+                    });
+                }
+
+                let transfer_id = format!("clip-{}", Uuid::now_v7());
+                let file_ref_payload = FileRefPayload {
+                    version: 1,
+                    transfer_id: transfer_id.clone(),
+                    source_mode: FileTransferSourceMode::ClipboardAuto,
+                    files: entries,
+                    total_bytes,
+                };
+                let preview_text = format_file_ref_preview(&file_ref_payload);
+                let inline_json = file_ref_payload
+                    .to_json()
+                    .map_err(|err| ClipboardError::Backend(err.to_string()))?;
+
+                self.record_local_file_ref_paths(&transfer_id, &valid_paths)?;
+
+                NewClipItem {
+                    id: None,
+                    kind: ClipKind::FileRef,
+                    mime: FILE_REF_MIME.to_string(),
+                    sha256: files_signature,
+                    byte_size: total_bytes,
+                    preview_text,
+                    inline_text: Some(inline_json),
+                    thumb_b64: None,
+                    blob_path: None,
+                    image_width: None,
+                    image_height: None,
                     origin_device_id: runtime.device_id,
                     origin_platform: runtime.platform,
                     source_app: snapshot.source_app,
@@ -560,7 +660,22 @@ impl ClipboardService {
                 )?;
             }
             ClipKind::FileRef => {
-                if item.blob_path.is_some() || item.inline_text.is_some() {
+                if let Some(payload) = item.inline_text.as_deref().and_then(FileRefPayload::from_json) {
+                    let local_paths = self.resolve_local_file_ref_paths(&payload.transfer_id);
+                    if !local_paths.is_empty() {
+                        self.write_files_serialized(
+                            &local_paths,
+                            true,
+                            ClipboardWriteOrigin::Local,
+                            Some(&item.sha256),
+                            now_ms,
+                        )?;
+                    } else {
+                        return Err(ClipboardError::UnsupportedItem(
+                            "files for this entry have not been downloaded locally yet".to_string(),
+                        ));
+                    }
+                } else if item.blob_path.is_some() || item.inline_text.is_some() {
                     let text = self.read_full_text(&item)?;
                     self.write_text_serialized(
                         &text,
@@ -1018,12 +1133,14 @@ impl ClipboardService {
         if png_bytes.is_empty() {
             return Ok(RemoteReplaceOutcome::SkippedEmpty);
         }
+        let pixel_digest = compute_image_pixel_digest(&png_bytes);
 
         let echo_window_ms = self
             .settings
             .read()
             .map_err(|_| ClipboardError::LockPoisoned)?
             .echo_window_ms;
+        let pixel_window_ms = echo_window_ms.max(DEFAULT_IMAGE_PIXEL_ECHO_WINDOW_MS);
 
         let _io_guard = self
             .clipboard_io_lock
@@ -1041,6 +1158,9 @@ impl ClipboardService {
         self.record_echo_suppression(&item.sha256, now_ms, echo_window_ms)?;
         if png_sha != item.sha256 {
             self.record_echo_suppression(&png_sha, now_ms, echo_window_ms)?;
+        }
+        if let Some(ref px) = pixel_digest {
+            self.record_echo_suppression(px, now_ms, pixel_window_ms)?;
         }
         self.backend
             .write_image_png_with_origin(&png_bytes, ClipboardWriteOrigin::RemoteSync)?;
@@ -1102,6 +1222,100 @@ impl ClipboardService {
         }
     }
 
+    /// Writes local file paths (`CF_HDROP` / `NSURL`) to the OS clipboard and arms [`EchoGuard`]
+    /// so user-initiated copies of received transfers do not echo back to remote peers.
+    pub fn write_files_to_clipboard(&self, paths: &[PathBuf]) -> ClipboardResult<()> {
+        let valid: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
+            .cloned()
+            .collect();
+        if valid.is_empty() {
+            return Err(ClipboardError::UnsupportedItem(
+                "no existing local files to copy to clipboard".to_string(),
+            ));
+        }
+        self.write_files_serialized(&valid, true, ClipboardWriteOrigin::Local, None, now_epoch_ms())
+            .map(|_| ())
+    }
+
+    /// Persists the local file paths associated with a `FileRef` `transfer_id` in an isolated
+    /// manifest under `<data_dir>/file-refs/` without ever placing user source paths in `blob_path`.
+    pub fn record_local_file_ref_paths(
+        &self,
+        transfer_id: &str,
+        paths: &[PathBuf],
+    ) -> ClipboardResult<()> {
+        let dir = self.blob_store.data_dir().join("file-refs");
+        std::fs::create_dir_all(&dir)?;
+        let safe_id = sanitize_transfer_filename(transfer_id);
+        let manifest_path = dir.join(format!("{safe_id}.json"));
+        let serialized = serde_json::to_vec(
+            &paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|err| ClipboardError::Backend(format!("failed to encode file-ref manifest: {err}")))?;
+        std::fs::write(&manifest_path, serialized)?;
+        Ok(())
+    }
+
+    /// Resolves existing local file paths recorded for a `FileRef` `transfer_id`.
+    pub fn resolve_local_file_ref_paths(&self, transfer_id: &str) -> Vec<PathBuf> {
+        let safe_id = sanitize_transfer_filename(transfer_id);
+        let manifest_path = self
+            .blob_store
+            .data_dir()
+            .join("file-refs")
+            .join(format!("{safe_id}.json"));
+        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+            return Vec::new();
+        };
+        let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) else {
+            return Vec::new();
+        };
+        list.into_iter()
+            .map(PathBuf::from)
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
+            .collect()
+    }
+
+    fn write_files_serialized(
+        &self,
+        paths: &[PathBuf],
+        suppress_echo: bool,
+        origin: ClipboardWriteOrigin,
+        extra_echo_sha: Option<&str>,
+        now_ms: i64,
+    ) -> ClipboardResult<String> {
+        let echo_window_ms = self
+            .settings
+            .read()
+            .map_err(|_| ClipboardError::LockPoisoned)?
+            .echo_window_ms;
+        let _io_guard = self
+            .clipboard_io_lock
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        let files_sha = compute_file_list_signature(paths);
+        if suppress_echo {
+            if let Some(extra) = extra_echo_sha
+                && extra != files_sha
+            {
+                self.record_echo_suppression(extra, now_ms, echo_window_ms)?;
+            }
+            self.record_echo_suppression(&files_sha, now_ms, echo_window_ms)?;
+        }
+        self.backend.write_files_with_origin(paths, origin)?;
+        if suppress_echo {
+            self.record_self_write_token_locked(&files_sha)?;
+        } else {
+            self.clear_self_write_and_shield_locked()?;
+        }
+        Ok(files_sha)
+    }
+
     fn write_text_serialized(
         &self,
         text: &str,
@@ -1150,6 +1364,12 @@ impl ClipboardService {
             .read()
             .map_err(|_| ClipboardError::LockPoisoned)?
             .echo_window_ms;
+        let pixel_window_ms = echo_window_ms.max(DEFAULT_IMAGE_PIXEL_ECHO_WINDOW_MS);
+        let pixel_digest = if suppress_echo {
+            compute_image_pixel_digest(png_bytes)
+        } else {
+            None
+        };
         let _io_guard = self
             .clipboard_io_lock
             .lock()
@@ -1162,6 +1382,9 @@ impl ClipboardService {
                 self.record_echo_suppression(extra, now_ms, echo_window_ms)?;
             }
             self.record_echo_suppression(&png_sha, now_ms, echo_window_ms)?;
+            if let Some(ref px) = pixel_digest {
+                self.record_echo_suppression(px, now_ms, pixel_window_ms)?;
+            }
         }
         self.backend.write_image_png_with_origin(png_bytes, origin)?;
         if suppress_echo {
@@ -1283,6 +1506,13 @@ impl ClipboardService {
         preferred_mime: Option<&str>,
     ) -> ClipboardResult<StoredClipItem> {
         let asset = self.blob_store.store_image_bytes(bytes, preferred_mime)?;
+        let echo_window_ms = self
+            .settings
+            .read()
+            .map_err(|_| ClipboardError::LockPoisoned)?
+            .echo_window_ms
+            .max(DEFAULT_IMAGE_PIXEL_ECHO_WINDOW_MS);
+        let _ = self.record_echo_suppression(&asset.pixel_digest, now_epoch_ms(), echo_window_ms);
         let blob_path_str = asset.blob_path.to_string_lossy().into_owned();
         let attached = {
             let store = self
@@ -1573,6 +1803,28 @@ impl ClipboardService {
             .lock()
             .map_err(|_| ClipboardError::LockPoisoned)?;
         Ok(guard.should_suppress(sha256, now_ms))
+    }
+
+    fn record_recent_local_image_pixel(
+        &self,
+        pixel_digest: &str,
+        now_ms: i64,
+        window_ms: i64,
+    ) -> ClipboardResult<()> {
+        let mut guard = self
+            .recent_local_image_pixels
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        guard.record_remote_write(pixel_digest, now_ms, window_ms);
+        Ok(())
+    }
+
+    fn is_recent_local_image_pixel(&self, pixel_digest: &str, now_ms: i64) -> ClipboardResult<bool> {
+        let guard = self
+            .recent_local_image_pixels
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        Ok(guard.should_suppress(pixel_digest, now_ms))
     }
 }
 
@@ -1971,4 +2223,246 @@ pub fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+fn compute_file_list_signature(paths: &[PathBuf]) -> String {
+    let mut material = String::from("palex-files-v1");
+    for path in paths {
+        material.push('\0');
+        material.push_str(&path.to_string_lossy());
+        if let Ok(meta) = std::fs::metadata(path) {
+            material.push(':');
+            material.push_str(&meta.len().to_string());
+        }
+    }
+    sha256_hex(material.as_bytes())
+}
+
+fn guess_mime_from_filename(name: &str) -> &'static str {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "7z" => "application/x-7z-compressed",
+        "tar" => "application/x-tar",
+        "json" => "application/json",
+        "txt" | "log" | "md" | "rs" | "ts" | "tsx" | "js" | "py" | "toml" | "yaml" | "yml" => {
+            "text/plain"
+        }
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "dmg" => "application/x-apple-diskimage",
+        "exe" => "application/vnd.microsoft.portable-executable",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod pixel_echo_tests {
+    use std::io::Cursor;
+
+    use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+    use palex_protocol::{ClipItem, ClipKind, DevicePlatform};
+
+    use super::*;
+    use crate::os_clipboard::MemoryClipboardBackend;
+
+    fn make_test_image(seed: u8) -> DynamicImage {
+        let mut img = RgbaImage::new(24, 16);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = Rgba([
+                seed.wrapping_add((x * 9) as u8),
+                seed.wrapping_add((y * 13) as u8),
+                seed.wrapping_add(((x + y) * 5) as u8),
+                255,
+            ]);
+        }
+        DynamicImage::ImageRgba8(img)
+    }
+
+    fn encode_image(img: &DynamicImage, fmt: ImageFormat) -> Vec<u8> {
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), fmt)
+            .expect("encode image");
+        buf
+    }
+
+    #[test]
+    fn pixel_echo_guard_suppresses_markerless_bmp_or_tiff_transcoded_remote_image() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(MemoryClipboardBackend::new());
+        let service = ClipboardService::new(
+            ClipboardConfig::new(dir.path(), "mac-1"),
+            Arc::clone(&backend) as Arc<dyn ClipboardBackend>,
+        )
+        .expect("service");
+
+        let img = make_test_image(42);
+        let png_bytes = encode_image(&img, ImageFormat::Png);
+        let tiff_bytes = encode_image(&img, ImageFormat::Tiff);
+        assert_ne!(sha256_hex(&png_bytes), sha256_hex(&tiff_bytes));
+
+        let remote_item = ClipItem {
+            id: "remote-img-1".to_string(),
+            seq: 1,
+            origin_device_id: "win-1".to_string(),
+            origin_platform: DevicePlatform::Windows,
+            created_at_ms: 10_000,
+            kind: ClipKind::Image,
+            mime: "image/png".to_string(),
+            sha256: sha256_hex(&png_bytes),
+            byte_size: png_bytes.len() as u64,
+            inline_text: None,
+            thumb_webp_b64: None,
+            blob_sha256: Some(sha256_hex(&png_bytes)),
+            ttl_expires_at_ms: 99_999,
+            deleted: false,
+        };
+        service
+            .upsert_remote_item(&remote_item)
+            .expect("upsert remote");
+        service
+            .attach_remote_image_bytes("remote-img-1", &png_bytes, Some("image/png"))
+            .expect("attach remote image");
+
+        // Replace local clipboard with remote PNG (arms byte + pixel EchoGuard).
+        let replaced = service
+            .apply_remote_image_to_clipboard_at("remote-img-1", None, 20_000)
+            .expect("apply remote image");
+        assert!(matches!(replaced, RemoteReplaceOutcome::Replaced { .. }));
+
+        // Simulate external remote-desktop tool (e.g. UU Remote) overwriting clipboard with
+        // a markerless transcoded TIFF carrying identical pixels but a different byte hash.
+        backend.push_image(
+            tiff_bytes,
+            "image/tiff",
+            Vec::new(),
+            Some("UURemoteServer".to_string()),
+            None,
+        );
+
+        let outcome = service.poll_once_at(23_000).expect("poll transcoded echo");
+        assert!(
+            matches!(outcome, CaptureOutcome::SuppressedEcho { .. }),
+            "expected pixel-hash EchoGuard to suppress transcoded markerless echo, got {outcome:?}"
+        );
+
+        // A genuinely different image of the same dimensions must still be captured normally.
+        let other_img = make_test_image(180);
+        let other_png = encode_image(&other_img, ImageFormat::Png);
+        backend.push_image(
+            other_png,
+            "image/png",
+            Vec::new(),
+            Some("Preview".to_string()),
+            None,
+        );
+        let captured = service
+            .poll_once_at(24_000)
+            .expect("poll distinct image");
+        assert!(matches!(captured, CaptureOutcome::Captured(_)));
+    }
+
+    #[test]
+    fn pixel_echo_guard_suppresses_transcoded_echo_of_recent_local_capture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(MemoryClipboardBackend::new());
+        let service = ClipboardService::new(
+            ClipboardConfig::new(dir.path(), "win-1"),
+            Arc::clone(&backend) as Arc<dyn ClipboardBackend>,
+        )
+        .expect("service");
+
+        let img = make_test_image(77);
+        let png_bytes = encode_image(&img, ImageFormat::Png);
+        let tiff_bytes = encode_image(&img, ImageFormat::Tiff);
+        assert_ne!(sha256_hex(&png_bytes), sha256_hex(&tiff_bytes));
+
+        backend.push_image(
+            png_bytes,
+            "image/png",
+            Vec::new(),
+            Some("chrome.exe".to_string()),
+            None,
+        );
+        let first = service.poll_once_at(50_000).expect("capture initial png");
+        assert!(matches!(first, CaptureOutcome::Captured(_)));
+
+        // External tool echoes back the same pixels in TIFF format without Palex markers.
+        backend.push_image(
+            tiff_bytes,
+            "image/tiff",
+            Vec::new(),
+            Some("GameViewer.exe".to_string()),
+            None,
+        );
+        let second = service.poll_once_at(52_000).expect("poll transcoded bounce");
+        assert!(matches!(second, CaptureOutcome::SuppressedEcho { .. }));
+    }
+
+    #[test]
+    fn file_clipboard_captures_regular_files_without_touching_source_paths_and_suppresses_echo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_dir = tempfile::tempdir().expect("user files dir");
+        let file_a = user_dir.path().join("notes.txt");
+        let sub_dir = user_dir.path().join("nested_folder");
+        std::fs::write(&file_a, b"hello quick drop").expect("write sample file");
+        std::fs::create_dir_all(&sub_dir).expect("create sample folder");
+
+        let backend = Arc::new(MemoryClipboardBackend::new());
+        let service = ClipboardService::new(
+            ClipboardConfig::new(dir.path(), "win-1"),
+            Arc::clone(&backend) as Arc<dyn ClipboardBackend>,
+        )
+        .expect("service");
+
+        backend.push_files(
+            vec![file_a.clone(), sub_dir.clone()],
+            vec!["CF_HDROP".to_string()],
+            Some("explorer.exe".to_string()),
+            None,
+        );
+        let outcome = service.poll_once_at(100_000).expect("capture files");
+        let CaptureOutcome::Captured(item) = outcome else {
+            panic!("expected file capture, got {outcome:?}");
+        };
+        assert_eq!(item.kind, ClipKind::FileRef);
+        assert_eq!(item.mime, FILE_REF_MIME);
+        assert!(
+            item.blob_path.is_none(),
+            "user source file path must NEVER be placed in blob_path"
+        );
+        let payload = FileRefPayload::from_json(item.inline_text.as_deref().expect("inline json"))
+            .expect("valid FileRefPayload");
+        assert_eq!(payload.files.len(), 1);
+        assert_eq!(payload.files[0].file_name, "notes.txt");
+        assert_eq!(
+            service.resolve_local_file_ref_paths(&payload.transfer_id),
+            vec![file_a.clone()]
+        );
+
+        // Copying the entry back to the OS clipboard writes the real file list and suppresses echo.
+        service
+            .copy_item_to_clipboard_at(&item.id, 101_000)
+            .expect("copy files back");
+        assert_eq!(backend.written_files(), vec![vec![file_a.clone()]]);
+        let echo = service.poll_once_at(101_500).expect("echo poll");
+        assert!(matches!(echo, CaptureOutcome::SuppressedEcho { .. }));
+
+        // Deleting the history entry must NEVER delete the user's original source file.
+        service.delete_item(&item.id).expect("delete item");
+        assert!(file_a.is_file(), "original user file must remain untouched");
+    }
 }
