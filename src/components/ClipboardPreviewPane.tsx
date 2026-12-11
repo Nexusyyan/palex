@@ -7,7 +7,17 @@ import {
 import { useI18n } from "../lib/i18n";
 import { resolveIconSrc } from "../lib/ipc";
 import type { ClipboardEntryDto, OriginPlatform } from "../types/ipc";
-import { CopyIcon, PinFilledIcon, PinIcon, TrashIcon } from "./Icons";
+import { parseFileRefPayload } from "./FileTransferPanel";
+import {
+  CopyIcon,
+  DownloadIcon,
+  ExternalLinkIcon,
+  FileIcon,
+  FolderIcon,
+  PinFilledIcon,
+  PinIcon,
+  TrashIcon,
+} from "./Icons";
 
 export function platformTagClass(platform: OriginPlatform): string {
   switch (platform) {
@@ -27,6 +37,10 @@ interface ClipboardPreviewPaneProps {
   onPin: (id: string) => void;
   onCopy: (id: string) => void;
   onDelete: (id: string) => void;
+  onPullFileRef?: (transferId: string) => void;
+  onOpenFileRef?: (transferId: string) => void;
+  onRevealFileRef?: (transferId: string) => void;
+  onCopyFileRef?: (transferId: string) => void;
 }
 
 export function ClipboardPreviewPane({
@@ -34,9 +48,16 @@ export function ClipboardPreviewPane({
   onPin,
   onCopy,
   onDelete,
+  onPullFileRef,
+  onOpenFileRef,
+  onRevealFileRef,
+  onCopyFileRef,
 }: ClipboardPreviewPaneProps) {
   const { t } = useI18n();
 
+  const fileRefPayload =
+    clip.kind === "file_ref" ? parseFileRefPayload(clip.inlineText) : null;
+  const hasLocalFiles = Boolean(clip.localFilePaths && clip.localFilePaths.length > 0);
   const bodyText = clip.inlineText ?? clip.previewText;
   const useMono = clip.kind === "text" && isCodeOrUrlText(bodyText);
   const kindLabel =
@@ -49,7 +70,7 @@ export function ClipboardPreviewPane({
     clip.kind === "image"
       ? "palex-tag--teal"
       : clip.kind === "file_ref"
-        ? "palex-tag--gray"
+        ? "palex-tag--peach"
         : "palex-tag--sand";
 
   const relativeTime = formatRelativeTime(clip.createdAtMs, {
@@ -77,6 +98,17 @@ export function ClipboardPreviewPane({
               {t("palette.categories.pinned")}
             </span>
           )}
+          {fileRefPayload && (
+            <span
+              className={`palex-tag ${
+                hasLocalFiles ? "palex-tag--sage" : "palex-tag--lilac"
+              }`}
+            >
+              {hasLocalFiles
+                ? t("transfer.status.saved")
+                : t("transfer.status.availableToPull")}
+            </span>
+          )}
         </div>
       </div>
 
@@ -88,6 +120,34 @@ export function ClipboardPreviewPane({
               src={thumbSrc}
               alt={clip.previewText || t("palette.preview.imageAlt")}
             />
+          </div>
+        ) : fileRefPayload ? (
+          <div className="palex-fileref-preview-card">
+            <ul className="palex-fileref-list">
+              {fileRefPayload.files.slice(0, 8).map((entry, idx) => (
+                <li key={`${entry.fileName}-${idx}`} className="palex-fileref-entry">
+                  <FileIcon size={13} />
+                  <span className="palex-fileref-name" title={entry.fileName}>
+                    {entry.fileName}
+                  </span>
+                  <span className="palex-fileref-size ui-tabular">
+                    {formatByteSize(entry.byteSize)}
+                  </span>
+                </li>
+              ))}
+              {fileRefPayload.files.length > 8 && (
+                <li className="palex-fileref-more ui-tabular">
+                  {t("transfer.moreFilesCount", {
+                    count: fileRefPayload.files.length - 8,
+                  })}
+                </li>
+              )}
+            </ul>
+            <p className="palex-fileref-note">
+              {hasLocalFiles
+                ? t("transfer.fileRefLocalNote")
+                : t("transfer.fileRefRemoteNote")}
+            </p>
           </div>
         ) : (
           <div
@@ -126,25 +186,80 @@ export function ClipboardPreviewPane({
       </div>
 
       <div className="palex-preview-actions">
-        <button
-          type="button"
-          className="palex-btn palex-btn--sm"
-          onClick={() => onPin(clip.id)}
-        >
-          {clip.pinned ? <PinFilledIcon size={13} /> : <PinIcon size={13} />}
-          <span>
-            {clip.pinned ? t("palette.actions.unpin") : t("palette.actions.pin")}
-          </span>
-        </button>
+        {fileRefPayload ? (
+          hasLocalFiles ? (
+            <>
+              {onOpenFileRef && (
+                <button
+                  type="button"
+                  className="palex-btn palex-btn--sm palex-btn--primary"
+                  onClick={() => onOpenFileRef(fileRefPayload.transferId)}
+                >
+                  <ExternalLinkIcon size={13} />
+                  <span>{t("transfer.actions.open")}</span>
+                </button>
+              )}
+              {onRevealFileRef && (
+                <button
+                  type="button"
+                  className="palex-btn palex-btn--sm"
+                  onClick={() => onRevealFileRef(fileRefPayload.transferId)}
+                >
+                  <FolderIcon size={13} />
+                  <span>{t("transfer.actions.reveal")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="palex-icon-btn"
+                aria-label={t("transfer.actions.copyFiles")}
+                title={t("transfer.actions.copyFiles")}
+                onClick={() =>
+                  onCopyFileRef
+                    ? onCopyFileRef(fileRefPayload.transferId)
+                    : onCopy(clip.id)
+                }
+              >
+                <CopyIcon size={14} />
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="palex-btn palex-btn--sm palex-btn--primary"
+              onClick={() =>
+                onPullFileRef
+                  ? onPullFileRef(fileRefPayload.transferId)
+                  : onCopy(clip.id)
+              }
+            >
+              <DownloadIcon size={13} />
+              <span>{t("transfer.actions.pull")}</span>
+            </button>
+          )
+        ) : (
+          <>
+            <button
+              type="button"
+              className="palex-btn palex-btn--sm"
+              onClick={() => onPin(clip.id)}
+            >
+              {clip.pinned ? <PinFilledIcon size={13} /> : <PinIcon size={13} />}
+              <span>
+                {clip.pinned ? t("palette.actions.unpin") : t("palette.actions.pin")}
+              </span>
+            </button>
 
-        <button
-          type="button"
-          className="palex-btn palex-btn--sm palex-btn--primary"
-          onClick={() => onCopy(clip.id)}
-        >
-          <CopyIcon size={13} />
-          <span>{t("palette.actions.copy")}</span>
-        </button>
+            <button
+              type="button"
+              className="palex-btn palex-btn--sm palex-btn--primary"
+              onClick={() => onCopy(clip.id)}
+            >
+              <CopyIcon size={13} />
+              <span>{t("palette.actions.copy")}</span>
+            </button>
+          </>
+        )}
 
         <button
           type="button"

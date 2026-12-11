@@ -23,6 +23,7 @@ import {
 } from "./lib/ipc";
 import {
   createDefaultExtensionsSettings,
+  createDefaultFileTransferSettings,
   DEFAULT_DENYLIST_APPS,
   detectInitialLocale,
 } from "./lib/mockBackend";
@@ -126,6 +127,7 @@ function createFallbackSettings(): AppSettings {
     lanDiscoveryEnabled: true,
     lanPeers: [],
     hasLanSecret: false,
+    fileTransfer: createDefaultFileTransferSettings(),
     extensions: createDefaultExtensionsSettings(),
   };
 }

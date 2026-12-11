@@ -66,6 +66,10 @@
         "title": "Toggle Light / Dark Theme",
         "subtitle": "Switch between warm paper light and espresso charcoal dark"
       },
+      "sendFiles": {
+        "title": "Quick File Transfer",
+        "subtitle": "Send files to a paired device or view active transfers"
+      },
       "checkUpdates": {
         "title": "Check for Updates",
         "subtitle": "Check GitHub Releases for a newer version of Palex"
@@ -542,6 +546,24 @@
       "lanPeersEmptyNeedsKey": "Save a pairing key and enable sync to discover nearby LAN devices.",
       "lanPeersEmptyDisabled": "Enable Cross-Device Sync above to listen on port {port} for LAN peers."
     },
+    "fileTransfer": {
+      "cardTitle": "Quick File Transfer",
+      "cardDesc": "Stream files across devices via encrypted LAN P2P (unlimited size) or Private Relay (up to 200 MB).",
+      "receiveDirTitle": "Receive Folder",
+      "receiveDirDesc": "Directory where incoming files are saved automatically with collision-safe numbering.",
+      "receiveDirPlaceholder": "~/Downloads/Palex (default)",
+      "openFolderButton": "Open Folder",
+      "clipboardFileSyncTitle": "Clipboard File Copy / Paste Sync",
+      "clipboardFileSyncDesc": "Detect copied files from Explorer or Finder. Small files auto-download; larger files pull on demand.",
+      "autoPullMaxTitle": "Small File Auto-Pull Threshold",
+      "autoPullMaxDesc": "Copied files up to this total size download automatically; larger files wait until you click Pull.",
+      "autoPullManualOnly": "Manual only",
+      "autoPullMbOption": "{mb} MB",
+      "autoAcceptTitle": "Auto-Accept From Paired Devices",
+      "autoAcceptDesc": "Save incoming transfers from paired LAN or Relay devices straight into your receive folder.",
+      "modifyClipboardTitle": "Copy Received Files to System Clipboard",
+      "modifyClipboardDesc": "Off by default so incoming transfers never overwrite what you copied. Enable only if you want auto-paste."
+    },
     "extensionsFields": {
       "fileSearchTitle": "Native File Search",
       "fileSearchDesc": "Search local files via Windows Everything 1.4/1.5 IPC or macOS Spotlight with zero RAM indexing.",
@@ -640,7 +662,77 @@
     "copiedLatest": "Copied latest clip",
     "openSettings": "Settings...",
     "openExtensions": "Extensions & Plugins...",
+    "sendFiles": "Send Files...",
+    "openDownloads": "Received",
     "updateBadge": "v{version}",
     "quit": "Quit Palex"
+  },
+  "transfer": {
+    "panelTitle": "Quick File Transfer",
+    "openPanelAria": "Toggle Quick File Transfer panel",
+    "backToSearch": "Back to Search",
+    "sendToDevice": "Send to Device",
+    "pickFiles": "Choose Files",
+    "openReceiveDir": "Open Receive Folder",
+    "readyToSend": "Ready to send ({count})",
+    "clearQueue": "Clear",
+    "removeFile": "Remove {name}",
+    "targetDevice": "Send to",
+    "sendNow": "Send Now",
+    "sendingNow": "Sending...",
+    "lanUnlimitedHint": "Encrypted LAN P2P stream - no size cap",
+    "relayLimitHint": "Private Relay stream - up to 200 MB per file",
+    "dropHintTitle": "Drop files anywhere on Palex",
+    "dropHintDesc": "Or choose regular files to stream directly to your paired devices.",
+    "dropOverlayTitle": "Drop files to send via Palex",
+    "dropOverlayDesc": "Release to queue files for cross-device transfer",
+    "dropOverlayCount": "Release to queue {count} item(s) for quick transfer",
+    "offlineHint": "Connect a LAN P2P peer or Private Relay before sending files.",
+    "configureSync": "Sync Settings",
+    "transportLan": "LAN P2P ({count})",
+    "transportRelay": "Relay <= 200 MB",
+    "transportOffline": "Offline",
+    "channelLan": "LAN P2P",
+    "channelRelay": "Relay",
+    "recentTitle": "Transfers",
+    "clearFinished": "Clear Finished",
+    "emptyHistory": "No file transfers yet. Drag files onto Palex or press Choose Files.",
+    "moreFilesCount": "+ {count} more files",
+    "fileRefLocalNote": "Files are saved locally. Open, reveal, or click Copy Files to place them on your clipboard.",
+    "fileRefRemoteNote": "Metadata synced from another device. Click Pull to stream the file(s) into your receive folder.",
+    "status": {
+      "offering": "Offering",
+      "sending": "Sending",
+      "receiving": "Receiving",
+      "availableToPull": "Ready to Pull",
+      "sent": "Sent",
+      "saved": "Saved",
+      "failed": "Failed",
+      "cancelled": "Cancelled"
+    },
+    "actions": {
+      "pull": "Pull",
+      "cancel": "Cancel",
+      "open": "Open",
+      "reveal": "Reveal",
+      "copyFiles": "Copy Files"
+    },
+    "toasts": {
+      "sendStarted": "Started transferring {count} file(s)",
+      "sentWithSkippedDirs": "Sending {count} file(s) (skipped {skipped} folder(s))",
+      "pullStarted": "Pulling file(s) into receive folder",
+      "cancelled": "Transfer cancelled",
+      "copiedFiles": "Copied {count} file(s) to clipboard"
+    },
+    "errors": {
+      "pickFailed": "Unable to open file picker",
+      "sendFailed": "Unable to start file transfer",
+      "pullFailed": "Unable to pull remote file",
+      "cancelFailed": "Unable to cancel transfer",
+      "copyFailed": "Unable to copy files to clipboard",
+      "openFailed": "Unable to open file",
+      "revealFailed": "Unable to reveal file",
+      "openFolderFailed": "Unable to open receive folder"
+    }
   }
 }

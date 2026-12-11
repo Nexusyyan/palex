@@ -8,6 +8,7 @@ import {
   ExternalLinkIcon,
   FileIcon,
   FolderIcon,
+  SendIcon,
   StopIcon,
   TerminalIcon,
 } from "./Icons";
@@ -18,6 +19,10 @@ interface PaletteDetailPaneProps {
   onPinClip: (id: string) => void;
   onCopyClip: (id: string) => void;
   onDeleteClip: (id: string) => void;
+  onPullFileRef?: (transferId: string) => void;
+  onOpenFileRef?: (transferId: string) => void;
+  onRevealFileRef?: (transferId: string) => void;
+  onCopyFileRef?: (transferId: string) => void;
   onExecuteAction: (item: PaletteResultItem, actionId: string) => void;
   onCopyText: (text: string, label?: string) => void;
   onCancelTask: (taskId: string) => void;
@@ -36,6 +41,10 @@ export function PaletteDetailPane({
   onPinClip,
   onCopyClip,
   onDeleteClip,
+  onPullFileRef,
+  onOpenFileRef,
+  onRevealFileRef,
+  onCopyFileRef,
   onExecuteAction,
   onCopyText,
   onCancelTask,
@@ -63,6 +72,10 @@ export function PaletteDetailPane({
         onPin={onPinClip}
         onCopy={onCopyClip}
         onDelete={onDeleteClip}
+        onPullFileRef={onPullFileRef}
+        onOpenFileRef={onOpenFileRef}
+        onRevealFileRef={onRevealFileRef}
+        onCopyFileRef={onCopyFileRef}
       />
     );
   }
@@ -156,6 +169,17 @@ export function PaletteDetailPane({
               onClick={() => onExecuteAction(item, "reveal")}
             >
               <span>{t("palette.detail.reveal")}</span>
+            </button>
+          )}
+          {item && !resolvedDetail.isDir && (
+            <button
+              type="button"
+              className="palex-icon-btn"
+              aria-label={t("transfer.sendToDevice")}
+              title={t("transfer.sendToDevice")}
+              onClick={() => onExecuteAction(item, "send_to_device")}
+            >
+              <SendIcon size={14} />
             </button>
           )}
           <button

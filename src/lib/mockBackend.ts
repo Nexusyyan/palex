@@ -18,6 +18,8 @@ import type {
   ExtensionSummaryDto,
   ExtensionsSettings,
   FileSearchTestDto,
+  FileTransferDto,
+  FileTransferSettings,
   IdleMemoryReclaimMode,
   LanPeerDto,
   LocaleCode,
@@ -117,6 +119,48 @@ export const DEFAULT_QUICKLINKS: readonly QuicklinkConfig[] = [
     urlTemplate: "https://www.youtube.com/results?search_query={query}",
   },
 ];
+
+export function createDefaultFileTransferSettings(): FileTransferSettings {
+  return {
+    enabled: true,
+    receiveDir: "",
+    clipboardFileSyncEnabled: true,
+    clipboardAutoPullMaxMb: 50,
+    autoAcceptFromPaired: true,
+    modifyClipboardOnReceive: false,
+  };
+}
+
+export function normalizeFileTransferSettings(
+  raw?: Partial<FileTransferSettings> | null,
+): FileTransferSettings {
+  const defaults = createDefaultFileTransferSettings();
+  if (!raw || typeof raw !== "object") {
+    return { ...defaults };
+  }
+  const autoPullMb =
+    typeof raw.clipboardAutoPullMaxMb === "number" &&
+    Number.isFinite(raw.clipboardAutoPullMaxMb)
+      ? Math.max(0, Math.min(500, Math.round(raw.clipboardAutoPullMaxMb)))
+      : defaults.clipboardAutoPullMaxMb;
+  return {
+    enabled: typeof raw.enabled === "boolean" ? raw.enabled : defaults.enabled,
+    receiveDir: typeof raw.receiveDir === "string" ? raw.receiveDir.trim() : defaults.receiveDir,
+    clipboardFileSyncEnabled:
+      typeof raw.clipboardFileSyncEnabled === "boolean"
+        ? raw.clipboardFileSyncEnabled
+        : defaults.clipboardFileSyncEnabled,
+    clipboardAutoPullMaxMb: autoPullMb,
+    autoAcceptFromPaired:
+      typeof raw.autoAcceptFromPaired === "boolean"
+        ? raw.autoAcceptFromPaired
+        : defaults.autoAcceptFromPaired,
+    modifyClipboardOnReceive:
+      typeof raw.modifyClipboardOnReceive === "boolean"
+        ? raw.modifyClipboardOnReceive
+        : defaults.modifyClipboardOnReceive,
+  };
+}
 
 export function createDefaultExtensionsSettings(): ExtensionsSettings {
   return {
@@ -507,6 +551,13 @@ const MOCK_COMMANDS: MockCommandEntry[] = [
     title: "Toggle Light / Dark Theme",
     subtitle: "Switch between Warm Paper Light and Espresso Charcoal Dark",
     keywords: ["appearance", "dark", "light", "theme"],
+  },
+  {
+    id: "cmd:send_files",
+    commandId: "cmd:send_files",
+    title: "Quick File Transfer",
+    subtitle: "Send files to a paired device or view active transfers",
+    keywords: ["send", "transfer", "file", "share", "drop"],
   },
   {
     id: "cmd:check_updates",
@@ -1536,6 +1587,7 @@ function createDefaultSettings(): AppSettings {
     lanDiscoveryEnabled: true,
     lanPeers: [],
     hasLanSecret: false,
+    fileTransfer: createDefaultFileTransferSettings(),
     extensions: createDefaultExtensionsSettings(),
   };
 }
@@ -1649,6 +1701,7 @@ function loadPersistedSettings(): AppSettings {
             )
           : defaults.lanPeers,
         hasLanSecret: false,
+        fileTransfer: normalizeFileTransferSettings(parsed.fileTransfer),
         extensions: normalizeExtensionsSettings(parsed.extensions, {
           hasOpenaiKey: false,
           hasDeeplKey: false,
@@ -1861,6 +1914,65 @@ type SyncStatusListener = (status: SyncStatusDto) => void;
 type SearchPatchListener = (patch: SearchPatchEvent) => void;
 type TaskStreamListener = (event: TaskStreamEvent) => void;
 type UpdateStatusListener = (status: UpdateStatusDto) => void;
+type TransferUpdatedListener = (transfer: FileTransferDto) => void;
+type PendingSendFilesListener = (paths: string[]) => void;
+
+function createInitialMockTransfers(nowMs: number): FileTransferDto[] {
+  return [
+    {
+      transferId: "xfer-demo-recv-1",
+      direction: "receive",
+      channel: "lan_p2p",
+      sourceMode: "explicit_send",
+      peerDeviceId: "macbook-air-m3",
+      status: "completed",
+      files: [
+        {
+          fileIndex: 0,
+          fileName: "Palex-Wireframes-v2.pdf",
+          byteSize: 4_820_400,
+          transferredBytes: 4_820_400,
+          sha256: "a4f8b92c7e1345a8b09c2e7a90f32d11b8234a912c0918ab45312d89c12e0144",
+          mime: "application/pdf",
+          localPath: "~/Downloads/Palex/Palex-Wireframes-v2.pdf",
+          status: "completed",
+        },
+      ],
+      totalBytes: 4_820_400,
+      transferredBytes: 4_820_400,
+      speedBytesPerSec: 0,
+      createdAtMs: nowMs - 4 * 60_000,
+      updatedAtMs: nowMs - 4 * 60_000 + 800,
+      skippedDirectories: 0,
+    },
+    {
+      transferId: "xfer-demo-pull-2",
+      direction: "receive",
+      channel: "lan_p2p",
+      sourceMode: "clipboard_pull",
+      peerDeviceId: "macbook-air-m3",
+      status: "available_to_pull",
+      files: [
+        {
+          fileIndex: 0,
+          fileName: "design-assets-bundle.zip",
+          byteSize: 82_208_000,
+          transferredBytes: 0,
+          sha256: "c19e4a77f20b889c45210a33f90b12e471a98c02b114d55e820f31a7c99d0012",
+          mime: "application/zip",
+          localPath: null,
+          status: "available_to_pull",
+        },
+      ],
+      totalBytes: 82_208_000,
+      transferredBytes: 0,
+      speedBytesPerSec: 0,
+      createdAtMs: nowMs - 14 * 60_000,
+      updatedAtMs: nowMs - 14 * 60_000,
+      skippedDirectories: 0,
+    },
+  ];
+}
 
 const MOCK_CURRENT_VERSION = "0.1.1";
 const MOCK_LATEST_VERSION = "0.1.2";
@@ -1982,6 +2094,10 @@ class MockPalexBackend {
   private readonly searchPatchListeners = new Set<SearchPatchListener>();
   private readonly taskStreamListeners = new Set<TaskStreamListener>();
   private readonly updateStatusListeners = new Set<UpdateStatusListener>();
+  private readonly transferListeners = new Set<TransferUpdatedListener>();
+  private readonly pendingSendListeners = new Set<PendingSendFilesListener>();
+  private transfers: FileTransferDto[] = createInitialMockTransfers(Date.now());
+  private pendingSendFiles: string[] = [];
   private readonly activeTaskTimers = new Map<string, number[]>();
   private readonly activeUpdateTimers: number[] = [];
   private taskCounter = 0;
@@ -2065,8 +2181,13 @@ class MockPalexBackend {
       lanPort: clampLanPort(overrides?.settings?.lanPort ?? defaults.lanPort),
       hasSyncToken: this.syncToken !== null,
       hasLanSecret: this.lanSecret !== null,
+      fileTransfer: normalizeFileTransferSettings(
+        overrides?.settings?.fileTransfer ?? defaults.fileTransfer,
+      ),
       extensions: normalizedExt,
     };
+    this.transfers = createInitialMockTransfers(Date.now());
+    this.pendingSendFiles = [];
     this.autoReplacePaused = overrides?.syncStatus
       ? Boolean(overrides.syncStatus.autoReplacePaused)
       : resolveInitialPreviewAutoReplacePaused();
@@ -2116,6 +2237,36 @@ class MockPalexBackend {
     return () => {
       this.taskStreamListeners.delete(listener);
     };
+  }
+
+  onTransferUpdated(listener: TransferUpdatedListener): () => void {
+    this.transferListeners.add(listener);
+    return () => {
+      this.transferListeners.delete(listener);
+    };
+  }
+
+  onPendingSendFiles(listener: PendingSendFilesListener): () => void {
+    this.pendingSendListeners.add(listener);
+    return () => {
+      this.pendingSendListeners.delete(listener);
+    };
+  }
+
+  private emitTransferUpdated(dto: FileTransferDto): void {
+    const cloned = { ...dto, files: dto.files.map((f) => ({ ...f })) };
+    for (const listener of this.transferListeners) {
+      listener(cloned);
+    }
+  }
+
+  queueMockSendFiles(paths: string[]): void {
+    const cleaned = paths.map((p) => p.trim()).filter(Boolean);
+    if (cleaned.length === 0) return;
+    this.pendingSendFiles = Array.from(new Set([...this.pendingSendFiles, ...cleaned]));
+    for (const listener of this.pendingSendListeners) {
+      listener([...this.pendingSendFiles]);
+    }
   }
 
   onUpdateStatus(listener: UpdateStatusListener): () => void {
@@ -3752,6 +3903,10 @@ class MockPalexBackend {
       if (params.actionId === "reveal") {
         return { action: "revealed_file", message: `Revealed ${path}` };
       }
+      if (params.actionId === "send_to_device") {
+        this.queueMockSendFiles([path]);
+        return { action: "open_file_transfer", message: path, keepOpen: true };
+      }
       if (params.actionId === "open_terminal") {
         return { action: "launched_terminal", message: `Opened terminal at ${path}` };
       }
@@ -3945,6 +4100,8 @@ class MockPalexBackend {
             message: nextTheme,
           };
         }
+        case "cmd:send_files":
+          return { action: "open_file_transfer", message: "send_files", keepOpen: true };
         case "cmd:check_updates":
           return { action: "check_updates", message: "general" };
         case "cmd:quit":
@@ -4550,6 +4707,9 @@ class MockPalexBackend {
       lanDiscoveryEnabled: Boolean(params.settings.lanDiscoveryEnabled),
       lanPeers: cleanedLanPeers,
       hasLanSecret: this.lanSecret !== null,
+      fileTransfer: normalizeFileTransferSettings(
+        params.settings.fileTransfer ?? this.settings.fileTransfer,
+      ),
       extensions: normalizedExt,
     };
     persistSettings(this.settings);
@@ -4620,6 +4780,148 @@ class MockPalexBackend {
 
   getLanPeers(): LanPeerDto[] {
     return this.syncStatus.peers.map((p) => ({ ...p }));
+  }
+
+  async pickFilesToSend(): Promise<string[]> {
+    return ["~/Documents/Finance/quarterly-report-2026.pdf"];
+  }
+
+  takePendingSendFiles(): string[] {
+    const drained = [...this.pendingSendFiles];
+    this.pendingSendFiles = [];
+    return drained;
+  }
+
+  listFileTransfers(): FileTransferDto[] {
+    return this.transfers.map((item) => ({
+      ...item,
+      files: item.files.map((f) => ({ ...f })),
+    }));
+  }
+
+  clearFinishedTransfers(): FileTransferDto[] {
+    this.transfers = this.transfers.filter(
+      (t) => t.status !== "completed" && t.status !== "failed" && t.status !== "cancelled",
+    );
+    return this.listFileTransfers();
+  }
+
+  async sendFiles(paths: string[], targetDeviceId?: string | null): Promise<FileTransferDto> {
+    const cleaned = paths.map((p) => p.trim()).filter(Boolean);
+    if (cleaned.length === 0) {
+      throw new Error("No readable files were selected.");
+    }
+    const now = Date.now();
+    const tid = `xfer-mock-${now}-${Math.floor(Math.random() * 1000)}`;
+    const channel = this.settings.syncMode === "lan_p2p" ? "lan_p2p" : "relay";
+    const peerId =
+      targetDeviceId?.trim() ||
+      this.syncStatus.peers.find((p) => p.connected)?.deviceId ||
+      (channel === "relay" ? "relay" : "macbook-air-m3");
+    const files = cleaned.map((rawPath, idx) => {
+      const parts = rawPath.replace(/[\\/]+$/, "").split(/[\\/]/);
+      const name = parts[parts.length - 1] || `file-${idx + 1}`;
+      const size = 2_450_000 + idx * 640_000;
+      return {
+        fileIndex: idx,
+        fileName: name,
+        byteSize: size,
+        transferredBytes: Math.round(size * 0.45),
+        sha256: "",
+        mime: "application/octet-stream",
+        localPath: rawPath,
+        status: "transferring" as const,
+      };
+    });
+    const totalBytes = files.reduce((acc, f) => acc + f.byteSize, 0);
+    const dto: FileTransferDto = {
+      transferId: tid,
+      direction: "send",
+      channel,
+      sourceMode: "explicit_send",
+      peerDeviceId: peerId,
+      status: "transferring",
+      files,
+      totalBytes,
+      transferredBytes: Math.round(totalBytes * 0.45),
+      speedBytesPerSec: 38_400_000,
+      createdAtMs: now,
+      updatedAtMs: now,
+      skippedDirectories: 0,
+    };
+    this.transfers = [dto, ...this.transfers];
+    this.emitTransferUpdated(dto);
+
+    const timer = Number(
+      setTimeout(() => {
+        const target = this.transfers.find((t) => t.transferId === tid);
+        if (!target || target.status === "cancelled") return;
+        target.status = "completed";
+        target.transferredBytes = target.totalBytes;
+        target.speedBytesPerSec = 0;
+        target.updatedAtMs = Date.now();
+        target.files = target.files.map((f) => ({
+          ...f,
+          status: "completed",
+          transferredBytes: f.byteSize,
+          sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        }));
+        this.emitTransferUpdated(target);
+      }, 320),
+    );
+    this.activeUpdateTimers.push(timer);
+    return { ...dto, files: dto.files.map((f) => ({ ...f })) };
+  }
+
+  async pullTransferFile(transferId: string): Promise<FileTransferDto> {
+    const record = this.transfers.find((t) => t.transferId === transferId);
+    if (!record) {
+      throw new Error(`transfer '${transferId}' not found`);
+    }
+    record.status = "completed";
+    record.transferredBytes = record.totalBytes;
+    record.speedBytesPerSec = 0;
+    record.updatedAtMs = Date.now();
+    record.files = record.files.map((f) => ({
+      ...f,
+      status: "completed",
+      transferredBytes: f.byteSize,
+      localPath: f.localPath || `~/Downloads/Palex/${f.fileName}`,
+    }));
+    this.emitTransferUpdated(record);
+    return { ...record, files: record.files.map((f) => ({ ...f })) };
+  }
+
+  async cancelFileTransfer(transferId: string): Promise<FileTransferDto> {
+    const record = this.transfers.find((t) => t.transferId === transferId);
+    if (!record) {
+      throw new Error(`transfer '${transferId}' not found`);
+    }
+    record.status = "cancelled";
+    record.speedBytesPerSec = 0;
+    record.error = "Cancelled by user.";
+    record.updatedAtMs = Date.now();
+    record.files = record.files.map((f) =>
+      f.status === "completed" ? f : { ...f, status: "cancelled" },
+    );
+    this.emitTransferUpdated(record);
+    return { ...record, files: record.files.map((f) => ({ ...f })) };
+  }
+
+  copyTransferFilesToClipboard(transferId: string): number {
+    const record = this.transfers.find((t) => t.transferId === transferId);
+    if (!record) {
+      throw new Error("No local files available to copy for this transfer.");
+    }
+    return record.files.length;
+  }
+
+  openTransferFile(_transferId: string, _fileIndex?: number | null): void {}
+
+  revealTransferFile(_transferId: string, _fileIndex?: number | null): void {}
+
+  openTransferReceiveDir(): string {
+    return this.settings.fileTransfer?.receiveDir || "~/Downloads/Palex";
   }
 
   getUpdateStatus(): UpdateStatusDto {

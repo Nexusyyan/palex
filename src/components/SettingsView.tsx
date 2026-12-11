@@ -54,6 +54,7 @@ import {
 } from "./Icons";
 import { BrandLogo } from "./BrandLogo";
 import { ExtensionsSettingsSection } from "./ExtensionsSettingsSection";
+import { FileTransferSettingsSection } from "./FileTransferSettingsSection";
 import { SegmentedControl } from "./SegmentedControl";
 
 const PAIRING_KEY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
@@ -2293,6 +2294,12 @@ export function SettingsView({
                     </div>
                   </>
                 )}
+
+                <FileTransferSettingsSection
+                  settings={settings}
+                  onUpdateSettings={onUpdateSettings}
+                  onNotify={onNotify}
+                />
               </>
             )}
 

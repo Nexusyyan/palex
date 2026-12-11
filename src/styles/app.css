@@ -3470,6 +3470,534 @@ html.palex-runtime-tauri[data-view="tray"] .palex-toast {
   max-width: calc(100vw - 24px);
 }
 
+/* Quick File Transfer Panel & Drag-Drop Overlay */
+.palex-shell {
+  position: relative;
+}
+
+.palex-drop-overlay {
+  position: absolute;
+  inset: 10px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 16px;
+  border: 2px dashed var(--ui-accent);
+  background-color: var(--ui-bg-canvas);
+  opacity: 0.96;
+  pointer-events: none;
+}
+
+.palex-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 20px 26px;
+  border-radius: 14px;
+  background-color: var(--ui-bg-surface);
+  border: 1px solid var(--ui-border-subtle);
+  box-shadow: var(--ui-shadow-card);
+  text-align: center;
+}
+
+.palex-drop-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+}
+
+.palex-drop-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--ui-text-primary);
+}
+
+.palex-drop-desc {
+  font-size: 12.5px;
+  color: var(--ui-text-secondary);
+}
+
+.palex-body--transfer {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+
+.palex-transfer-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.palex-transfer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--ui-border-subtle);
+  background-color: var(--ui-bg-chrome);
+}
+
+.palex-transfer-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.palex-transfer-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ui-text-primary);
+  white-space: nowrap;
+}
+
+.palex-transfer-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.palex-transfer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+.palex-transfer-error {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background-color: var(--notion-rose-bg);
+  color: var(--notion-rose-fg);
+  border: 1px solid var(--ui-border-subtle);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.palex-transfer-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background-color: var(--notion-butter-bg);
+  color: var(--notion-butter-fg);
+  border: 1px solid var(--ui-border-subtle);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.palex-transfer-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  background-color: var(--ui-bg-surface);
+  border: 1px solid var(--ui-border-subtle);
+  box-shadow: var(--ui-shadow-card);
+}
+
+.palex-transfer-composer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.palex-transfer-section-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: var(--ui-text-secondary);
+}
+
+.palex-transfer-staged-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.palex-transfer-staged-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 240px;
+  padding: 4px 8px;
+  border-radius: 9px;
+  background-color: var(--ui-bg-subtle);
+  border: 1px solid var(--ui-border-subtle);
+  color: var(--ui-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.palex-transfer-staged-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palex-transfer-peers-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.palex-transfer-peer-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ui-text-secondary);
+}
+
+.palex-transfer-peer-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.palex-transfer-peer-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--ui-border-subtle);
+  background-color: var(--ui-bg-subtle);
+  color: var(--ui-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.palex-transfer-peer-pill--active {
+  border-color: var(--ui-accent);
+  background-color: var(--notion-accent-row);
+}
+
+.palex-transfer-composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+.palex-transfer-channel-note {
+  font-size: 11.5px;
+  color: var(--ui-text-tertiary);
+}
+
+.palex-transfer-drop-cta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background-color: var(--ui-bg-subtle);
+  border: 1px dashed var(--ui-border-strong);
+}
+
+.palex-transfer-drop-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.palex-transfer-drop-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ui-text-primary);
+}
+
+.palex-transfer-drop-desc {
+  font-size: 11.5px;
+  color: var(--ui-text-secondary);
+}
+
+.palex-transfer-list-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-height: 0;
+}
+
+.palex-transfer-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.palex-transfer-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: var(--ui-text-tertiary);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 7px;
+}
+
+.palex-transfer-clear-btn:hover {
+  background-color: var(--ui-bg-hover);
+  color: var(--ui-text-primary);
+}
+
+.palex-transfer-empty {
+  padding: 18px 14px;
+  border-radius: 12px;
+  background-color: var(--ui-bg-subtle);
+  border: 1px solid var(--ui-border-subtle);
+  color: var(--ui-text-tertiary);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.palex-transfer-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.palex-transfer-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  background-color: var(--ui-bg-surface);
+  border: 1px solid var(--ui-border-subtle);
+}
+
+.palex-transfer-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+}
+
+.palex-transfer-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.palex-transfer-row-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ui-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.palex-transfer-row-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--ui-text-tertiary);
+}
+
+.palex-transfer-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 3px;
+}
+
+.palex-transfer-progress-meta {
+  font-size: 11px;
+  color: var(--ui-text-secondary);
+}
+
+.palex-transfer-row-error {
+  font-size: 11.5px;
+  color: var(--notion-rose-fg);
+}
+
+.palex-transfer-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.palex-transfer-footer-btn {
+  position: relative;
+}
+
+.palex-transfer-badge-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background-color: var(--ui-accent);
+}
+
+.palex-transfer-badge-dot--active {
+  background-color: var(--ui-ok);
+}
+
+/* Clipboard FileRef Preview Card */
+.palex-fileref-preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 12px;
+  background-color: var(--ui-bg-subtle);
+  border: 1px solid var(--ui-border-subtle);
+}
+
+.palex-fileref-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.palex-fileref-entry {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ui-text-primary);
+  min-width: 0;
+}
+
+.palex-fileref-entry svg {
+  color: var(--ui-text-secondary);
+  flex-shrink: 0;
+}
+
+.palex-fileref-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.palex-fileref-size {
+  font-size: 11px;
+  color: var(--ui-text-tertiary);
+  flex-shrink: 0;
+}
+
+.palex-fileref-more {
+  font-size: 11px;
+  color: var(--ui-text-tertiary);
+  padding-left: 19px;
+}
+
+.palex-fileref-note {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ui-text-secondary);
+}
+
+/* Tray Quick File Transfer Strip */
+.palex-tray-card-label {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.palex-tray-transfer-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.palex-tray-transfer-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.palex-tray-send-btn,
+.palex-tray-recv-btn {
+  width: 100%;
+  justify-content: center;
+  min-width: 0;
+}
+
+.palex-tray-recv-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palex-tray-transfer-active {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  background-color: var(--ui-bg-subtle);
+  border: 1px solid var(--ui-border-subtle);
+}
+
+.palex-tray-transfer-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.palex-tray-transfer-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ui-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palex-tray-transfer-pct {
+  font-size: 11px;
+  color: var(--ui-text-secondary);
+  flex-shrink: 0;
+}
+
 /* Reduced Motion Guarantee */
 @media (prefers-reduced-motion: reduce) {
   .palex-status-dot,

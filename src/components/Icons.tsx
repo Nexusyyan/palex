@@ -488,3 +488,22 @@ export function ListChecksIcon(props: IconProps) {
     </BaseSvg>
   );
 }
+
+export function SendIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M21 3 10 14" />
+      <path d="m21 3-7 18-4-7-7-4 18-7Z" />
+    </BaseSvg>
+  );
+}
+
+export function UploadIcon(props: IconProps) {
+  return (
+    <BaseSvg {...props}>
+      <path d="M12 16V5" />
+      <path d="m7.5 9.5 4.5-4.5 4.5 4.5" />
+      <path d="M5 19.5h14" />
+    </BaseSvg>
+  );
+}

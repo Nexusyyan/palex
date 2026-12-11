@@ -178,6 +178,7 @@ export interface ClipboardEntryDto {
   createdAtMs: number;
   pinned: boolean;
   isTextComplete?: boolean;
+  localFilePaths?: string[] | null;
 }
 
 export interface PaletteResultItem {
@@ -321,6 +322,83 @@ export interface ExtensionsSettings {
   pluginConfigs: Record<string, Record<string, unknown>>;
 }
 
+export interface FileTransferSettings {
+  enabled: boolean;
+  receiveDir: string;
+  clipboardFileSyncEnabled: boolean;
+  clipboardAutoPullMaxMb: number;
+  autoAcceptFromPaired: boolean;
+  modifyClipboardOnReceive: boolean;
+}
+
+export type FileTransferSourceMode =
+  | "explicit_send"
+  | "clipboard_auto"
+  | "clipboard_pull";
+
+export type TransferDirection = "send" | "receive";
+
+export type TransferChannel = "lan_p2p" | "relay";
+
+export type TransferStatus =
+  | "queued"
+  | "offering"
+  | "transferring"
+  | "available_to_pull"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface TransferFileItemDto {
+  fileIndex: number;
+  fileName: string;
+  byteSize: number;
+  transferredBytes: number;
+  sha256: string;
+  mime: string;
+  localPath?: string | null;
+  status: TransferStatus;
+  error?: string | null;
+}
+
+export interface FileTransferDto {
+  transferId: string;
+  direction: TransferDirection;
+  channel: TransferChannel;
+  sourceMode: FileTransferSourceMode;
+  peerDeviceId: string;
+  status: TransferStatus;
+  files: TransferFileItemDto[];
+  totalBytes: number;
+  transferredBytes: number;
+  speedBytesPerSec: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  error?: string | null;
+  skippedDirectories?: number;
+}
+
+export interface FileRefEntryDto {
+  fileName: string;
+  byteSize: number;
+  sha256: string;
+  mime: string;
+  relayAvailable?: boolean;
+}
+
+export interface FileRefPayloadDto {
+  version: number;
+  transferId: string;
+  sourceMode: FileTransferSourceMode;
+  files: FileRefEntryDto[];
+  totalBytes: number;
+}
+
+export interface FileDropHoverEvent {
+  active: boolean;
+  count: number;
+}
+
 export interface AppSettings {
   theme: ThemeMode;
   locale: LocaleCode;
@@ -345,6 +423,7 @@ export interface AppSettings {
   lanDiscoveryEnabled: boolean;
   lanPeers: string[];
   hasLanSecret: boolean;
+  fileTransfer?: FileTransferSettings;
   extensions?: ExtensionsSettings;
 }
 

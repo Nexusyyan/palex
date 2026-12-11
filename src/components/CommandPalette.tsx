@@ -14,19 +14,28 @@ import {
   cancelStreamTask,
   centerPaletteWindow,
   copyMergedClips,
+  copyTransferFilesToClipboard,
   deleteClip,
   executePaletteItem,
   hidePaletteWindow,
   isTauriRuntime,
+  listFileTransfers,
+  openTransferFile,
   previewMergedClips,
+  pullTransferFile,
   resolveIconSrc,
+  revealTransferFile,
   searchPalette,
   startCurrentWindowDragging,
   subscribeClipboardUpdated,
+  subscribeFileDropHover,
   subscribePaletteHidden,
   subscribePaletteOpened,
+  subscribePendingSendFiles,
   subscribeSearchPatch,
   subscribeTaskStream,
+  subscribeTransferUpdated,
+  takePendingSendFiles,
   togglePinClip,
 } from "../lib/ipc";
 import { normalizeExtensionsSettings } from "../lib/mockBackend";
@@ -37,6 +46,8 @@ import type {
   DetailView,
   ExecuteMode,
   ExtensionsSettings,
+  FileDropHoverEvent,
+  FileTransferDto,
   MergeClipsPreviewDto,
   MergeSeparatorPreset,
   PaletteResultItem,
@@ -49,6 +60,7 @@ import type {
 } from "../types/ipc";
 import { ClipboardMergePane, resolveMergeSeparator } from "./ClipboardMergePane";
 import { platformTagClass } from "./ClipboardPreviewPane";
+import { FileTransferPanel } from "./FileTransferPanel";
 import { HighlightedText } from "./HighlightedText";
 import {
   AlertCircleIcon,
@@ -73,6 +85,7 @@ import {
   PuzzleIcon,
   RefreshIcon,
   SearchIcon,
+  SendIcon,
   ServerIcon,
   SettingsIcon,
   ShieldIcon,
@@ -81,6 +94,7 @@ import {
   TerminalIcon,
   TranslateIcon,
   TrashIcon,
+  UploadIcon,
 } from "./Icons";
 import { PaletteDetailPane } from "./PaletteDetailPane";
 
@@ -162,6 +176,7 @@ const COMMAND_LOCALE_KEY: Record<string, string> = {
   "cmd:refresh_apps": "palette.commands.refreshApps",
   "cmd:clear_clipboard": "palette.commands.clearClipboard",
   "cmd:toggle_theme": "palette.commands.toggleTheme",
+  "cmd:send_files": "palette.commands.sendFiles",
   "cmd:check_updates": "palette.commands.checkUpdates",
   "cmd:quit": "palette.commands.quit",
 };
@@ -375,6 +390,13 @@ export function CommandPalette({
   const [mergeLoading, setMergeLoading] = useState(false);
   const [mergeError, setMergeError] = useState<string | null>(null);
   const [mergeCopying, setMergeCopying] = useState(false);
+  const [transferPanelOpen, setTransferPanelOpen] = useState<boolean>(() => {
+    if (typeof window === "undefined" || isTauriRuntime()) return false;
+    return new URLSearchParams(window.location.search).get("panel") === "transfer";
+  });
+  const [transfers, setTransfers] = useState<FileTransferDto[]>([]);
+  const [stagedSendPaths, setStagedSendPaths] = useState<string[]>([]);
+  const [dropHover, setDropHover] = useState<FileDropHoverEvent>({ active: false, count: 0 });
 
   const isMergeActive = multiSelectMode || selectedClipIds.length > 0;
   const effectiveSeparator = resolveMergeSeparator(separatorPreset, customSeparator);
@@ -853,7 +875,62 @@ export function CommandPalette({
     let unlistenClipboard: (() => void) | null = null;
     let unlistenPatch: (() => void) | null = null;
     let unlistenTask: (() => void) | null = null;
+    let unlistenTransfer: (() => void) | null = null;
+    let unlistenPendingSend: (() => void) | null = null;
+    let unlistenDropHover: (() => void) | null = null;
     let mounted = true;
+
+    const refreshTransfersAndPending = async () => {
+      try {
+        const [loadedTransfers, pendingPaths] = await Promise.all([
+          listFileTransfers(),
+          takePendingSendFiles(),
+        ]);
+        if (!mounted) return;
+        setTransfers(loadedTransfers);
+        if (pendingPaths.length > 0) {
+          setStagedSendPaths((prev) => Array.from(new Set([...prev, ...pendingPaths])));
+          setTransferPanelOpen(true);
+        }
+      } catch {
+        // Ignore transient transfer list load error.
+      }
+    };
+    void refreshTransfersAndPending();
+
+    void subscribeTransferUpdated((dto) => {
+      if (!mounted) return;
+      setTransfers((prev) => {
+        const idx = prev.findIndex((item) => item.transferId === dto.transferId);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = dto;
+          return next;
+        }
+        return [dto, ...prev];
+      });
+    }).then((fn) => {
+      if (mounted) unlistenTransfer = fn;
+      else fn();
+    });
+
+    void subscribePendingSendFiles((paths) => {
+      if (!mounted || paths.length === 0) return;
+      void takePendingSendFiles().catch(() => []);
+      setStagedSendPaths((prev) => Array.from(new Set([...prev, ...paths])));
+      setTransferPanelOpen(true);
+    }).then((fn) => {
+      if (mounted) unlistenPendingSend = fn;
+      else fn();
+    });
+
+    void subscribeFileDropHover((evt) => {
+      if (!mounted) return;
+      setDropHover(evt);
+    }).then((fn) => {
+      if (mounted) unlistenDropHover = fn;
+      else fn();
+    });
 
     void subscribeClipboardUpdated(() => {
       if (!mounted) return;
@@ -953,6 +1030,9 @@ export function CommandPalette({
       if (unlistenClipboard) unlistenClipboard();
       if (unlistenPatch) unlistenPatch();
       if (unlistenTask) unlistenTask();
+      if (unlistenTransfer) unlistenTransfer();
+      if (unlistenPendingSend) unlistenPendingSend();
+      if (unlistenDropHover) unlistenDropHover();
     };
   }, []);
 
@@ -1049,6 +1129,16 @@ export function CommandPalette({
       if (event.syncRefreshNeeded) {
         onSyncRefreshNeededRef.current?.();
       }
+      void Promise.all([listFileTransfers(), takePendingSendFiles()])
+        .then(([loadedTransfers, pendingPaths]) => {
+          if (!mounted) return;
+          setTransfers(loadedTransfers);
+          if (pendingPaths.length > 0) {
+            setStagedSendPaths((prev) => Array.from(new Set([...prev, ...pendingPaths])));
+            setTransferPanelOpen(true);
+          }
+        })
+        .catch(() => {});
       inputRef.current?.focus();
     }).then((fn) => {
       if (mounted) {
@@ -1296,6 +1386,26 @@ export function CommandPalette({
           }
         }
 
+        if (res.action === "open_file_transfer") {
+          void Promise.all([listFileTransfers(), takePendingSendFiles()])
+            .then(([loadedTransfers, pendingPaths]) => {
+              setTransfers(loadedTransfers);
+              if (pendingPaths.length > 0) {
+                setStagedSendPaths((prev) => Array.from(new Set([...prev, ...pendingPaths])));
+              }
+            })
+            .catch(() => {});
+          setTransferPanelOpen(true);
+          return;
+        }
+        if (res.action === "pulled_file_transfer") {
+          void listFileTransfers()
+            .then((loaded) => setTransfers(loaded))
+            .catch(() => {});
+          setTransferPanelOpen(true);
+          onNotify(t("transfer.toasts.pullStarted"));
+          return;
+        }
         if (res.action === "open_settings") {
           const validSections: SettingsSectionId[] = [
             "general",
@@ -1692,11 +1802,30 @@ export function CommandPalette({
       return;
     }
 
+    if (mod && event.shiftKey && event.key.toLowerCase() === "s") {
+      if (
+        selectedItem &&
+        selectedItem.category === "file" &&
+        selectedItem.preview?.kind === "file_meta" &&
+        !selectedItem.preview.isDir
+      ) {
+        event.preventDefault();
+        void handleExecute(selectedItem, "default", "send_to_device");
+        return;
+      }
+    }
+
     if (event.key === "Escape") {
       event.preventDefault();
       if (pendingConfirm) {
         justCopiedRef.current = false;
         setPendingConfirm(null);
+        inputRef.current?.focus();
+        return;
+      }
+      if (transferPanelOpen) {
+        justCopiedRef.current = false;
+        setTransferPanelOpen(false);
         inputRef.current?.focus();
         return;
       }
@@ -2099,6 +2228,13 @@ export function CommandPalette({
       );
     }
     if (item.category === "command") {
+      if (item.commandId === "cmd:send_files") {
+        return (
+          <span className="palex-row-icon palex-tile--peach">
+            <SendIcon size={16} />
+          </span>
+        );
+      }
       return (
         <span className="palex-row-icon palex-tile--gray">
           <TerminalIcon size={16} />
@@ -2142,7 +2278,7 @@ export function CommandPalette({
     }
     if (item.clip?.kind === "file_ref") {
       return (
-        <span className="palex-row-icon palex-tile--gray">
+        <span className="palex-row-icon palex-tile--peach">
           <FileIcon size={16} />
         </span>
       );
@@ -2420,9 +2556,145 @@ export function CommandPalette({
       items.length > PALETTE_PAGE_SIZE &&
       !hasMore);
 
+  const activeTransferCount = transfers.filter(
+    (item) =>
+      item.status === "queued" ||
+      item.status === "offering" ||
+      item.status === "transferring",
+  ).length;
+  const pullableTransferCount = transfers.filter(
+    (item) => item.status === "available_to_pull",
+  ).length;
+
+  const handleUpsertTransfer = useCallback((dto: FileTransferDto) => {
+    setTransfers((prev) => {
+      const idx = prev.findIndex((item) => item.transferId === dto.transferId);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = dto;
+        return next;
+      }
+      return [dto, ...prev];
+    });
+  }, []);
+
+  const handlePullFileRefFromPreview = useCallback(
+    async (transferId: string) => {
+      try {
+        const dto = await pullTransferFile(transferId);
+        handleUpsertTransfer(dto);
+        setTransferPanelOpen(true);
+        onNotify(t("transfer.toasts.pullStarted"));
+      } catch (err) {
+        const detail =
+          typeof err === "string"
+            ? err
+            : err instanceof Error
+              ? err.message
+              : t("transfer.errors.pullFailed");
+        onNotify(detail);
+      }
+    },
+    [handleUpsertTransfer, onNotify, t],
+  );
+
+  const handleOpenFileRefFromPreview = useCallback(
+    async (transferId: string) => {
+      try {
+        await openTransferFile(transferId, 0);
+      } catch (err) {
+        onNotify(
+          typeof err === "string"
+            ? err
+            : err instanceof Error
+              ? err.message
+              : t("transfer.errors.openFailed"),
+        );
+      }
+    },
+    [onNotify, t],
+  );
+
+  const handleRevealFileRefFromPreview = useCallback(
+    async (transferId: string) => {
+      try {
+        await revealTransferFile(transferId, 0);
+      } catch (err) {
+        onNotify(
+          typeof err === "string"
+            ? err
+            : err instanceof Error
+              ? err.message
+              : t("transfer.errors.revealFailed"),
+        );
+      }
+    },
+    [onNotify, t],
+  );
+
+  const handleCopyFileRefFromPreview = useCallback(
+    async (transferId: string) => {
+      try {
+        const count = await copyTransferFilesToClipboard(transferId);
+        onNotify(t("transfer.toasts.copiedFiles", { count }));
+      } catch (err) {
+        onNotify(
+          typeof err === "string"
+            ? err
+            : err instanceof Error
+              ? err.message
+              : t("transfer.errors.copyFailed"),
+        );
+      }
+    },
+    [onNotify, t],
+  );
+
   return (
     <main className="palex-viewport palex-viewport--palette">
-      <section className="palex-shell" aria-label={t("app.name")}>
+      <section
+        className="palex-shell"
+        aria-label={t("app.name")}
+        onDragOver={(e) => {
+          if (!isTauriRuntime() && e.dataTransfer?.types?.includes("Files")) {
+            e.preventDefault();
+            if (!dropHover.active) {
+              setDropHover({ active: true, count: e.dataTransfer.items?.length || 1 });
+            }
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!isTauriRuntime() && e.currentTarget === e.target) {
+            setDropHover({ active: false, count: 0 });
+          }
+        }}
+        onDrop={(e) => {
+          if (!isTauriRuntime()) {
+            e.preventDefault();
+            setDropHover({ active: false, count: 0 });
+            const droppedNames = Array.from(e.dataTransfer?.files ?? []).map((f) => f.name);
+            if (droppedNames.length > 0) {
+              setStagedSendPaths((prev) => Array.from(new Set([...prev, ...droppedNames])));
+              setTransferPanelOpen(true);
+            }
+          }
+        }}
+      >
+        {dropHover.active && (
+          <div className="palex-drop-overlay" role="status" aria-live="polite">
+            <div className="palex-drop-card">
+              <span className="palex-drop-icon palex-tile--peach">
+                <UploadIcon size={22} />
+              </span>
+              <span className="palex-drop-title">{t("transfer.dropOverlayTitle")}</span>
+              <span className="palex-drop-desc">
+                {dropHover.count > 0
+                  ? t("transfer.dropOverlayCount", { count: dropHover.count })
+                  : t("transfer.dropOverlayDesc")}
+              </span>
+            </div>
+          </div>
+        )}
         <header
           className="palex-search-header"
           onMouseDown={handleChromeMouseDown}
@@ -2627,6 +2899,24 @@ export function CommandPalette({
           </div>
         )}
 
+        {transferPanelOpen ? (
+          <div className="palex-body palex-body--transfer">
+            <FileTransferPanel
+              transfers={transfers}
+              stagedPaths={stagedSendPaths}
+              syncStatus={syncStatus}
+              onUpdateStagedPaths={setStagedSendPaths}
+              onTransfersChanged={setTransfers}
+              onUpsertTransfer={handleUpsertTransfer}
+              onClose={() => {
+                setTransferPanelOpen(false);
+                inputRef.current?.focus();
+              }}
+              onOpenSyncSettings={() => onOpenSettings("sync")}
+              onNotify={onNotify}
+            />
+          </div>
+        ) : (
         <div className="palex-body">
           <div
             ref={listPaneRef}
@@ -2936,6 +3226,10 @@ export function CommandPalette({
               onPinClip={(id) => void handleTogglePin(id)}
               onCopyClip={(id) => void handleCopyClip(id)}
               onDeleteClip={(id) => void handleDeleteClip(id)}
+              onPullFileRef={(tid) => void handlePullFileRefFromPreview(tid)}
+              onOpenFileRef={(tid) => void handleOpenFileRefFromPreview(tid)}
+              onRevealFileRef={(tid) => void handleRevealFileRefFromPreview(tid)}
+              onCopyFileRef={(tid) => void handleCopyFileRefFromPreview(tid)}
               onExecuteAction={(item, actionId) => void handleExecute(item, "default", actionId)}
               onCopyText={(text, label) => void handleCopyTextDirect(text, label)}
               onCancelTask={(taskId) => void handleCancelTask(taskId)}
@@ -2943,6 +3237,7 @@ export function CommandPalette({
             />
           )}
         </div>
+        )}
 
         <footer
           className="palex-footer"
@@ -3038,6 +3333,30 @@ export function CommandPalette({
             </div>
 
             <div className="palex-footer-controls">
+              <button
+                type="button"
+                className={`palex-icon-btn palex-transfer-footer-btn${
+                  transferPanelOpen ? " palex-icon-btn--active" : ""
+                }`}
+                aria-label={t("transfer.openPanelAria")}
+                title={t("transfer.panelTitle")}
+                onClick={() => {
+                  setTransferPanelOpen((prev) => !prev);
+                  void listFileTransfers()
+                    .then((loaded) => setTransfers(loaded))
+                    .catch(() => {});
+                }}
+              >
+                <SendIcon size={14} />
+                {(activeTransferCount > 0 || pullableTransferCount > 0) && (
+                  <span
+                    className={`palex-transfer-badge-dot${
+                      activeTransferCount > 0 ? " palex-transfer-badge-dot--active" : ""
+                    }`}
+                    aria-hidden="true"
+                  />
+                )}
+              </button>
               <button
                 type="button"
                 className="palex-icon-btn"

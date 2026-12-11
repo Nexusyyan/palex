@@ -15,7 +15,9 @@ import type {
   ExecutePaletteItemParams,
   ExecutePaletteItemResponse,
   ExtensionSummaryDto,
+  FileDropHoverEvent,
   FileSearchTestDto,
+  FileTransferDto,
   LanPeerDto,
   MergeClipsParams,
   MergeClipsPreviewDto,
@@ -328,6 +330,107 @@ export async function getLanPeers(): Promise<LanPeerDto[]> {
   return mockBackend.getLanPeers();
 }
 
+export async function pickFilesToSend(): Promise<string[]> {
+  if (isTauriRuntime()) {
+    const res = await invoke<string[] | undefined>("pick_files_to_send", {});
+    return Array.isArray(res) ? res : [];
+  }
+  return mockBackend.pickFilesToSend();
+}
+
+export async function takePendingSendFiles(): Promise<string[]> {
+  if (isTauriRuntime()) {
+    const res = await invoke<string[] | undefined>("take_pending_send_files", {});
+    return Array.isArray(res) ? res : [];
+  }
+  return mockBackend.takePendingSendFiles();
+}
+
+export async function sendFiles(
+  paths: string[],
+  targetDeviceId?: string | null,
+): Promise<FileTransferDto> {
+  if (isTauriRuntime()) {
+    return invoke<FileTransferDto>("send_files", {
+      paths,
+      targetDeviceId: targetDeviceId ?? null,
+    });
+  }
+  return mockBackend.sendFiles(paths, targetDeviceId ?? null);
+}
+
+export async function pullTransferFile(transferId: string): Promise<FileTransferDto> {
+  if (isTauriRuntime()) {
+    return invoke<FileTransferDto>("pull_transfer_file", { transferId });
+  }
+  return mockBackend.pullTransferFile(transferId);
+}
+
+export async function cancelFileTransfer(transferId: string): Promise<FileTransferDto> {
+  if (isTauriRuntime()) {
+    return invoke<FileTransferDto>("cancel_file_transfer", { transferId });
+  }
+  return mockBackend.cancelFileTransfer(transferId);
+}
+
+export async function listFileTransfers(): Promise<FileTransferDto[]> {
+  if (isTauriRuntime()) {
+    const res = await invoke<FileTransferDto[] | undefined>("list_file_transfers", {});
+    return Array.isArray(res) ? res : [];
+  }
+  return mockBackend.listFileTransfers();
+}
+
+export async function clearFinishedTransfers(): Promise<FileTransferDto[]> {
+  if (isTauriRuntime()) {
+    const res = await invoke<FileTransferDto[] | undefined>("clear_finished_transfers", {});
+    return Array.isArray(res) ? res : [];
+  }
+  return mockBackend.clearFinishedTransfers();
+}
+
+export async function copyTransferFilesToClipboard(transferId: string): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>("copy_transfer_files_to_clipboard", { transferId });
+  }
+  return mockBackend.copyTransferFilesToClipboard(transferId);
+}
+
+export async function openTransferFile(
+  transferId: string,
+  fileIndex?: number | null,
+): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("open_transfer_file", {
+      transferId,
+      fileIndex: fileIndex ?? null,
+    });
+    return;
+  }
+  mockBackend.openTransferFile(transferId, fileIndex ?? null);
+}
+
+export async function revealTransferFile(
+  transferId: string,
+  fileIndex?: number | null,
+): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<void>("reveal_transfer_file", {
+      transferId,
+      fileIndex: fileIndex ?? null,
+    });
+    return;
+  }
+  mockBackend.revealTransferFile(transferId, fileIndex ?? null);
+}
+
+export async function openTransferReceiveDir(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("open_transfer_receive_dir", {});
+  }
+  return mockBackend.openTransferReceiveDir();
+}
+
 export async function getUpdateStatus(): Promise<UpdateStatusDto> {
   if (isTauriRuntime()) {
     return invoke<UpdateStatusDto>("get_update_status", {});
@@ -540,4 +643,46 @@ export async function subscribeUpdateStatus(
     return unlisten;
   }
   return mockBackend.onUpdateStatus(handler);
+}
+
+export async function subscribeTransferUpdated(
+  handler: (transfer: FileTransferDto) => void,
+): Promise<() => void> {
+  if (isTauriRuntime()) {
+    const unlisten = await listen<FileTransferDto>("palex://transfer-updated", (event) => {
+      if (event.payload) {
+        handler(event.payload);
+      }
+    });
+    return unlisten;
+  }
+  return mockBackend.onTransferUpdated(handler);
+}
+
+export async function subscribePendingSendFiles(
+  handler: (paths: string[]) => void,
+): Promise<() => void> {
+  if (isTauriRuntime()) {
+    const unlisten = await listen<string[]>("palex://pending-send-files", (event) => {
+      if (Array.isArray(event.payload) && event.payload.length > 0) {
+        handler(event.payload);
+      }
+    });
+    return unlisten;
+  }
+  return mockBackend.onPendingSendFiles(handler);
+}
+
+export async function subscribeFileDropHover(
+  handler: (payload: FileDropHoverEvent) => void,
+): Promise<() => void> {
+  if (isTauriRuntime()) {
+    const unlisten = await listen<FileDropHoverEvent>("palex://file-drop-hover", (event) => {
+      if (event.payload) {
+        handler(event.payload);
+      }
+    });
+    return unlisten;
+  }
+  return () => {};
 }

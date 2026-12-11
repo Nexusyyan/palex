@@ -1,19 +1,27 @@
 import { useCallback, useEffect, useState } from "react";
 import { useI18n } from "../lib/i18n";
 import {
+  cancelFileTransfer,
   executePaletteItem,
   hideTrayPopup,
   isTauriRuntime,
+  listFileTransfers,
+  openTransferReceiveDir,
+  pickFilesToSend,
   quitApp,
   refreshAppIndex,
+  revealTransferFile,
   searchPalette,
+  sendFiles,
   showPaletteWindow,
   subscribeClipboardUpdated,
+  subscribeTransferUpdated,
   subscribeTrayOpened,
 } from "../lib/ipc";
 import { formatDisplayHotkey } from "../lib/platform";
 import type {
   AppSettings,
+  FileTransferDto,
   LocaleCode,
   PaletteResultItem,
   ResolvedTheme,
@@ -24,17 +32,21 @@ import type {
   UpdateStatusDto,
 } from "../types/ipc";
 import { BrandLogo } from "./BrandLogo";
+import { formatTransferSpeed } from "./FileTransferPanel";
 import {
   AlertTriangleIcon,
   AppWindowIcon,
   CheckIcon,
   ChevronRightIcon,
   ClipboardIcon,
+  CloseIcon,
   CopyIcon,
   ExternalLinkIcon,
+  FolderIcon,
   PowerIcon,
   PuzzleIcon,
   RefreshIcon,
+  SendIcon,
   SettingsIcon,
 } from "./Icons";
 import { SegmentedControl } from "./SegmentedControl";
@@ -68,15 +80,21 @@ export function TrayPopup({
   const [indexedApps, setIndexedApps] = useState(0);
   const [clipboardCount, setClipboardCount] = useState(0);
   const [latestClip, setLatestClip] = useState<PaletteResultItem | null>(null);
+  const [transfers, setTransfers] = useState<FileTransferDto[]>([]);
+  const [sendingFromTray, setSendingFromTray] = useState(false);
   const [refreshingApps, setRefreshingApps] = useState(false);
   const [copiedLatest, setCopiedLatest] = useState(false);
 
   const loadSnapshot = useCallback(async () => {
     try {
-      const res = await searchPalette({ query: "", tab: "clipboard", limit: 1 });
+      const [res, loadedTransfers] = await Promise.all([
+        searchPalette({ query: "", tab: "clipboard", limit: 1 }),
+        listFileTransfers().catch(() => [] as FileTransferDto[]),
+      ]);
       setIndexedApps(res.indexedAppCount);
       setClipboardCount(res.clipboardCount);
       setLatestClip(res.items[0] ?? null);
+      setTransfers(loadedTransfers);
     } catch {
       // Keep last known snapshot if local store is busy.
     }
@@ -88,6 +106,7 @@ export function TrayPopup({
     let active = true;
     let unlistenClip: (() => void) | null = null;
     let unlistenTray: (() => void) | null = null;
+    let unlistenTransfer: (() => void) | null = null;
 
     void subscribeClipboardUpdated(() => {
       if (active) {
@@ -95,6 +114,22 @@ export function TrayPopup({
       }
     }).then((fn) => {
       if (active) unlistenClip = fn;
+      else fn();
+    });
+
+    void subscribeTransferUpdated((dto) => {
+      if (!active) return;
+      setTransfers((prev) => {
+        const idx = prev.findIndex((item) => item.transferId === dto.transferId);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = dto;
+          return next;
+        }
+        return [dto, ...prev];
+      });
+    }).then((fn) => {
+      if (active) unlistenTransfer = fn;
       else fn();
     });
 
@@ -120,6 +155,7 @@ export function TrayPopup({
       active = false;
       if (unlistenClip) unlistenClip();
       if (unlistenTray) unlistenTray();
+      if (unlistenTransfer) unlistenTransfer();
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [loadSnapshot, onRefreshState]);
@@ -270,6 +306,74 @@ export function TrayPopup({
       // Ignore transient clipboard write failure in tray quick copy.
     }
   };
+
+  const handleQuickSendFromTray = async () => {
+    if (sendingFromTray) return;
+    setSendingFromTray(true);
+    try {
+      const picked = await pickFilesToSend();
+      if (picked.length === 0) return;
+      const dto = await sendFiles(picked, null);
+      setTransfers((prev) => [dto, ...prev.filter((item) => item.transferId !== dto.transferId)]);
+      onNotify(t("transfer.toasts.sendStarted", { count: dto.files.length }));
+    } catch (err) {
+      const msg =
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+            ? err.message
+            : t("transfer.errors.sendFailed");
+      onNotify(msg);
+    } finally {
+      setSendingFromTray(false);
+    }
+  };
+
+  const handleOpenReceiveDir = async () => {
+    try {
+      await openTransferReceiveDir();
+    } catch (err) {
+      onNotify(
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+            ? err.message
+            : t("transfer.errors.openFolderFailed"),
+      );
+    }
+  };
+
+  const handleCancelActiveTransfer = async (transferId: string) => {
+    try {
+      const dto = await cancelFileTransfer(transferId);
+      setTransfers((prev) =>
+        prev.map((item) => (item.transferId === dto.transferId ? dto : item)),
+      );
+      onNotify(t("transfer.toasts.cancelled"));
+    } catch {
+      // Ignore transient cancel failure.
+    }
+  };
+
+  const handleRevealLatestReceived = async (transferId: string) => {
+    try {
+      await revealTransferFile(transferId, 0);
+    } catch {
+      void handleOpenReceiveDir();
+    }
+  };
+
+  const activeTransfer =
+    transfers.find(
+      (item) =>
+        item.status === "queued" ||
+        item.status === "offering" ||
+        item.status === "transferring",
+    ) ?? null;
+  const latestReceived =
+    transfers.find(
+      (item) => item.direction === "receive" && item.status === "completed",
+    ) ?? null;
 
   const handleQuit = () => {
     if (isTauriRuntime()) {
@@ -456,6 +560,116 @@ export function TrayPopup({
               </button>
             </div>
           </div>
+
+          {/* 3.5 Quick File Transfer Strip */}
+          {settings.fileTransfer?.enabled !== false && (
+            <div className="palex-tray-transfer-strip">
+              {activeTransfer ? (
+                <div className="palex-tray-transfer-active">
+                  <div className="palex-tray-transfer-head">
+                    <span className="palex-tray-transfer-name">
+                      {activeTransfer.files[0]?.fileName || t("transfer.panelTitle")}
+                    </span>
+                    <span className="palex-tray-transfer-pct ui-tabular">
+                      {`${
+                        activeTransfer.totalBytes > 0
+                          ? Math.min(
+                              100,
+                              Math.round(
+                                (activeTransfer.transferredBytes / activeTransfer.totalBytes) * 100,
+                              ),
+                            )
+                          : 0
+                      }%${
+                        activeTransfer.speedBytesPerSec > 0
+                          ? ` - ${formatTransferSpeed(activeTransfer.speedBytesPerSec)}`
+                          : ""
+                      }`}
+                    </span>
+                    <button
+                      type="button"
+                      className="palex-icon-btn palex-tray-mini-btn"
+                      aria-label={t("transfer.actions.cancel")}
+                      title={t("transfer.actions.cancel")}
+                      onClick={() => void handleCancelActiveTransfer(activeTransfer.transferId)}
+                    >
+                      <CloseIcon size={11} />
+                    </button>
+                  </div>
+                  <div
+                    className="palex-update-progress-track"
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={
+                      activeTransfer.totalBytes > 0
+                        ? Math.min(
+                            100,
+                            Math.round(
+                              (activeTransfer.transferredBytes / activeTransfer.totalBytes) * 100,
+                            ),
+                          )
+                        : 10
+                    }
+                    aria-label={activeTransfer.files[0]?.fileName || t("transfer.panelTitle")}
+                  >
+                    <div
+                      className="palex-update-progress-fill"
+                      style={{
+                        width: `${Math.max(
+                          6,
+                          activeTransfer.totalBytes > 0
+                            ? Math.min(
+                                100,
+                                Math.round(
+                                  (activeTransfer.transferredBytes / activeTransfer.totalBytes) *
+                                    100,
+                                ),
+                              )
+                            : 10,
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="palex-tray-transfer-row">
+                  <button
+                    type="button"
+                    className="palex-btn palex-btn--sm palex-tray-send-btn"
+                    disabled={sendingFromTray}
+                    onClick={() => void handleQuickSendFromTray()}
+                  >
+                    <SendIcon size={12} />
+                    <span>{t("tray.sendFiles")}</span>
+                  </button>
+                  {latestReceived ? (
+                    <button
+                      type="button"
+                      className="palex-btn palex-btn--sm palex-tray-recv-btn"
+                      title={latestReceived.files[0]?.fileName || t("transfer.openReceiveDir")}
+                      onClick={() => void handleRevealLatestReceived(latestReceived.transferId)}
+                    >
+                      <FolderIcon size={12} />
+                      <span className="palex-tray-recv-name">
+                        {latestReceived.files[0]?.fileName || t("tray.openDownloads")}
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="palex-btn palex-btn--sm"
+                      title={t("transfer.openReceiveDir")}
+                      onClick={() => void handleOpenReceiveDir()}
+                    >
+                      <FolderIcon size={12} />
+                      <span>{t("tray.openDownloads")}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* 4. Latest Clipboard Quick-Copy Row */}
           {latestClip && (

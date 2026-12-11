@@ -66,6 +66,10 @@
         "title": "切换浅色 / 深色主题",
         "subtitle": "在暖纸浅色与深烘炭黑深色之间切换"
       },
+      "sendFiles": {
+        "title": "文件快传",
+        "subtitle": "向已配对设备发送文件，或查看传输进度与已接收文件"
+      },
       "checkUpdates": {
         "title": "检查更新",
         "subtitle": "检查 GitHub Releases 上是否有新版本的 Palex"
@@ -542,6 +546,24 @@
       "lanPeersEmptyNeedsKey": "请先保存配对密钥并启用同步，以发现附近的局域网设备。",
       "lanPeersEmptyDisabled": "请先开启上方的跨设备同步开关，即可在端口 {port} 监听局域网设备。"
     },
+    "fileTransfer": {
+      "cardTitle": "跨设备文件快传",
+      "cardDesc": "优先走加密局域网 / NetBird 点对点流式直传（不限大小），中继模式支持单文件 200 MB 以内。",
+      "receiveDirTitle": "文件接收目录",
+      "receiveDirDesc": "接收到的文件将自动保存到此目录，重名文件自动追加编号避免覆盖。",
+      "receiveDirPlaceholder": "~/Downloads/Palex（默认）",
+      "openFolderButton": "打开目录",
+      "clipboardFileSyncTitle": "剪贴板复制文件跨端同步",
+      "clipboardFileSyncDesc": "在资源管理器或访达复制文件后自动同步：小文件自动落盘，大文件按需点击拉取。",
+      "autoPullMaxTitle": "小文件自动拉取阈值",
+      "autoPullMaxDesc": "总大小不超过此阈值的剪贴板文件自动下载，超出阈值仅同步元数据并在点击拉取后传输。",
+      "autoPullManualOnly": "仅手动",
+      "autoPullMbOption": "{mb} MB",
+      "autoAcceptTitle": "自动接收已配对设备文件",
+      "autoAcceptDesc": "来自已配对设备的直传或中继文件将直接开始保存，无需逐次弹窗确认。",
+      "modifyClipboardTitle": "接收完成后自动写入系统剪贴板",
+      "modifyClipboardDesc": "默认关闭，绝不静默覆盖你当前复制的内容；可在快传记录或剪贴板卡片中按需点击复制文件。"
+    },
     "extensionsFields": {
       "fileSearchTitle": "原生文件搜索",
       "fileSearchDesc": "通过 Windows Everything 1.4/1.5 IPC 或 macOS Spotlight 零内存索引搜索本地文件。",
@@ -640,7 +662,77 @@
     "copiedLatest": "已复制最近剪贴板",
     "openSettings": "打开设置...",
     "openExtensions": "扩展与插件...",
+    "sendFiles": "发送文件...",
+    "openDownloads": "接收目录",
     "updateBadge": "v{version}",
     "quit": "退出 Palex"
+  },
+  "transfer": {
+    "panelTitle": "跨设备文件快传",
+    "openPanelAria": "打开或关闭文件快传面板",
+    "backToSearch": "返回搜索",
+    "sendToDevice": "发送到设备",
+    "pickFiles": "选择文件",
+    "openReceiveDir": "打开接收目录",
+    "readyToSend": "待发送文件（{count}）",
+    "clearQueue": "清空",
+    "removeFile": "移除 {name}",
+    "targetDevice": "目标设备",
+    "sendNow": "立即发送",
+    "sendingNow": "发送中...",
+    "lanUnlimitedHint": "加密局域网直传，不限文件大小",
+    "relayLimitHint": "私有中继流式传输，单文件上限 200 MB",
+    "dropHintTitle": "直接拖入文件到 Palex 窗口",
+    "dropHintDesc": "或点击选择单个 / 多个文件，加密流式发送到已配对设备。",
+    "dropOverlayTitle": "松开鼠标即可通过 Palex 发送",
+    "dropOverlayDesc": "文件将进入快传队列，不会占用整文件内存",
+    "dropOverlayCount": "松开以加入 {count} 项到快传队列",
+    "offlineHint": "当前未连接局域网对等设备或中继服务，请先在同步设置中启用连接。",
+    "configureSync": "同步设置",
+    "transportLan": "局域网 ({count})",
+    "transportRelay": "中继 <= 200 MB",
+    "transportOffline": "未连接",
+    "channelLan": "局域网直传",
+    "channelRelay": "私有中继",
+    "recentTitle": "传输记录",
+    "clearFinished": "清除已完成",
+    "emptyHistory": "暂无文件传输记录，拖入文件到面板或点击「选择文件」开始快传。",
+    "moreFilesCount": "其余 {count} 个文件",
+    "fileRefLocalNote": "文件已就绪。可直接打开、定位所在文件夹，或手动点击「复制文件」写入系统剪贴板。",
+    "fileRefRemoteNote": "此条目仅同步了文件元数据，点击「拉取」后按需下载到接收目录。",
+    "status": {
+      "offering": "等待接收",
+      "sending": "发送中",
+      "receiving": "接收中",
+      "availableToPull": "可按需拉取",
+      "sent": "已发送",
+      "saved": "已保存",
+      "failed": "失败",
+      "cancelled": "已取消"
+    },
+    "actions": {
+      "pull": "拉取",
+      "cancel": "取消",
+      "open": "打开",
+      "reveal": "定位",
+      "copyFiles": "复制文件"
+    },
+    "toasts": {
+      "sendStarted": "已开始发送 {count} 个文件",
+      "sentWithSkippedDirs": "正在发送 {count} 个文件（已跳过 {skipped} 个文件夹）",
+      "pullStarted": "正在拉取文件到接收目录",
+      "cancelled": "已取消文件传输",
+      "copiedFiles": "已复制 {count} 个文件到系统剪贴板"
+    },
+    "errors": {
+      "pickFailed": "无法打开系统文件选择器",
+      "sendFailed": "发起文件发送失败",
+      "pullFailed": "拉取远端文件失败",
+      "cancelFailed": "取消传输失败",
+      "copyFailed": "复制文件到剪贴板失败",
+      "openFailed": "无法打开文件",
+      "revealFailed": "无法在文件夹中定位文件",
+      "openFolderFailed": "无法打开接收目录"
+    }
   }
 }
