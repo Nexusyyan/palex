@@ -21,9 +21,9 @@ pub use fallback_scan::{
 #[cfg(target_os = "macos")]
 pub use macos_spotlight::SpotlightBackend;
 pub use provider::{
-    ACTION_COPY_PATH, ACTION_OPEN, ACTION_OPEN_TERMINAL, ACTION_REVEAL, DEFAULT_FILE_MAX_RESULTS,
-    DEFAULT_FILE_TRIGGER, FILE_AMBIENT_MIN_LEN, FILE_DEBOUNCE_MS, FILE_PROVIDER_ID,
-    FILE_TIMEOUT_MS, FileSearchConfig, FileSearchProvider,
+    ACTION_COPY_PATH, ACTION_OPEN, ACTION_OPEN_TERMINAL, ACTION_REVEAL, ACTION_SEND_TO_DEVICE,
+    DEFAULT_FILE_MAX_RESULTS, DEFAULT_FILE_TRIGGER, FILE_AMBIENT_MIN_LEN, FILE_DEBOUNCE_MS,
+    FILE_PROVIDER_ID, FILE_TIMEOUT_MS, FileSearchConfig, FileSearchProvider,
 };
 #[cfg(target_os = "windows")]
 pub use windows_everything::{EverythingIpcBackend, WindowsCompositeBackend};

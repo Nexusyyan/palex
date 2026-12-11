@@ -7,11 +7,12 @@ use std::time::Duration;
 use palex_clipboard::{MergedTextCopyOutcome, MergedTextPlan};
 use serde::Serialize;
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, DragDropEvent, Emitter, Manager, PhysicalPosition, State, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+use crate::file_transfer::{FileTransferDto, pick_local_files_dialog};
 use crate::provider_hub::{
     CancelStreamTaskResponse, ClearProviderSecretResponse, CurrencyRatesRefreshDto,
     ExtensionSummaryDto, FileSearchTestDto, SaveProviderSecretResponse,
@@ -68,6 +69,23 @@ pub const EVENT_PALETTE_HIDDEN: &str = "palex://palette-hidden";
 
 /// Event emitted whenever the in-app updater status or download progress changes.
 pub const EVENT_UPDATE_STATUS: &str = "palex://update-status";
+
+/// Event emitted whenever a cross-device file transfer starts, progresses, or completes.
+pub const EVENT_TRANSFER_UPDATED: &str = "palex://transfer-updated";
+
+/// Event emitted when files are queued for Quick Send (via `--send` CLI, drag-drop, or `f ` search).
+pub const EVENT_PENDING_SEND_FILES: &str = "palex://pending-send-files";
+
+/// Event emitted when files are dragged over or leave the Command Palette window.
+pub const EVENT_FILE_DROP_HOVER: &str = "palex://file-drop-hover";
+
+/// Payload attached to [`EVENT_FILE_DROP_HOVER`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDropHoverPayload {
+    pub active: bool,
+    pub count: usize,
+}
 
 /// Payload attached to [`EVENT_PALETTE_OPENED`] telling the frontend whether to reset search state
 /// or pull updates that were silenced while the Palette window was hidden.
@@ -135,6 +153,19 @@ pub fn emit_sync_status(app: &AppHandle, status: &SyncStatusDto) {
 /// Notifies only visible WebViews about updater progress or availability.
 pub fn emit_update_status(app: &AppHandle, status: &UpdateStatusDto) {
     let _ = emit_to_visible_webviews(app, EVENT_UPDATE_STATUS, status);
+}
+
+/// Notifies only visible WebViews (Palette, Tray Popover, Settings) about live file transfer updates.
+pub fn emit_transfer_updated(app: &AppHandle, transfer: &FileTransferDto) {
+    let _ = emit_to_visible_webviews(app, EVENT_TRANSFER_UPDATED, transfer);
+}
+
+/// Notifies a visible Command Palette WebView that local files have been queued for Quick Send.
+pub fn emit_pending_send_files(app: &AppHandle, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    emit_to_visible_palette(app, EVENT_PENDING_SEND_FILES, paths.to_vec());
 }
 
 fn resolve_idle_reclaim_env_override() -> Option<Duration> {
@@ -207,14 +238,59 @@ pub fn reschedule_idle_reclaim(app: &AppHandle) {
     crate::tray::reschedule_tray_popup_reclaim(app);
 }
 
-/// Attaches the hide-on-close lifecycle handler to the primary Command Palette window.
+/// Attaches hide-on-close and native OS file drag-drop handlers to the primary Command Palette window.
 pub fn attach_palette_window_events(app: &AppHandle, palette_window: &tauri::WebviewWindow) {
-    let close_handle = app.clone();
-    palette_window.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
+    let event_handle = app.clone();
+    palette_window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
-            hide_palette(&close_handle);
+            hide_palette(&event_handle);
         }
+        WindowEvent::DragDrop(drop_event) => match drop_event {
+            DragDropEvent::Enter { paths, .. } => {
+                emit_to_visible_palette(
+                    &event_handle,
+                    EVENT_FILE_DROP_HOVER,
+                    FileDropHoverPayload {
+                        active: true,
+                        count: paths.len(),
+                    },
+                );
+            }
+            DragDropEvent::Leave => {
+                emit_to_visible_palette(
+                    &event_handle,
+                    EVENT_FILE_DROP_HOVER,
+                    FileDropHoverPayload {
+                        active: false,
+                        count: 0,
+                    },
+                );
+            }
+            DragDropEvent::Drop { paths, .. } => {
+                emit_to_visible_palette(
+                    &event_handle,
+                    EVENT_FILE_DROP_HOVER,
+                    FileDropHoverPayload {
+                        active: false,
+                        count: 0,
+                    },
+                );
+                let path_strings: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                if !path_strings.is_empty()
+                    && let Some(state) = event_handle.try_state::<Arc<DesktopState>>()
+                {
+                    let queued = state.enqueue_pending_send_files(path_strings);
+                    emit_pending_send_files(&event_handle, &queued);
+                }
+            }
+            DragDropEvent::Over { .. } | _ => {}
+        },
+        _ => {}
     });
 }
 
@@ -925,6 +1001,84 @@ pub async fn clear_lan_secret(
 #[tauri::command]
 pub fn get_lan_peers(state: State<'_, Arc<DesktopState>>) -> Result<Vec<LanPeerDto>, String> {
     Ok(state.get_lan_peers())
+}
+
+#[tauri::command]
+pub async fn pick_files_to_send() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(pick_local_files_dialog)
+        .await
+        .map_err(|err| format!("file picker task failed: {err}"))?
+}
+
+#[tauri::command]
+pub fn take_pending_send_files(state: State<'_, Arc<DesktopState>>) -> Vec<String> {
+    state.take_pending_send_files()
+}
+
+#[tauri::command]
+pub async fn send_files(
+    state: State<'_, Arc<DesktopState>>,
+    paths: Vec<String>,
+    target_device_id: Option<String>,
+) -> Result<FileTransferDto, String> {
+    state.send_files_async(paths, target_device_id).await
+}
+
+#[tauri::command]
+pub async fn pull_transfer_file(
+    state: State<'_, Arc<DesktopState>>,
+    transfer_id: String,
+) -> Result<FileTransferDto, String> {
+    state.pull_transfer_file_async(&transfer_id).await
+}
+
+#[tauri::command]
+pub async fn cancel_file_transfer(
+    state: State<'_, Arc<DesktopState>>,
+    transfer_id: String,
+) -> Result<FileTransferDto, String> {
+    state.cancel_file_transfer_async(&transfer_id).await
+}
+
+#[tauri::command]
+pub fn list_file_transfers(state: State<'_, Arc<DesktopState>>) -> Vec<FileTransferDto> {
+    state.list_file_transfers()
+}
+
+#[tauri::command]
+pub fn clear_finished_transfers(state: State<'_, Arc<DesktopState>>) -> Vec<FileTransferDto> {
+    state.clear_finished_transfers()
+}
+
+#[tauri::command]
+pub fn copy_transfer_files_to_clipboard(
+    state: State<'_, Arc<DesktopState>>,
+    transfer_id: String,
+) -> Result<usize, String> {
+    state.copy_transfer_files_to_clipboard(&transfer_id)
+}
+
+#[tauri::command]
+pub fn open_transfer_file(
+    state: State<'_, Arc<DesktopState>>,
+    transfer_id: String,
+    file_index: Option<u32>,
+) -> Result<(), String> {
+    state.open_transfer_file(&transfer_id, file_index)
+}
+
+#[tauri::command]
+pub fn reveal_transfer_file(
+    state: State<'_, Arc<DesktopState>>,
+    transfer_id: String,
+    file_index: Option<u32>,
+) -> Result<(), String> {
+    state.reveal_transfer_file(&transfer_id, file_index)
+}
+
+#[tauri::command]
+pub fn open_transfer_receive_dir(state: State<'_, Arc<DesktopState>>) -> Result<String, String> {
+    state.open_transfer_receive_dir()
 }
 
 #[tauri::command]

@@ -1,18 +1,21 @@
-//! Cross-platform single-instance guard and secondary-launch activation bridge.
+//! Cross-platform single-instance guard and secondary-launch activation / `--send` IPC bridge.
 //!
-//! Ensures clicking the pinned taskbar icon, Start Menu shortcut, desktop launcher, or
-//! autostart entry while Palex is already running never spawns duplicate processes or
-//! duplicate tray icons. Instead, the secondary process grants foreground activation
-//! permission (on Windows), notifies the running primary instance to summon and focus
-//! the Command Palette, and exits cleanly before initializing Tauri or WebView2.
+//! Ensures clicking the pinned taskbar icon, Start Menu shortcut, desktop launcher, autostart
+//! entry, or external `--send` CLI invocation (`palex.exe --send <paths...>`) while Palex is
+//! already running never spawns duplicate processes or duplicate tray icons. Instead, the
+//! secondary process grants foreground activation permission (on Windows), forwards the launch
+//! intent (`Activate` or `SendFiles`) to the running primary instance, and exits cleanly before
+//! initializing Tauri or WebView2.
 //!
 //! Automated tests setting `PALEX_DATA_DIR` are scoped to a deterministic hash of that
 //! directory so isolated runs never collide with a user's live Palex instance while
 //! still exercising full cross-process single-instance semantics within the same scope.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use palex_protocol::MAX_FILE_TRANSFER_ITEMS;
 use sha2::{Digest, Sha256};
 
 use crate::autostart::ISOLATION_DATA_DIR_ENV;
@@ -20,16 +23,105 @@ use crate::autostart::ISOLATION_DATA_DIR_ENV;
 const DEFAULT_INSTANCE_SCOPE: &str = "default";
 const SECONDARY_RETRY_ATTEMPTS: usize = 60;
 const SECONDARY_RETRY_DELAY: Duration = Duration::from_millis(30);
+const MAX_FORWARD_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Intent parsed from process command-line arguments and delivered across single-instance IPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchIntent {
+    /// Standard activation: summon and focus the primary Command Palette window.
+    Activate,
+    /// Quick file transfer invocation (`palex.exe --send <path1> [path2 ...]`).
+    SendFiles(Vec<PathBuf>),
+}
+
+/// Parses process arguments (skipping argv[0]) into a [`LaunchIntent`].
+///
+/// Recognizes `--send <path1> [path2 ...]` (stopping at the next `--*` option flag), trimming
+/// surrounding quotes and capping accepted paths to [`MAX_FILE_TRANSFER_ITEMS`].
+pub fn parse_launch_intent_from_args<I>(args: I) -> LaunchIntent
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter().skip(1);
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut collecting_send = false;
+
+    for raw in iter.by_ref() {
+        let trimmed = raw.trim().trim_matches('"').trim();
+        if trimmed.eq_ignore_ascii_case("--send") {
+            collecting_send = true;
+            continue;
+        }
+        if collecting_send {
+            if trimmed.starts_with("--") {
+                break;
+            }
+            if !trimmed.is_empty() {
+                paths.push(PathBuf::from(trimmed));
+                if paths.len() >= MAX_FILE_TRANSFER_ITEMS {
+                    break;
+                }
+            }
+        }
+    }
+
+    if paths.is_empty() {
+        LaunchIntent::Activate
+    } else {
+        LaunchIntent::SendFiles(paths)
+    }
+}
+
+/// Parses the current process's `std::env::args()` into a [`LaunchIntent`].
+pub fn parse_current_launch_intent() -> LaunchIntent {
+    parse_launch_intent_from_args(std::env::args())
+}
 
 /// Result of attempting to claim primary-instance ownership at process startup.
 pub enum SingleInstanceOutcome {
     /// This process owns the single-instance lock and should boot normally.
     Primary(SingleInstanceGuard),
-    /// Another primary instance is already running and has been signaled to surface.
+    /// Another primary instance is already running and has received the forwarded intent.
     SecondaryNotified,
 }
 
-type ActivationCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+type IntentCallback = Arc<dyn Fn(LaunchIntent) + Send + Sync + 'static>;
+
+fn encode_send_paths_json(paths: &[PathBuf]) -> Option<Vec<u8>> {
+    let strings: Vec<String> = paths
+        .iter()
+        .take(MAX_FILE_TRANSFER_ITEMS)
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if strings.is_empty() {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&strings).ok()?;
+    if bytes.len() > MAX_FORWARD_PAYLOAD_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn decode_send_paths_json(bytes: &[u8]) -> Option<Vec<PathBuf>> {
+    if bytes.is_empty() || bytes.len() > MAX_FORWARD_PAYLOAD_BYTES {
+        return None;
+    }
+    let strings: Vec<String> = serde_json::from_slice(bytes).ok()?;
+    let paths: Vec<PathBuf> = strings
+        .into_iter()
+        .take(MAX_FILE_TRANSFER_ITEMS)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if paths.is_empty() {
+        None
+    } else {
+        Some(paths)
+    }
+}
 
 /// Normalizes an optional `PALEX_DATA_DIR` override into a compact ASCII instance scope key.
 pub fn resolve_instance_scope_from_value(data_dir_override: Option<&str>) -> String {
@@ -65,33 +157,54 @@ pub fn resolve_instance_scope() -> String {
     resolve_instance_scope_from_value(value.as_deref())
 }
 
-/// Claims single-instance ownership for the current environment scope, or signals the
-/// existing primary instance to surface the Command Palette.
-pub fn acquire_or_notify() -> SingleInstanceOutcome {
+/// Claims single-instance ownership for the current environment scope, or forwards `intent`
+/// to the existing primary instance.
+pub fn acquire_or_notify_with_intent(intent: &LaunchIntent) -> SingleInstanceOutcome {
     let scope = resolve_instance_scope();
-    acquire_or_notify_for_scope(&scope)
+    acquire_or_notify_for_scope_with_intent(&scope, intent)
+}
+
+/// Claims single-instance ownership for the current environment scope (standard activate).
+pub fn acquire_or_notify() -> SingleInstanceOutcome {
+    acquire_or_notify_with_intent(&LaunchIntent::Activate)
 }
 
 /// Claims single-instance ownership for an explicit scope key (exposed for tests).
 pub fn acquire_or_notify_for_scope(scope: &str) -> SingleInstanceOutcome {
-    platform::acquire_or_notify_for_scope(scope)
+    acquire_or_notify_for_scope_with_intent(scope, &LaunchIntent::Activate)
 }
 
-/// Guard holding the OS-level single-instance lock and activation listener.
+/// Claims single-instance ownership for an explicit scope key and launch intent (exposed for tests).
+pub fn acquire_or_notify_for_scope_with_intent(
+    scope: &str,
+    intent: &LaunchIntent,
+) -> SingleInstanceOutcome {
+    platform::acquire_or_notify_for_scope(scope, intent)
+}
+
+/// Guard holding the OS-level single-instance lock and activation/intent listener.
 pub struct SingleInstanceGuard {
     inner: platform::PlatformGuard,
 }
 
 impl SingleInstanceGuard {
-    /// Installs the callback invoked when a secondary process requests activation.
+    /// Installs the callback invoked when a secondary process delivers a [`LaunchIntent`].
     ///
     /// On Windows this creates a hidden `HWND_MESSAGE` window on the calling thread
     /// (which must run a Win32 message loop, such as Tauri's main UI thread during `setup`).
+    pub fn install_intent_listener<F>(&self, on_intent: F)
+    where
+        F: Fn(LaunchIntent) + Send + Sync + 'static,
+    {
+        self.inner.install_intent_listener(Arc::new(on_intent));
+    }
+
+    /// Convenience wrapper installing a simple activation callback (backward-compatible for tests).
     pub fn install_activation_listener<F>(&self, on_activate: F)
     where
         F: Fn() + Send + Sync + 'static,
     {
-        self.inner.install_activation_listener(Arc::new(on_activate));
+        self.install_intent_listener(move |_| on_activate());
     }
 
     /// Explicitly releases the activation listener and OS single-instance lock.
@@ -113,24 +226,27 @@ mod platform {
         CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
         LPARAM, LRESULT, WPARAM,
     };
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
         DestroyWindow, FindWindowExW, GWLP_USERDATA, GetWindowLongPtrW, GetWindowThreadProcessId,
         HWND_MESSAGE, MSGFLT_ALLOW, PostMessageW, RegisterClassExW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
-        SendMessageTimeoutW, SetWindowLongPtrW, UnregisterClassW, WM_APP, WM_CLOSE, WM_NCDESTROY,
-        WNDCLASSEXW,
+        SendMessageTimeoutW, SetWindowLongPtrW, UnregisterClassW, WM_APP, WM_CLOSE, WM_COPYDATA,
+        WM_NCDESTROY, WNDCLASSEXW,
     };
 
     use super::{
-        ActivationCallback, SECONDARY_RETRY_ATTEMPTS, SECONDARY_RETRY_DELAY, SingleInstanceGuard,
-        SingleInstanceOutcome,
+        IntentCallback, LaunchIntent, MAX_FORWARD_PAYLOAD_BYTES, SECONDARY_RETRY_ATTEMPTS,
+        SECONDARY_RETRY_DELAY, SingleInstanceGuard, SingleInstanceOutcome, decode_send_paths_json,
+        encode_send_paths_json,
     };
 
     const APP_INSTANCE_ID: &str = "io.github.nexusyyan.palex";
     const WM_PALEX_ACTIVATE: u32 = WM_APP + 0x41;
     const ACTIVATE_ACK: usize = 0x504C_5831;
+    const COPYDATA_SEND_FILES_MAGIC: usize = 0x504C_5853;
     const SEND_TIMEOUT_MS: u32 = 3_000;
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -176,7 +292,7 @@ mod platform {
             }
         }
 
-        pub fn install_activation_listener(&self, callback: ActivationCallback) {
+        pub fn install_intent_listener(&self, callback: IntentCallback) {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
@@ -245,10 +361,16 @@ mod platform {
             // `WM_NCDESTROY` reclaims `cb_ptr` exactly once.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, cb_ptr);
-                // Allow activation notifications even across differing UIPI elevation levels.
+                // Allow activation and WM_COPYDATA notifications even across UIPI boundaries.
                 let _ = ChangeWindowMessageFilterEx(
                     hwnd,
                     WM_PALEX_ACTIVATE,
+                    MSGFLT_ALLOW,
+                    ptr::null_mut(),
+                );
+                let _ = ChangeWindowMessageFilterEx(
+                    hwnd,
+                    WM_COPYDATA,
                     MSGFLT_ALLOW,
                     ptr::null_mut(),
                 );
@@ -315,9 +437,42 @@ mod platform {
                 // SAFETY: Reads pointer stored after creation (zeroed in `WM_NCDESTROY`).
                 let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
                 if raw != 0 {
-                    // SAFETY: `raw` points to a live `Box<ActivationCallback>` until `WM_NCDESTROY`.
-                    let cb = unsafe { &*(raw as *const ActivationCallback) };
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
+                    // SAFETY: `raw` points to a live `Box<IntentCallback>` until `WM_NCDESTROY`.
+                    let cb = unsafe { &*(raw as *const IntentCallback) };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        cb(LaunchIntent::Activate);
+                    }));
+                }
+                ACTIVATE_ACK as LRESULT
+            }
+            WM_COPYDATA => {
+                let cds_ptr = lparam as *const COPYDATASTRUCT;
+                if cds_ptr.is_null() {
+                    return 0;
+                }
+                // SAFETY: `lparam` points to a valid `COPYDATASTRUCT` during `WM_COPYDATA`.
+                let cds = unsafe { &*cds_ptr };
+                if cds.dwData != COPYDATA_SEND_FILES_MAGIC
+                    || cds.lpData.is_null()
+                    || cds.cbData == 0
+                    || (cds.cbData as usize) > MAX_FORWARD_PAYLOAD_BYTES
+                {
+                    return 0;
+                }
+                // SAFETY: `cds.lpData` is valid for `cds.cbData` readable bytes during `WM_COPYDATA`.
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize) };
+                let Some(paths) = decode_send_paths_json(bytes) else {
+                    return 0;
+                };
+                // SAFETY: Reads pointer stored after creation (zeroed in `WM_NCDESTROY`).
+                let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+                if raw != 0 {
+                    // SAFETY: `raw` points to a live `Box<IntentCallback>` until `WM_NCDESTROY`.
+                    let cb = unsafe { &*(raw as *const IntentCallback) };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        cb(LaunchIntent::SendFiles(paths));
+                    }));
                 }
                 ACTIVATE_ACK as LRESULT
             }
@@ -332,9 +487,9 @@ mod platform {
                 // SAFETY: Atomically clears slot and reclaims the boxed callback exactly once.
                 let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
                 if raw != 0 {
-                    // SAFETY: Reclaims the pointer allocated in `install_activation_listener`.
+                    // SAFETY: Reclaims the pointer allocated in `install_intent_listener`.
                     unsafe {
-                        drop(Box::from_raw(raw as *mut ActivationCallback));
+                        drop(Box::from_raw(raw as *mut IntentCallback));
                     }
                 }
                 // SAFETY: Completes default window destruction.
@@ -347,7 +502,11 @@ mod platform {
         }
     }
 
-    fn try_notify_existing_window(class_wide: &[u16], title_wide: &[u16]) -> bool {
+    fn try_notify_existing_window(
+        class_wide: &[u16],
+        title_wide: &[u16],
+        intent: &LaunchIntent,
+    ) -> bool {
         // SAFETY: Searches message-only windows using valid NUL-terminated UTF-16 strings.
         let hwnd = unsafe {
             FindWindowExW(
@@ -366,29 +525,65 @@ mod platform {
         unsafe {
             let _ = GetWindowThreadProcessId(hwnd, &mut owner_pid);
             if owner_pid != 0 {
-                // Grant foreground focus permission from this newly launched process to the
-                // primary instance so `SetForegroundWindow` succeeds without taskbar flashing.
                 let _ = AllowSetForegroundWindow(owner_pid);
             }
         }
 
         let mut ack: usize = 0;
-        // SAFETY: Bounded cross-process send with hang abort and valid output pointer `ack`.
-        let sent = unsafe {
-            SendMessageTimeoutW(
-                hwnd,
-                WM_PALEX_ACTIVATE,
-                0,
-                0,
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                SEND_TIMEOUT_MS,
-                &mut ack,
-            )
+        let sent = match intent {
+            LaunchIntent::SendFiles(paths) => {
+                if let Some(payload) = encode_send_paths_json(paths) {
+                    let cds = COPYDATASTRUCT {
+                        dwData: COPYDATA_SEND_FILES_MAGIC,
+                        cbData: payload.len() as u32,
+                        lpData: payload.as_ptr() as *mut _,
+                    };
+                    // SAFETY: `cds` and `payload` stay live until `SendMessageTimeoutW` returns.
+                    unsafe {
+                        SendMessageTimeoutW(
+                            hwnd,
+                            WM_COPYDATA,
+                            0,
+                            (&cds as *const COPYDATASTRUCT) as LPARAM,
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                            SEND_TIMEOUT_MS,
+                            &mut ack,
+                        )
+                    }
+                } else {
+                    // SAFETY: Fallback activation when paths could not be serialized.
+                    unsafe {
+                        SendMessageTimeoutW(
+                            hwnd,
+                            WM_PALEX_ACTIVATE,
+                            0,
+                            0,
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                            SEND_TIMEOUT_MS,
+                            &mut ack,
+                        )
+                    }
+                }
+            }
+            LaunchIntent::Activate => {
+                // SAFETY: Bounded cross-process send with hang abort and valid output pointer `ack`.
+                unsafe {
+                    SendMessageTimeoutW(
+                        hwnd,
+                        WM_PALEX_ACTIVATE,
+                        0,
+                        0,
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                        SEND_TIMEOUT_MS,
+                        &mut ack,
+                    )
+                }
+            }
         };
         sent != 0 && ack == ACTIVATE_ACK
     }
 
-    pub fn acquire_or_notify_for_scope(scope: &str) -> SingleInstanceOutcome {
+    pub fn acquire_or_notify_for_scope(scope: &str, intent: &LaunchIntent) -> SingleInstanceOutcome {
         let mutex_wide = to_wide_null(&mutex_name_for_scope(scope));
         let class_wide = to_wide_null(&window_class_for_scope(scope));
         let title_wide = to_wide_null(&window_title_for_scope(scope));
@@ -398,7 +593,9 @@ mod platform {
             // abandoned-mutex ownership semantics while keeping kernel object lifetime.
             let handle = unsafe { CreateMutexW(ptr::null(), 0, mutex_wide.as_ptr()) };
             if handle.is_null() {
-                eprintln!("[palex] warning: CreateMutexW failed; continuing without single-instance lock");
+                eprintln!(
+                    "[palex] warning: CreateMutexW failed; continuing without single-instance lock"
+                );
                 return SingleInstanceOutcome::Primary(SingleInstanceGuard {
                     inner: PlatformGuard::new(scope, None),
                 });
@@ -412,11 +609,9 @@ mod platform {
                 });
             }
 
-            // Another instance holds the mutex; attempt to activate its message window.
-            let notified = try_notify_existing_window(&class_wide, &title_wide);
+            let notified = try_notify_existing_window(&class_wide, &title_wide, intent);
 
-            // Release our duplicate handle immediately so if the primary is shutting down,
-            // the kernel can destroy the mutex before our next retry attempt.
+            // Release duplicate handle immediately so an exiting primary can destroy the mutex.
             // SAFETY: `handle` is non-null and owned by this call.
             unsafe {
                 let _ = CloseHandle(handle);
@@ -442,7 +637,7 @@ mod platform {
 #[cfg(unix)]
 mod platform {
     use std::fs;
-    use std::io::{ErrorKind, Read, Write};
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
@@ -454,8 +649,9 @@ mod platform {
     use sha2::{Digest, Sha256};
 
     use super::{
-        ActivationCallback, SECONDARY_RETRY_ATTEMPTS, SECONDARY_RETRY_DELAY, SingleInstanceGuard,
-        SingleInstanceOutcome,
+        IntentCallback, LaunchIntent, MAX_FORWARD_PAYLOAD_BYTES, SECONDARY_RETRY_ATTEMPTS,
+        SECONDARY_RETRY_DELAY, SingleInstanceGuard, SingleInstanceOutcome, decode_send_paths_json,
+        encode_send_paths_json,
     };
 
     const MAX_UNIX_SOCKET_PATH_BYTES: usize = 96;
@@ -491,11 +687,27 @@ mod platform {
         }
     }
 
-    fn try_send_activate(sock_path: &Path) -> Result<bool, ErrorKind> {
+    fn try_send_intent(sock_path: &Path, intent: &LaunchIntent) -> Result<bool, ErrorKind> {
         let mut stream = UnixStream::connect(sock_path).map_err(|err| err.kind())?;
         let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-        if stream.write_all(CMD_ACTIVATE).is_err() {
+
+        let payload: Vec<u8> = match intent {
+            LaunchIntent::SendFiles(paths) => {
+                if let Some(json) = encode_send_paths_json(paths) {
+                    let mut out = Vec::with_capacity(5 + json.len() + 1);
+                    out.extend_from_slice(b"SEND ");
+                    out.extend_from_slice(&json);
+                    out.push(b'\n');
+                    out
+                } else {
+                    CMD_ACTIVATE.to_vec()
+                }
+            }
+            LaunchIntent::Activate => CMD_ACTIVATE.to_vec(),
+        };
+
+        if stream.write_all(&payload).is_err() {
             return Ok(false);
         }
         let _ = stream.flush();
@@ -529,7 +741,7 @@ mod platform {
             }
         }
 
-        pub fn install_activation_listener(&self, callback: ActivationCallback) {
+        pub fn install_intent_listener(&self, callback: IntentCallback) {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
@@ -547,7 +759,7 @@ mod platform {
                         if stop_flag.load(Ordering::Acquire) {
                             break;
                         }
-                        let Ok(mut stream) = incoming else {
+                        let Ok(stream) = incoming else {
                             if stop_flag.load(Ordering::Acquire) {
                                 break;
                             }
@@ -555,20 +767,35 @@ mod platform {
                         };
                         let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
                         let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-                        let mut buf = [0u8; 32];
-                        let Ok(n) = stream.read(&mut buf) else {
+                        let Ok(mut writer) = stream.try_clone() else {
                             continue;
                         };
-                        let cmd = std::str::from_utf8(&buf[..n]).unwrap_or("").trim();
-                        if cmd == "SHUTDOWN" {
+                        let mut reader = BufReader::new(stream.take((MAX_FORWARD_PAYLOAD_BYTES + 64) as u64));
+                        let mut line = String::new();
+                        let Ok(n) = reader.read_line(&mut line) else {
+                            continue;
+                        };
+                        if n == 0 {
+                            continue;
+                        }
+                        let trimmed = line.trim();
+                        if trimmed == "SHUTDOWN" {
                             break;
                         }
-                        if cmd == "ACTIVATE" {
+                        if trimmed == "ACTIVATE" {
                             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                callback();
+                                callback(LaunchIntent::Activate);
                             }));
-                            let _ = stream.write_all(ACK_OK);
-                            let _ = stream.flush();
+                            let _ = writer.write_all(ACK_OK);
+                            let _ = writer.flush();
+                        } else if let Some(rest) = trimmed.strip_prefix("SEND ")
+                            && let Some(paths) = decode_send_paths_json(rest.as_bytes())
+                        {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                callback(LaunchIntent::SendFiles(paths));
+                            }));
+                            let _ = writer.write_all(ACK_OK);
+                            let _ = writer.flush();
                         }
                     }
                 });
@@ -583,7 +810,6 @@ mod platform {
                     return;
                 };
                 guard.stop_flag.store(true, Ordering::Release);
-                // Drop unbound listener if `install_activation_listener` was never called.
                 let _ = guard.listener.take();
                 (guard.sock_path.take(), guard.worker.take())
             };
@@ -612,11 +838,11 @@ mod platform {
         }
     }
 
-    pub fn acquire_or_notify_for_scope(scope: &str) -> SingleInstanceOutcome {
+    pub fn acquire_or_notify_for_scope(scope: &str, intent: &LaunchIntent) -> SingleInstanceOutcome {
         let sock_path = resolve_unix_socket_path(scope);
 
         for attempt in 0..=SECONDARY_RETRY_ATTEMPTS {
-            match try_send_activate(&sock_path) {
+            match try_send_intent(&sock_path, intent) {
                 Ok(true) => return SingleInstanceOutcome::SecondaryNotified,
                 Ok(false) => {
                     if attempt < SECONDARY_RETRY_ATTEMPTS {
@@ -626,7 +852,6 @@ mod platform {
                     return SingleInstanceOutcome::SecondaryNotified;
                 }
                 Err(ErrorKind::ConnectionRefused) => {
-                    // Stale socket left behind by an uncleanly terminated process.
                     let _ = fs::remove_file(&sock_path);
                 }
                 Err(ErrorKind::NotFound) => {}
@@ -672,16 +897,19 @@ mod platform {
 
 #[cfg(not(any(target_os = "windows", unix)))]
 mod platform {
-    use super::{ActivationCallback, SingleInstanceGuard, SingleInstanceOutcome};
+    use super::{IntentCallback, LaunchIntent, SingleInstanceGuard, SingleInstanceOutcome};
 
     pub struct PlatformGuard;
 
     impl PlatformGuard {
-        pub fn install_activation_listener(&self, _callback: ActivationCallback) {}
+        pub fn install_intent_listener(&self, _callback: IntentCallback) {}
         pub fn shutdown(&self) {}
     }
 
-    pub fn acquire_or_notify_for_scope(_scope: &str) -> SingleInstanceOutcome {
+    pub fn acquire_or_notify_for_scope(
+        _scope: &str,
+        _intent: &LaunchIntent,
+    ) -> SingleInstanceOutcome {
         SingleInstanceOutcome::Primary(SingleInstanceGuard {
             inner: PlatformGuard,
         })
@@ -691,6 +919,30 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_launch_intent_recognizes_send_paths_and_defaults_to_activate() {
+        assert_eq!(
+            parse_launch_intent_from_args(["palex.exe".to_string()]),
+            LaunchIntent::Activate
+        );
+        assert_eq!(
+            parse_launch_intent_from_args(["palex.exe".to_string(), "--send".to_string()]),
+            LaunchIntent::Activate
+        );
+        assert_eq!(
+            parse_launch_intent_from_args([
+                "palex.exe".to_string(),
+                "--send".to_string(),
+                r#""C:\Users\Alice\a.pdf""#.to_string(),
+                r"D:\b.zip".to_string(),
+            ]),
+            LaunchIntent::SendFiles(vec![
+                PathBuf::from(r"C:\Users\Alice\a.pdf"),
+                PathBuf::from(r"D:\b.zip"),
+            ])
+        );
+    }
 
     #[test]
     fn scope_uses_default_when_env_missing_or_blank() {
@@ -719,9 +971,8 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_single_instance_notifies_primary_isolates_scopes_and_releases_on_shutdown() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
+    fn windows_single_instance_notifies_primary_forwards_send_files_and_releases_on_shutdown() {
+        use std::sync::{Mutex, mpsc};
         use std::thread;
 
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -734,11 +985,10 @@ mod tests {
 
         let (ready_tx, ready_rx) = mpsc::channel::<u32>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
-        let activation_count = Arc::new(AtomicUsize::new(0));
-        let cb_counter = Arc::clone(&activation_count);
+        let received = Arc::new(Mutex::new(Vec::<LaunchIntent>::new()));
+        let cb_log = Arc::clone(&received);
         let thread_scope = scope.clone();
 
-        // Run the primary instance + message loop on a dedicated Win32 GUI thread.
         let primary_thread = thread::spawn(move || {
             let guard = match acquire_or_notify_for_scope(&thread_scope) {
                 SingleInstanceOutcome::Primary(g) => g,
@@ -746,16 +996,14 @@ mod tests {
                     panic!("expected first acquisition to become primary");
                 }
             };
-            guard.install_activation_listener(move || {
-                cb_counter.fetch_add(1, Ordering::SeqCst);
+            guard.install_intent_listener(move |intent| {
+                cb_log.lock().expect("log lock").push(intent);
             });
 
-            // SAFETY: Retrieves this thread's Win32 ID so the test can post `WM_QUIT`.
             let tid = unsafe { GetCurrentThreadId() };
             ready_tx.send(tid).expect("send primary thread id");
 
             let mut msg: MSG = unsafe { std::mem::zeroed() };
-            // SAFETY: Standard Win32 message pump for this thread's hidden activation window.
             while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
                 unsafe {
                     TranslateMessage(&msg);
@@ -769,17 +1017,25 @@ mod tests {
 
         let primary_tid = ready_rx.recv().expect("primary thread ready");
 
-        // Second launch in the same scope must notify primary and return SecondaryNotified.
         let second = acquire_or_notify_for_scope(&scope);
         assert!(matches!(second, SingleInstanceOutcome::SecondaryNotified));
-        assert_eq!(activation_count.load(Ordering::SeqCst), 1);
 
-        // Third launch in the same scope increments activation count again without blocking.
-        let third = acquire_or_notify_for_scope(&scope);
+        let send_paths = vec![
+            PathBuf::from(r"C:\Temp\demo-1.txt"),
+            PathBuf::from(r"C:\Temp\demo-2.zip"),
+        ];
+        let third = acquire_or_notify_for_scope_with_intent(
+            &scope,
+            &LaunchIntent::SendFiles(send_paths.clone()),
+        );
         assert!(matches!(third, SingleInstanceOutcome::SecondaryNotified));
-        assert_eq!(activation_count.load(Ordering::SeqCst), 2);
 
-        // Different scope must be completely isolated and acquire Primary cleanly.
+        let log = received.lock().expect("log lock").clone();
+        assert_eq!(
+            log,
+            vec![LaunchIntent::Activate, LaunchIntent::SendFiles(send_paths)]
+        );
+
         let isolated = acquire_or_notify_for_scope(&other_scope);
         match isolated {
             SingleInstanceOutcome::Primary(other_guard) => other_guard.shutdown(),
@@ -788,8 +1044,6 @@ mod tests {
             }
         }
 
-        // Stop primary pump and verify shutdown releases the mutex so a relaunch becomes Primary.
-        // SAFETY: Posts `WM_QUIT` to the test message-pump thread to exit cleanly.
         unsafe {
             let _ = PostThreadMessageW(primary_tid, WM_QUIT, 0, 0);
         }
@@ -830,7 +1084,6 @@ mod tests {
                 SingleInstanceOutcome::SecondaryNotified => panic!("expected primary"),
             };
             locked_tx.send(()).expect("signal mutex acquired");
-            // Simulate cold-start work before `setup()` creates the activation window.
             thread::sleep(Duration::from_millis(120));
 
             guard.install_activation_listener(move || {
@@ -880,7 +1133,6 @@ mod tests {
                 SingleInstanceOutcome::SecondaryNotified => panic!("expected primary"),
             };
             locked_tx.send(()).expect("signal lock held");
-            // Simulate an instance shutting down without an active message window.
             thread::sleep(Duration::from_millis(120));
             guard.shutdown();
         });
@@ -898,13 +1150,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unix_single_instance_notifies_primary_isolates_scopes_and_releases_on_shutdown() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn unix_single_instance_notifies_primary_forwards_send_files_and_releases_on_shutdown() {
+        use std::sync::Mutex;
 
         let scope = format!("t{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let other_scope = format!("o{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        let activation_count = Arc::new(AtomicUsize::new(0));
-        let cb_counter = Arc::clone(&activation_count);
+        let received = Arc::new(Mutex::new(Vec::<LaunchIntent>::new()));
+        let cb_log = Arc::clone(&received);
 
         let primary = match acquire_or_notify_for_scope(&scope) {
             SingleInstanceOutcome::Primary(g) => g,
@@ -912,13 +1164,23 @@ mod tests {
                 panic!("expected first unix acquisition to become primary");
             }
         };
-        primary.install_activation_listener(move || {
-            cb_counter.fetch_add(1, Ordering::SeqCst);
+        primary.install_intent_listener(move |intent| {
+            cb_log.lock().expect("log lock").push(intent);
         });
 
         let second = acquire_or_notify_for_scope(&scope);
         assert!(matches!(second, SingleInstanceOutcome::SecondaryNotified));
-        assert_eq!(activation_count.load(Ordering::SeqCst), 1);
+
+        let send_paths = vec![PathBuf::from("/tmp/palex-a.txt")];
+        let third = acquire_or_notify_for_scope_with_intent(
+            &scope,
+            &LaunchIntent::SendFiles(send_paths.clone()),
+        );
+        assert!(matches!(third, SingleInstanceOutcome::SecondaryNotified));
+        assert_eq!(
+            received.lock().expect("log lock").clone(),
+            vec![LaunchIntent::Activate, LaunchIntent::SendFiles(send_paths)]
+        );
 
         let isolated = acquire_or_notify_for_scope(&other_scope);
         match isolated {

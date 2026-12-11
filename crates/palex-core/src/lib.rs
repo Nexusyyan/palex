@@ -21,7 +21,7 @@ pub use app_provider::{
 pub use calculator::{CalcResult, evaluate_expression, format_number};
 pub use command_provider::{
     BuiltinCommand, CMD_CHECK_UPDATES, CMD_CLEAR_CLIPBOARD, CMD_QUIT, CMD_REFRESH_APPS,
-    CMD_SETTINGS, CMD_TOGGLE_THEME, builtin_commands,
+    CMD_SEND_FILES, CMD_SETTINGS, CMD_TOGGLE_THEME, builtin_commands,
 };
 pub use engine::{LauncherEngine, ScoredPaletteEntry, SearchFilter};
 pub use error::CoreError;

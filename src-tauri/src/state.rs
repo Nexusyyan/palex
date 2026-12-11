@@ -10,18 +10,20 @@ use palex_clipboard::{
     MergedTextCopyOutcome, MergedTextPlan, StoredClipItem, is_text_entry_complete_fast,
 };
 use palex_core::{
-    CMD_CHECK_UPDATES, CMD_CLEAR_CLIPBOARD, CMD_QUIT, CMD_REFRESH_APPS, CMD_SETTINGS,
-    CMD_TOGGLE_THEME, LauncherEngine, ResultCategory, ScoredPaletteEntry, SearchFilter,
-    evaluate_expression, fuzzy_score_text, open_path_or_url,
+    CMD_CHECK_UPDATES, CMD_CLEAR_CLIPBOARD, CMD_QUIT, CMD_REFRESH_APPS, CMD_SEND_FILES,
+    CMD_SETTINGS, CMD_TOGGLE_THEME, LauncherEngine, ResultCategory, ScoredPaletteEntry,
+    SearchFilter, evaluate_expression, fuzzy_score_text, open_path_or_url, reveal_in_file_manager,
 };
-use palex_files::FILE_PROVIDER_ID;
+use palex_files::{ACTION_SEND_TO_DEVICE, FILE_PROVIDER_ID};
 use palex_plugin_api::{
     ConfirmationPrompt, DetailView, IconRef, PaletteAction, PaletteBadge, ProviderCategory,
     ProviderResultItem, RiskLevel, ScopeBadgeDto,
 };
-use palex_protocol::{ClipKind, DevicePlatform};
+use palex_protocol::{ClipKind, DevicePlatform, FileRefPayload, FileTransferSourceMode};
 use palex_tools::{DEEPL_API_KEY_NAME, OPENAI_API_KEY_NAME, TRANSLATOR_SECRET_NAMESPACE};
 use serde::{Deserialize, Serialize};
+
+use crate::file_transfer::{FileTransferDto, FileTransferManager, resolve_receive_dir};
 
 use crate::provider_hub::{
     CancelStreamTaskResponse, ClearProviderSecretResponse, CurrencyRatesRefreshDto,
@@ -103,6 +105,8 @@ pub struct ClipboardEntryDto {
     pub pinned: bool,
     #[serde(default = "default_true")]
     pub is_text_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_file_paths: Option<Vec<String>>,
 }
 
 impl ClipboardEntryDto {
@@ -112,6 +116,16 @@ impl ClipboardEntryDto {
     pub fn from_stored_with_thumb_path(
         item: StoredClipItem,
         disk_thumb_path: Option<PathBuf>,
+    ) -> Self {
+        Self::from_stored_with_paths(item, disk_thumb_path, None)
+    }
+
+    /// Converts a [`StoredClipItem`] into a frontend DTO with optional disk thumbnail path
+    /// and resolved local file paths for `ClipKind::FileRef` entries.
+    pub fn from_stored_with_paths(
+        item: StoredClipItem,
+        disk_thumb_path: Option<PathBuf>,
+        local_file_paths: Option<Vec<String>>,
     ) -> Self {
         let is_text_complete = is_text_entry_complete_fast(&item);
         let (thumb_data_url, thumb_path) = match disk_thumb_path {
@@ -146,6 +160,7 @@ impl ClipboardEntryDto {
             created_at_ms: item.last_used_at_ms.max(item.created_at_ms),
             pinned: item.pinned,
             is_text_complete,
+            local_file_paths,
         }
     }
 }
@@ -298,8 +313,10 @@ pub struct DesktopState {
     token_store: Arc<dyn TokenStore>,
     event_sink: Arc<RwLock<Arc<dyn DesktopEventSink>>>,
     sync_manager: Arc<SyncManager>,
+    file_transfer: Arc<FileTransferManager>,
     provider_hub: Arc<ProviderHub>,
     updater: Arc<UpdateManager>,
+    pending_send_files: Mutex<Vec<String>>,
     last_calculator_value: Mutex<Option<String>>,
     last_palette_hidden: Mutex<Option<(Instant, SystemTime)>>,
     palette_clipboard_dirty: AtomicBool,
@@ -385,6 +402,22 @@ impl DesktopState {
             sync_state_path,
             Arc::clone(&event_sink),
         ));
+        let data_dir = settings_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let file_transfer = FileTransferManager::new(
+            data_dir,
+            Arc::clone(&shared_settings),
+            Arc::clone(&clipboard),
+            Arc::clone(&sync_manager),
+            Arc::clone(&event_sink),
+        );
+        let file_transfer_hook = Arc::clone(&file_transfer);
+        sync_manager.set_remote_file_ref_hook(Some(Arc::new(move |item| {
+            file_transfer_hook.on_remote_file_ref_received(item);
+        })));
         let shared_launcher = Arc::new(Mutex::new(launcher));
         let provider_hub = Arc::new(ProviderHub::new(
             cache_dir.as_deref(),
@@ -410,8 +443,10 @@ impl DesktopState {
             token_store,
             event_sink,
             sync_manager,
+            file_transfer,
             provider_hub,
             updater,
+            pending_send_files: Mutex::new(Vec::new()),
             last_calculator_value: Mutex::new(None),
             last_palette_hidden: Mutex::new(None),
             palette_clipboard_dirty: AtomicBool::new(false),
@@ -435,6 +470,126 @@ impl DesktopState {
     /// Returns a handle to the sync lifecycle manager.
     pub fn sync_manager(&self) -> Arc<SyncManager> {
         Arc::clone(&self.sync_manager)
+    }
+
+    /// Returns a handle to the streaming file transfer manager.
+    pub fn file_transfer(&self) -> Arc<FileTransferManager> {
+        Arc::clone(&self.file_transfer)
+    }
+
+    /// Queues local file paths (from `--send` CLI forwarding, drag-drop, or `f ` search)
+    /// so the Command Palette opens the Quick Send panel immediately even across WebView restarts.
+    pub fn enqueue_pending_send_files(&self, paths: Vec<String>) -> Vec<String> {
+        let Ok(mut guard) = self.pending_send_files.lock() else {
+            return Vec::new();
+        };
+        for raw in paths {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !guard.iter().any(|existing| existing == trimmed) {
+                guard.push(trimmed.to_string());
+            }
+        }
+        guard.clone()
+    }
+
+    /// Drains any pending `--send` / drag-drop file paths queued for the Command Palette UI.
+    pub fn take_pending_send_files(&self) -> Vec<String> {
+        self.pending_send_files
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+
+    /// Returns all tracked file transfers ordered newest-first.
+    pub fn list_file_transfers(&self) -> Vec<FileTransferDto> {
+        self.file_transfer.list_transfers()
+    }
+
+    /// Starts an explicit streaming file transfer over LAN P2P (preferred) or Relay (`<= 200 MiB`).
+    pub async fn send_files_async(
+        &self,
+        paths: Vec<String>,
+        target_device_id: Option<String>,
+    ) -> Result<FileTransferDto, String> {
+        let path_bufs: Vec<PathBuf> = paths
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        self.file_transfer
+            .send_files(path_bufs, target_device_id, FileTransferSourceMode::ExplicitSend)
+            .await
+    }
+
+    /// Pulls an `AvailableToPull` transfer on demand.
+    pub async fn pull_transfer_file_async(&self, transfer_id: &str) -> Result<FileTransferDto, String> {
+        self.file_transfer.pull_transfer(transfer_id).await
+    }
+
+    /// Cancels an active send or receive transfer.
+    pub async fn cancel_file_transfer_async(&self, transfer_id: &str) -> Result<FileTransferDto, String> {
+        self.file_transfer.cancel_transfer(transfer_id).await
+    }
+
+    /// Removes terminal (completed / failed / cancelled) transfers from history.
+    pub fn clear_finished_transfers(&self) -> Vec<FileTransferDto> {
+        self.file_transfer.clear_finished()
+    }
+
+    /// Copies the locally saved files of a transfer to the OS clipboard on explicit user click.
+    pub fn copy_transfer_files_to_clipboard(&self, transfer_id: &str) -> Result<usize, String> {
+        self.file_transfer.copy_transfer_files_to_clipboard(transfer_id)
+    }
+
+    /// Opens a locally saved (or sent) file from a transfer using the OS default application.
+    pub fn open_transfer_file(&self, transfer_id: &str, file_index: Option<u32>) -> Result<(), String> {
+        let target = self.resolve_transfer_target_path(transfer_id, file_index)?;
+        open_path_or_url(&target.to_string_lossy())
+            .map_err(|err| format!("failed to open file: {err}"))
+    }
+
+    /// Reveals a locally saved (or sent) file from a transfer in Explorer / Finder.
+    pub fn reveal_transfer_file(&self, transfer_id: &str, file_index: Option<u32>) -> Result<(), String> {
+        let target = self.resolve_transfer_target_path(transfer_id, file_index)?;
+        reveal_in_file_manager(&target)
+            .map_err(|err| format!("failed to reveal file: {err}"))
+    }
+
+    /// Opens the configured file receive directory (`~/Downloads/Palex` by default), creating it if needed.
+    pub fn open_transfer_receive_dir(&self) -> Result<String, String> {
+        let settings = self.get_settings()?;
+        let dir = resolve_receive_dir(&settings.file_transfer);
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("failed to create receive folder: {err}"))?;
+        let dir_str = dir.to_string_lossy().into_owned();
+        open_path_or_url(&dir_str).map_err(|err| format!("failed to open receive folder: {err}"))?;
+        Ok(dir_str)
+    }
+
+    fn resolve_transfer_target_path(
+        &self,
+        transfer_id: &str,
+        file_index: Option<u32>,
+    ) -> Result<PathBuf, String> {
+        if let Some(idx) = file_index {
+            for dto in self.file_transfer.list_transfers() {
+                if dto.transfer_id == transfer_id
+                    && let Some(file) = dto.files.iter().find(|f| f.file_index == idx)
+                    && let Some(path) = file.local_path.as_deref()
+                    && Path::new(path).exists()
+                {
+                    return Ok(PathBuf::from(path));
+                }
+            }
+        }
+        let paths = self.file_transfer.resolve_transfer_local_paths(transfer_id);
+        let idx = file_index.unwrap_or(0) as usize;
+        paths
+            .get(idx)
+            .or_else(|| paths.first())
+            .cloned()
+            .ok_or_else(|| "No local file exists on disk for this transfer.".to_string())
     }
 
     /// Returns a handle to the Tier 1 + Tier 2 provider coordinator.
@@ -581,9 +736,10 @@ impl DesktopState {
         }
     }
 
-    /// Cleanly stops the clipboard watcher, streaming shell tasks, external plugins, and sync client.
+    /// Cleanly stops the clipboard watcher, file transfers, streaming shell tasks, external plugins, and sync client.
     pub fn shutdown(&self) {
         self.stop_watcher();
+        self.file_transfer.shutdown();
         self.provider_hub.shutdown_blocking();
         self.sync_manager.shutdown_blocking();
     }
@@ -591,6 +747,7 @@ impl DesktopState {
     /// Async shutdown helper for tests and async runtimes.
     pub async fn shutdown_async(&self) {
         self.stop_watcher();
+        self.file_transfer.shutdown();
         self.provider_hub.shutdown_async().await;
         self.sync_manager.shutdown_async().await;
     }
@@ -607,7 +764,11 @@ impl DesktopState {
         if let Ok(guard) = self.event_sink.read() {
             guard.emit_clipboard_updated();
         }
-        self.sync_manager.spawn_push_captured_item(item);
+        if item.kind == ClipKind::FileRef {
+            self.file_transfer.handle_local_clipboard_file_ref(item);
+        } else {
+            self.sync_manager.spawn_push_captured_item(item);
+        }
     }
 
     /// Polls the OS clipboard once and awaits any sync blob upload + metadata push (for deterministic E2E tests).
@@ -622,9 +783,14 @@ impl DesktopState {
             if let Ok(guard) = self.event_sink.read() {
                 guard.emit_clipboard_updated();
             }
-            self.sync_manager
-                .push_captured_item_async((**item).clone())
-                .await?;
+            if item.kind == ClipKind::FileRef {
+                self.file_transfer
+                    .handle_local_clipboard_file_ref((**item).clone());
+            } else {
+                self.sync_manager
+                    .push_captured_item_async((**item).clone())
+                    .await?;
+            }
         }
         Ok(outcome)
     }
@@ -948,6 +1114,33 @@ impl DesktopState {
             .or_else(|| (category == PaletteCategory::File).then_some(FILE_PROVIDER_ID));
 
         if let Some(pid) = target_provider {
+            if pid == FILE_PROVIDER_ID && action_id == Some(ACTION_SEND_TO_DEVICE) {
+                let target_path = payload
+                    .as_ref()
+                    .and_then(|val| val.get("path"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| id.strip_prefix("file:"))
+                    .ok_or_else(|| "missing file path for Send to Device action".to_string())?
+                    .to_string();
+                let queued = self.enqueue_pending_send_files(vec![target_path.clone()]);
+                if let Ok(sink) = self.event_sink.read() {
+                    sink.emit_pending_send_files(&queued);
+                }
+                let mut response =
+                    ExecutePaletteItemResponse::simple("open_file_transfer", target_path);
+                response.keep_open = true;
+                return Ok(ExecuteOutcome {
+                    response,
+                    hide_palette: false,
+                    open_settings: false,
+                    open_settings_section: None,
+                    emit_clipboard_updated: false,
+                    emit_settings_updated: None,
+                    request_quit: false,
+                });
+            }
             return self
                 .provider_hub
                 .execute_item(pid, id, mode, action_id, payload, confirmed)
@@ -961,7 +1154,37 @@ impl DesktopState {
                 .get_item(raw_id)
                 .map_err(|err| format!("failed to read clipboard item: {err}"))?;
             if let Some(item) = maybe_item {
-                if item.kind == ClipKind::Image {
+                if item.kind == ClipKind::FileRef {
+                    if let Some(file_ref) = item
+                        .inline_text
+                        .as_deref()
+                        .and_then(FileRefPayload::from_json)
+                    {
+                        let local_paths = self
+                            .file_transfer
+                            .resolve_transfer_local_paths(&file_ref.transfer_id);
+                        if local_paths.is_empty() {
+                            let pulled = self
+                                .file_transfer
+                                .pull_transfer(&file_ref.transfer_id)
+                                .await?;
+                            let mut response = ExecutePaletteItemResponse::simple(
+                                "pulled_file_transfer",
+                                pulled.transfer_id,
+                            );
+                            response.keep_open = true;
+                            return Ok(ExecuteOutcome {
+                                response,
+                                hide_palette: false,
+                                open_settings: false,
+                                open_settings_section: None,
+                                emit_clipboard_updated: true,
+                                emit_settings_updated: None,
+                                request_quit: false,
+                            });
+                        }
+                    }
+                } else if item.kind == ClipKind::Image {
                     let needs_fetch = match item.blob_path.as_deref() {
                         Some(path) => !Path::new(path).is_file(),
                         None => true,
@@ -1198,6 +1421,20 @@ impl DesktopState {
                     open_settings_section: None,
                     emit_clipboard_updated: false,
                     emit_settings_updated: Some(saved),
+                    request_quit: false,
+                })
+            }
+            CMD_SEND_FILES => {
+                let mut response =
+                    ExecutePaletteItemResponse::simple("open_file_transfer", "send_files");
+                response.keep_open = true;
+                Ok(ExecuteOutcome {
+                    response,
+                    hide_palette: false,
+                    open_settings: false,
+                    open_settings_section: None,
+                    emit_clipboard_updated: false,
+                    emit_settings_updated: None,
                     request_quit: false,
                 })
             }
@@ -1619,6 +1856,21 @@ fn map_clip_entry(
     } else {
         None
     };
+    let local_file_paths = if clip.kind == ClipKind::FileRef {
+        clip.inline_text
+            .as_deref()
+            .and_then(FileRefPayload::from_json)
+            .map(|payload| clipboard.resolve_local_file_ref_paths(&payload.transfer_id))
+            .filter(|paths| !paths.is_empty())
+            .map(|paths| {
+                paths
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect()
+            })
+    } else {
+        None
+    };
     PaletteResultItem {
         id: prefixed_id,
         title,
@@ -1630,9 +1882,10 @@ fn map_clip_entry(
         command_id: None,
         app_path: None,
         calculator_value: None,
-        clip: Some(ClipboardEntryDto::from_stored_with_thumb_path(
+        clip: Some(ClipboardEntryDto::from_stored_with_paths(
             clip,
             disk_thumb_path,
+            local_file_paths,
         )),
         provider_id: None,
         badge: None,

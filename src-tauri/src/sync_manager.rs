@@ -14,10 +14,10 @@ use palex_clipboard::{
 use palex_plugin_api::{SearchPatchEvent, TaskStreamEvent};
 use palex_protocol::{ClipItem, ClipKind, DevicePlatform, MAX_BLOB_BYTES, MAX_INLINE_TEXT_BYTES};
 use palex_sync::{
-    DEFAULT_LAN_DISCOVERY_PORT, LanConfig, LanDiscoverySource, LanEvent, LanHandle, LanNode,
-    LanPeerInfo, LanStatus, LocalBlobProvider, RelayBlobClient, RemoteDeliveryMode,
-    RemoteEventApplier, SyncClient, SyncConfig, SyncError, SyncEvent, SyncHandle, SyncStateStore,
-    SyncStatus, is_valid_sha256_hex,
+    DEFAULT_LAN_DISCOVERY_PORT, LanConfig, LanDiscoverySource, LanEvent, LanFileFrameEvent,
+    LanHandle, LanNode, LanPeerInfo, LanStatus, LocalBlobProvider, RelayBlobClient,
+    RemoteDeliveryMode, RemoteEventApplier, SyncClient, SyncConfig, SyncError, SyncEvent,
+    SyncHandle, SyncStateStore, SyncStatus, is_valid_sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -145,6 +145,8 @@ pub trait DesktopEventSink: Send + Sync {
     fn emit_search_patch(&self, _patch: &SearchPatchEvent) {}
     fn emit_task_stream(&self, _event: &TaskStreamEvent) {}
     fn emit_update_status(&self, _status: &crate::updater::UpdateStatusDto) {}
+    fn emit_transfer_updated(&self, _transfer: &crate::file_transfer::FileTransferDto) {}
+    fn emit_pending_send_files(&self, _paths: &[String]) {}
 }
 
 /// Default no-op event sink for headless tests.
@@ -158,6 +160,8 @@ impl DesktopEventSink for NoopEventSink {
     fn emit_search_patch(&self, _patch: &SearchPatchEvent) {}
     fn emit_task_stream(&self, _event: &TaskStreamEvent) {}
     fn emit_update_status(&self, _status: &crate::updater::UpdateStatusDto) {}
+    fn emit_transfer_updated(&self, _transfer: &crate::file_transfer::FileTransferDto) {}
+    fn emit_pending_send_files(&self, _paths: &[String]) {}
 }
 
 struct ClipboardBlobProvider(Arc<ClipboardService>);
@@ -301,6 +305,9 @@ impl AutoReplaceState {
     }
 }
 
+/// Callback triggered whenever a remote `ClipKind::FileRef` metadata item arrives.
+pub type RemoteFileRefHook = Arc<dyn Fn(&ClipItem) + Send + Sync>;
+
 /// Coordinates background Relay (`SyncClient`) and LAN P2P (`LanNode`) lifecycles,
 /// lazy blob fetch/upload, seamless OS clipboard replacement, and UI status updates.
 pub struct SyncManager {
@@ -317,6 +324,8 @@ pub struct SyncManager {
     session_lock: Arc<tokio::sync::Mutex<Option<ActiveTransport>>>,
     lan_bind_addr_override: RwLock<Option<IpAddr>>,
     lan_discovery_port_override: RwLock<Option<u16>>,
+    file_frame_sink: Arc<RwLock<Option<tokio::sync::mpsc::Sender<LanFileFrameEvent>>>>,
+    remote_file_ref_hook: Arc<RwLock<Option<RemoteFileRefHook>>>,
 }
 
 impl SyncManager {
@@ -375,7 +384,54 @@ impl SyncManager {
             session_lock: Arc::new(tokio::sync::Mutex::new(None)),
             lan_bind_addr_override: RwLock::new(None),
             lan_discovery_port_override: RwLock::new(None),
+            file_frame_sink: Arc::new(RwLock::new(None)),
+            remote_file_ref_hook: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Registers or clears the bounded sink for inbound encrypted LAN P2P file transfer frames.
+    ///
+    /// Applies immediately to any active `LanHandle` and is automatically re-attached whenever
+    /// LAN P2P sync restarts.
+    pub fn set_file_frame_sink(&self, sink: Option<tokio::sync::mpsc::Sender<LanFileFrameEvent>>) {
+        if let Ok(mut guard) = self.file_frame_sink.write() {
+            *guard = sink.clone();
+        }
+        if let Some(lan) = self.active_lan_handle() {
+            lan.set_file_frame_sink(sink);
+        }
+    }
+
+    /// Registers or clears the callback invoked whenever a remote `ClipKind::FileRef` arrives.
+    pub fn set_remote_file_ref_hook(&self, hook: Option<RemoteFileRefHook>) {
+        if let Ok(mut guard) = self.remote_file_ref_hook.write() {
+            *guard = hook;
+        }
+    }
+
+    /// Builds an authenticated HTTP client for streaming file uploads/downloads against the
+    /// configured Relay endpoint using the token saved in OS Keychain / Credential Manager.
+    pub fn build_relay_blob_client(&self) -> Result<RelayBlobClient, String> {
+        let settings = self
+            .settings
+            .read()
+            .map(|s| s.clone())
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        let relay_url = settings.relay_url.trim();
+        if relay_url.is_empty() {
+            return Err("Relay URL is not configured for file transfer.".to_string());
+        }
+        let token = self
+            .token_store
+            .get_token()?
+            .ok_or_else(|| "No sync Bearer token saved in Keychain for Relay transfer.".to_string())?;
+        let platform = self
+            .clipboard
+            .platform()
+            .unwrap_or_else(|_| palex_clipboard::current_platform());
+        let cfg = SyncConfig::new(relay_url, token.clone(), settings.device_id, platform);
+        RelayBlobClient::new(&cfg)
+            .map_err(|err| sanitize_message(&err.to_string(), Some(&token)))
     }
 
     /// Resolves the namespace-isolated Relay sync state file path for the currently
@@ -734,6 +790,7 @@ impl SyncManager {
             clipboard: Arc::clone(&self.clipboard),
             sink: Arc::clone(&self.event_sink),
             coordinator,
+            remote_file_ref_hook: Arc::clone(&self.remote_file_ref_hook),
             generation: Arc::clone(&self.generation),
             expected_gen: next_gen,
         });
@@ -999,6 +1056,12 @@ impl SyncManager {
             }
         };
 
+        if let Ok(guard) = self.file_frame_sink.read()
+            && let Some(ref sink) = *guard
+        {
+            handle.set_file_frame_sink(Some(sink.clone()));
+        }
+
         if let Ok(mut guard) = self.active_handle.write() {
             *guard = Some(ActiveHandle::Lan(handle.clone()));
         }
@@ -1012,6 +1075,7 @@ impl SyncManager {
         let pump_status = Arc::clone(&self.status);
         let pump_gen = Arc::clone(&self.generation);
         let pump_auto_replace = Arc::clone(&self.auto_replace);
+        let pump_file_ref_hook = Arc::clone(&self.remote_file_ref_hook);
         let local_device_id = device_id;
         let coordinator = Arc::new(AutoReplaceCoordinator {
             clipboard: Arc::clone(&self.clipboard),
@@ -1037,6 +1101,7 @@ impl SyncManager {
                             &local_device_id,
                             &pump_clipboard,
                             &coordinator,
+                            &pump_file_ref_hook,
                             &pump_sink,
                         );
                     }
@@ -1819,6 +1884,7 @@ fn handle_remote_item_received(
     local_device_id: &str,
     clipboard: &Arc<ClipboardService>,
     coordinator: &Arc<AutoReplaceCoordinator>,
+    remote_file_ref_hook: &Arc<RwLock<Option<RemoteFileRefHook>>>,
     sink: &Arc<RwLock<Arc<dyn DesktopEventSink>>>,
 ) {
     if item.origin_device_id == local_device_id {
@@ -1826,7 +1892,15 @@ fn handle_remote_item_received(
     }
     match clipboard.upsert_remote_item(&item) {
         Ok(_stored) => {
-            coordinator.maybe_apply_remote(&item, RemoteDeliveryMode::Live);
+            if item.kind == ClipKind::FileRef {
+                if let Ok(guard) = remote_file_ref_hook.read()
+                    && let Some(ref hook) = *guard
+                {
+                    hook(&item);
+                }
+            } else {
+                coordinator.maybe_apply_remote(&item, RemoteDeliveryMode::Live);
+            }
             emit_clipboard(sink);
         }
         Err(err) => {
@@ -1853,6 +1927,7 @@ struct ClipboardRemoteApplier {
     clipboard: Arc<ClipboardService>,
     sink: Arc<RwLock<Arc<dyn DesktopEventSink>>>,
     coordinator: Arc<AutoReplaceCoordinator>,
+    remote_file_ref_hook: Arc<RwLock<Option<RemoteFileRefHook>>>,
     generation: Arc<AtomicU64>,
     expected_gen: u64,
 }
@@ -1877,9 +1952,15 @@ impl RemoteEventApplier for ClipboardRemoteApplier {
             .upsert_remote_item(item)
             .map_err(|err| format!("failed to persist remote clip item: {err}"))?;
 
-        // CatchUp items persist to SQLite first and are evaluated ONCE after batch completion
-        // inside `on_sync_batch_complete` to prevent reconnect clipboard storms.
-        if mode == RemoteDeliveryMode::Live {
+        if item.kind == ClipKind::FileRef {
+            if let Ok(guard) = self.remote_file_ref_hook.read()
+                && let Some(ref hook) = *guard
+            {
+                hook(item);
+            }
+        } else if mode == RemoteDeliveryMode::Live {
+            // CatchUp items persist to SQLite first and are evaluated ONCE after batch completion
+            // inside `on_sync_batch_complete` to prevent reconnect clipboard storms.
             self.coordinator.maybe_apply_remote(item, mode);
         }
         emit_clipboard(&self.sink);

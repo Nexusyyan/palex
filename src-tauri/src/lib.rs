@@ -2,6 +2,7 @@
 
 pub mod autostart;
 pub mod commands;
+pub mod file_transfer;
 pub mod provider_hub;
 pub mod settings;
 pub mod single_instance;
@@ -29,6 +30,7 @@ use crate::commands::{
     EVENT_SEARCH_PATCH, EVENT_SETTINGS_UPDATED, EVENT_TASK_STREAM, PALETTE_WINDOW_LABEL,
     register_global_hotkey, toggle_palette_window,
 };
+use crate::file_transfer::FileTransferDto;
 use crate::settings::{AppSettings, load_settings, save_settings};
 use crate::state::DesktopState;
 use crate::sync_manager::{DesktopEventSink, SyncStatusDto};
@@ -62,6 +64,14 @@ impl DesktopEventSink for TauriEventSink {
 
     fn emit_update_status(&self, status: &UpdateStatusDto) {
         commands::emit_update_status(&self.app, status);
+    }
+
+    fn emit_transfer_updated(&self, transfer: &FileTransferDto) {
+        commands::emit_transfer_updated(&self.app, transfer);
+    }
+
+    fn emit_pending_send_files(&self, paths: &[String]) {
+        commands::emit_pending_send_files(&self.app, paths);
     }
 }
 
@@ -117,10 +127,12 @@ fn resolve_data_and_cache_dirs(app: &tauri::App) -> Result<(PathBuf, PathBuf), S
 
 /// Boots the Palex desktop runtime, IPC commands, system tray, hotkey, and background watcher.
 pub fn run() {
-    let single_instance_guard = match single_instance::acquire_or_notify() {
-        single_instance::SingleInstanceOutcome::Primary(guard) => Arc::new(guard),
-        single_instance::SingleInstanceOutcome::SecondaryNotified => return,
-    };
+    let initial_intent = single_instance::parse_current_launch_intent();
+    let single_instance_guard =
+        match single_instance::acquire_or_notify_with_intent(&initial_intent) {
+            single_instance::SingleInstanceOutcome::Primary(guard) => Arc::new(guard),
+            single_instance::SingleInstanceOutcome::SecondaryNotified => return,
+        };
     let setup_single_instance = Arc::clone(&single_instance_guard);
 
     let app = tauri::Builder::default()
@@ -256,14 +268,39 @@ pub fn run() {
                 });
             }
 
+            if let single_instance::LaunchIntent::SendFiles(ref initial_paths) = initial_intent {
+                let path_strings: Vec<String> = initial_paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let queued = desktop_state.enqueue_pending_send_files(path_strings);
+                commands::emit_pending_send_files(app.handle(), &queued);
+            }
+
             app.manage(desktop_state);
             tray::setup_tray(app.handle())?;
 
-            let activate_handle = app.handle().clone();
-            setup_single_instance.install_activation_listener(move || {
-                let handle = activate_handle.clone();
-                let _ = activate_handle.run_on_main_thread(move || {
-                    commands::show_palette_window(&handle);
+            let intent_handle = app.handle().clone();
+            setup_single_instance.install_intent_listener(move |intent| {
+                let handle = intent_handle.clone();
+                let _ = intent_handle.run_on_main_thread(move || {
+                    match intent {
+                        single_instance::LaunchIntent::Activate => {
+                            commands::show_palette_window(&handle);
+                        }
+                        single_instance::LaunchIntent::SendFiles(paths) => {
+                            let path_strings: Vec<String> = paths
+                                .into_iter()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect();
+                            let queued = handle
+                                .try_state::<Arc<DesktopState>>()
+                                .map(|state| state.enqueue_pending_send_files(path_strings.clone()))
+                                .unwrap_or(path_strings);
+                            commands::show_palette_window(&handle);
+                            commands::emit_pending_send_files(&handle, &queued);
+                        }
+                    }
                 });
             });
             app.manage(setup_single_instance);
@@ -296,6 +333,17 @@ pub fn run() {
             commands::save_lan_secret,
             commands::clear_lan_secret,
             commands::get_lan_peers,
+            commands::pick_files_to_send,
+            commands::take_pending_send_files,
+            commands::send_files,
+            commands::pull_transfer_file,
+            commands::cancel_file_transfer,
+            commands::list_file_transfers,
+            commands::clear_finished_transfers,
+            commands::copy_transfer_files_to_clipboard,
+            commands::open_transfer_file,
+            commands::reveal_transfer_file,
+            commands::open_transfer_receive_dir,
             commands::open_settings_window,
             commands::hide_palette_window,
             commands::show_palette_window_cmd,

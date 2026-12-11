@@ -38,6 +38,7 @@ pub const ACTION_OPEN: &str = "open";
 pub const ACTION_REVEAL: &str = "reveal";
 pub const ACTION_COPY_PATH: &str = "copy_path";
 pub const ACTION_OPEN_TERMINAL: &str = "open_terminal";
+pub const ACTION_SEND_TO_DEVICE: &str = "send_to_device";
 
 /// Maximum normalized base score for file results (strictly below exact app `1000`
 /// and calculator `10_000` so exact apps/calculator retain priority in ambient mode).
@@ -235,7 +236,7 @@ impl FileSearchProvider {
             score,
             match_indices,
             icon,
-            actions: default_file_actions(),
+            actions: default_file_actions(entry.is_dir),
             preview: Some(DetailView::FileMeta {
                 path: path_str.clone(),
                 is_dir: entry.is_dir,
@@ -425,7 +426,7 @@ fn build_manifest(config: &FileSearchConfig) -> ProviderManifest {
     }
 }
 
-fn default_file_actions() -> Vec<PaletteAction> {
+fn default_file_actions(is_dir: bool) -> Vec<PaletteAction> {
     #[cfg(target_os = "macos")]
     const REVEAL_LABEL: &str = "Reveal in Finder";
     #[cfg(target_os = "windows")]
@@ -438,7 +439,12 @@ fn default_file_actions() -> Vec<PaletteAction> {
     #[cfg(not(target_os = "macos"))]
     const COPY_SHORTCUT: &str = "Ctrl+C";
 
-    vec![
+    #[cfg(target_os = "macos")]
+    const SEND_SHORTCUT: &str = "Cmd+Shift+S";
+    #[cfg(not(target_os = "macos"))]
+    const SEND_SHORTCUT: &str = "Ctrl+Shift+S";
+
+    let mut actions = vec![
         PaletteAction {
             id: ACTION_OPEN.to_string(),
             label: "Open".to_string(),
@@ -467,7 +473,17 @@ fn default_file_actions() -> Vec<PaletteAction> {
             is_default: false,
             risk: RiskLevel::Normal,
         },
-    ]
+    ];
+    if !is_dir {
+        actions.push(PaletteAction {
+            id: ACTION_SEND_TO_DEVICE.to_string(),
+            label: "Send to Device".to_string(),
+            shortcut_hint: Some(SEND_SHORTCUT.to_string()),
+            is_default: false,
+            risk: RiskLevel::Normal,
+        });
+    }
+    actions
 }
 
 fn score_file_entry(query: &str, entry: &FileEntry, path_str: &str) -> (u32, Vec<usize>) {
@@ -809,7 +825,8 @@ mod tests {
                 ACTION_OPEN,
                 ACTION_REVEAL,
                 ACTION_COPY_PATH,
-                ACTION_OPEN_TERMINAL
+                ACTION_OPEN_TERMINAL,
+                ACTION_SEND_TO_DEVICE,
             ]
         );
         assert!(top.actions[0].is_default);

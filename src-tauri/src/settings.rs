@@ -31,6 +31,12 @@ pub const MIN_AUTO_REPLACE_MAX_IMAGE_MB: u32 = 1;
 /// Maximum configurable image auto-replace cap (MiB), aligned with `MAX_BLOB_BYTES`.
 pub const MAX_AUTO_REPLACE_MAX_IMAGE_MB: u32 = 20;
 
+/// Default maximum clipboard file size (MiB) eligible for automatic background pull.
+pub const DEFAULT_CLIPBOARD_AUTO_PULL_MAX_MB: u32 = 50;
+
+/// Maximum configurable clipboard auto-pull threshold (MiB).
+pub const MAX_CLIPBOARD_AUTO_PULL_MAX_MB: u32 = 500;
+
 /// Active cross-device sync transport mode matching `src/types/ipc.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -445,6 +451,47 @@ impl QuicklinksSettings {
     }
 }
 
+/// Cross-device quick file transfer and clipboard file-reference preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTransferSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub receive_dir: String,
+    #[serde(default = "default_true")]
+    pub clipboard_file_sync_enabled: bool,
+    #[serde(default = "default_clipboard_auto_pull_max_mb")]
+    pub clipboard_auto_pull_max_mb: u32,
+    #[serde(default = "default_true")]
+    pub auto_accept_from_paired: bool,
+    #[serde(default)]
+    pub modify_clipboard_on_receive: bool,
+}
+
+impl Default for FileTransferSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            receive_dir: String::new(),
+            clipboard_file_sync_enabled: true,
+            clipboard_auto_pull_max_mb: DEFAULT_CLIPBOARD_AUTO_PULL_MAX_MB,
+            auto_accept_from_paired: true,
+            modify_clipboard_on_receive: false,
+        }
+    }
+}
+
+impl FileTransferSettings {
+    pub fn sanitized(mut self) -> Self {
+        self.receive_dir = self.receive_dir.trim().to_string();
+        self.clipboard_auto_pull_max_mb = self
+            .clipboard_auto_pull_max_mb
+            .min(MAX_CLIPBOARD_AUTO_PULL_MAX_MB);
+        self
+    }
+}
+
 /// Combined Tier 1 built-in providers and Tier 2 external plugin settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -655,6 +702,8 @@ pub struct AppSettings {
     #[serde(default, skip_deserializing)]
     pub has_lan_secret: bool,
     #[serde(default)]
+    pub file_transfer: FileTransferSettings,
+    #[serde(default)]
     pub extensions: ExtensionsSettings,
 }
 
@@ -708,6 +757,7 @@ struct PersistedAppSettings<'a> {
     lan_port: u16,
     lan_discovery_enabled: bool,
     lan_peers: &'a [String],
+    file_transfer: &'a FileTransferSettings,
     extensions: PersistedExtensionsSettings<'a>,
 }
 
@@ -717,6 +767,10 @@ fn default_true() -> bool {
 
 fn default_auto_replace_max_image_mb() -> u32 {
     DEFAULT_AUTO_REPLACE_MAX_IMAGE_MB
+}
+
+fn default_clipboard_auto_pull_max_mb() -> u32 {
+    DEFAULT_CLIPBOARD_AUTO_PULL_MAX_MB
 }
 
 fn default_hotkey() -> String {
@@ -849,6 +903,7 @@ impl Default for AppSettings {
             lan_discovery_enabled: default_lan_discovery_enabled(),
             lan_peers: Vec::new(),
             has_lan_secret: false,
+            file_transfer: FileTransferSettings::default(),
             extensions: ExtensionsSettings::default(),
         }
     }
@@ -925,6 +980,7 @@ impl AppSettings {
             .clamp(MIN_AUTO_REPLACE_MAX_IMAGE_MB, MAX_AUTO_REPLACE_MAX_IMAGE_MB);
         self.auto_copy_remote_text = self.auto_replace_mode != AutoReplaceClipboardMode::Off;
 
+        self.file_transfer = self.file_transfer.sanitized();
         self.extensions = self.extensions.sanitized();
 
         self
@@ -1028,6 +1084,7 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> 
         lan_port: settings.lan_port,
         lan_discovery_enabled: settings.lan_discovery_enabled,
         lan_peers: &settings.lan_peers,
+        file_transfer: &settings.file_transfer,
         extensions: PersistedExtensionsSettings {
             file_search: &settings.extensions.file_search,
             smart_eval: &settings.extensions.smart_eval,

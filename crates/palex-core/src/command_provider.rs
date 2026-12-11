@@ -7,6 +7,7 @@ pub const CMD_REFRESH_APPS: &str = "cmd:refresh_apps";
 pub const CMD_CLEAR_CLIPBOARD: &str = "cmd:clear_clipboard";
 pub const CMD_TOGGLE_THEME: &str = "cmd:toggle_theme";
 pub const CMD_CHECK_UPDATES: &str = "cmd:check_updates";
+pub const CMD_SEND_FILES: &str = "cmd:send_files";
 pub const CMD_QUIT: &str = "cmd:quit";
 
 /// Static built-in palette command metadata.
@@ -63,6 +64,18 @@ pub fn builtin_commands() -> Vec<BuiltinCommand> {
             ],
         },
         BuiltinCommand {
+            id: CMD_SEND_FILES.to_string(),
+            title: "Quick File Transfer".to_string(),
+            subtitle: "Send files to a paired device or view active transfers".to_string(),
+            keywords: vec![
+                "send".to_string(),
+                "transfer".to_string(),
+                "file".to_string(),
+                "share".to_string(),
+                "drop".to_string(),
+            ],
+        },
+        BuiltinCommand {
             id: CMD_CHECK_UPDATES.to_string(),
             title: "Check for Updates".to_string(),
             subtitle: "Check GitHub Releases for a newer version of Palex".to_string(),
@@ -97,6 +110,7 @@ mod tests {
                 CMD_REFRESH_APPS,
                 CMD_CLEAR_CLIPBOARD,
                 CMD_TOGGLE_THEME,
+                CMD_SEND_FILES,
                 CMD_CHECK_UPDATES,
                 CMD_QUIT,
             ]
