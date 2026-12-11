@@ -4,6 +4,7 @@ pub mod autostart;
 pub mod commands;
 pub mod provider_hub;
 pub mod settings;
+pub mod single_instance;
 pub mod state;
 pub mod sync_manager;
 pub mod token_store;
@@ -116,6 +117,12 @@ fn resolve_data_and_cache_dirs(app: &tauri::App) -> Result<(PathBuf, PathBuf), S
 
 /// Boots the Palex desktop runtime, IPC commands, system tray, hotkey, and background watcher.
 pub fn run() {
+    let single_instance_guard = match single_instance::acquire_or_notify() {
+        single_instance::SingleInstanceOutcome::Primary(guard) => Arc::new(guard),
+        single_instance::SingleInstanceOutcome::SecondaryNotified => return,
+    };
+    let setup_single_instance = Arc::clone(&single_instance_guard);
+
     let app = tauri::Builder::default()
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -126,7 +133,7 @@ pub fn run() {
                 })
                 .build(),
         )
-        .setup(|app| {
+        .setup(move |app| {
             let (data_dir, cache_dir) = resolve_data_and_cache_dirs(app)?;
 
             fs::create_dir_all(&data_dir)?;
@@ -252,6 +259,15 @@ pub fn run() {
             app.manage(desktop_state);
             tray::setup_tray(app.handle())?;
 
+            let activate_handle = app.handle().clone();
+            setup_single_instance.install_activation_listener(move || {
+                let handle = activate_handle.clone();
+                let _ = activate_handle.run_on_main_thread(move || {
+                    commands::show_palette_window(&handle);
+                });
+            });
+            app.manage(setup_single_instance);
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -305,6 +321,10 @@ pub fn run() {
         RunEvent::Exit => {
             commands::cancel_palette_idle_reclaim();
             tray::cancel_tray_popup_reclaim();
+            if let Some(guard) = app_handle.try_state::<Arc<single_instance::SingleInstanceGuard>>()
+            {
+                guard.shutdown();
+            }
             if let Some(state) = app_handle.try_state::<Arc<DesktopState>>() {
                 state.shutdown();
             }

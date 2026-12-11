@@ -679,6 +679,9 @@ pub async fn execute_palette_item(
     if outcome.request_quit {
         cancel_palette_idle_reclaim();
         crate::tray::cancel_tray_popup_reclaim();
+        if let Some(guard) = app.try_state::<Arc<crate::single_instance::SingleInstanceGuard>>() {
+            guard.shutdown();
+        }
         state.shutdown();
         app.exit(0);
     }
@@ -987,6 +990,9 @@ pub async fn install_update(
     crate::tray::cancel_tray_popup_reclaim();
     crate::tray::hide_tray_popup(&app);
     hide_palette(&app);
+    if let Some(guard) = app.try_state::<Arc<crate::single_instance::SingleInstanceGuard>>() {
+        guard.shutdown();
+    }
     state.shutdown();
     app.exit(0);
     Ok(())
@@ -1002,6 +1008,9 @@ pub fn quit_app(app: AppHandle, state: State<'_, Arc<DesktopState>>) {
     cancel_palette_idle_reclaim();
     crate::tray::cancel_tray_popup_reclaim();
     crate::tray::hide_tray_popup(&app);
+    if let Some(guard) = app.try_state::<Arc<crate::single_instance::SingleInstanceGuard>>() {
+        guard.shutdown();
+    }
     state.shutdown();
     app.exit(0);
 }
