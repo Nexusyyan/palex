@@ -1257,7 +1257,13 @@ impl ClipboardService {
                 .collect::<Vec<_>>(),
         )
         .map_err(|err| ClipboardError::Backend(format!("failed to encode file-ref manifest: {err}")))?;
-        std::fs::write(&manifest_path, serialized)?;
+        let tmp_path = dir.join(format!("{safe_id}.json.tmp"));
+        std::fs::write(&tmp_path, serialized)?;
+        #[cfg(target_os = "windows")]
+        if manifest_path.exists() {
+            let _ = std::fs::remove_file(&manifest_path);
+        }
+        std::fs::rename(&tmp_path, &manifest_path)?;
         Ok(())
     }
 

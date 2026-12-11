@@ -286,9 +286,17 @@ async fn lan_p2p_clipboard_file_small_auto_pull_and_large_manual_pull() {
         .await
         .expect("poll small file");
 
-    wait_until(Duration::from_secs(8), "small clipboard file auto-pulled on B", || {
-        dev_b.receive_dir.join("quick-spec.txt").is_file()
-    })
+    wait_until(
+        Duration::from_secs(8),
+        "small clipboard file auto-pulled and finalized on B",
+        || {
+            dev_b.receive_dir.join("quick-spec.txt").is_file()
+                && dev_b.state.list_file_transfers().into_iter().any(|t| {
+                    t.files.iter().any(|f| f.file_name == "quick-spec.txt")
+                        && t.status == TransferStatus::Completed
+                })
+        },
+    )
     .await;
     assert_eq!(
         std::fs::read(dev_b.receive_dir.join("quick-spec.txt")).expect("read small"),
