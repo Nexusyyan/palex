@@ -18,7 +18,6 @@ use sha2::{Digest, Sha256};
 use crate::autostart::ISOLATION_DATA_DIR_ENV;
 
 const DEFAULT_INSTANCE_SCOPE: &str = "default";
-const APP_INSTANCE_ID: &str = "io.github.nexusyyan.palex";
 const SECONDARY_RETRY_ATTEMPTS: usize = 60;
 const SECONDARY_RETRY_DELAY: Duration = Duration::from_millis(30);
 
@@ -125,10 +124,11 @@ mod platform {
     };
 
     use super::{
-        APP_INSTANCE_ID, ActivationCallback, SECONDARY_RETRY_ATTEMPTS, SECONDARY_RETRY_DELAY,
-        SingleInstanceGuard, SingleInstanceOutcome,
+        ActivationCallback, SECONDARY_RETRY_ATTEMPTS, SECONDARY_RETRY_DELAY, SingleInstanceGuard,
+        SingleInstanceOutcome,
     };
 
+    const APP_INSTANCE_ID: &str = "io.github.nexusyyan.palex";
     const WM_PALEX_ACTIVATE: u32 = WM_APP + 0x41;
     const ACTIVATE_ACK: usize = 0x504C_5831;
     const SEND_TIMEOUT_MS: u32 = 3_000;
