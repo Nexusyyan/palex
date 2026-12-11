@@ -11,8 +11,17 @@ pub const MAX_INLINE_TEXT_BYTES: usize = 64 * 1024;
 /// Maximum inline WebP thumbnail bytes embedded in an image metadata event.
 pub const MAX_INLINE_THUMB_BYTES: usize = 16 * 1024;
 
-/// Default single blob upload cap enforced by relay and desktop clients.
+/// Default single blob upload cap enforced by relay and desktop clients for clipboard media.
 pub const MAX_BLOB_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Maximum single file size permitted when relaying quick file transfers through a private relay (200 MiB).
+pub const MAX_RELAY_FILE_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Maximum file entries allowed inside a single file-transfer batch or clipboard file reference.
+pub const MAX_FILE_TRANSFER_ITEMS: usize = 64;
+
+/// Maximum UTF-8 character count preserved in a sanitized transfer filename.
+pub const MAX_TRANSFER_FILENAME_CHARS: usize = 180;
 
 /// Default WebSocket keepalive heartbeat interval in seconds.
 pub const DEFAULT_WS_HEARTBEAT_SECS: u64 = 45;
@@ -46,6 +55,149 @@ pub enum DevicePlatform {
     Linux,
 }
 
+/// Origin mode describing how a cross-device file transfer or file reference was triggered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTransferSourceMode {
+    /// Explicitly sent via drag-and-drop, palette action, tray picker, or `--send` CLI forwarding.
+    #[default]
+    ExplicitSend,
+    /// Captured from local OS file clipboard and eligible for automatic background pull (small files).
+    ClipboardAuto,
+    /// Captured from local OS file clipboard above auto-pull cap; metadata only until user pulls.
+    ClipboardPull,
+}
+
+/// Compact metadata describing a single file inside a [`FileRefPayload`] or LAN file offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRefEntry {
+    pub file_name: String,
+    pub byte_size: u64,
+    #[serde(default)]
+    pub sha256: String,
+    pub mime: String,
+    #[serde(default)]
+    pub relay_available: bool,
+}
+
+/// Structured JSON payload serialized into `ClipItem.inline_text` when `kind == ClipKind::FileRef`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRefPayload {
+    pub version: u8,
+    pub transfer_id: String,
+    pub source_mode: FileTransferSourceMode,
+    pub files: Vec<FileRefEntry>,
+    pub total_bytes: u64,
+}
+
+impl FileRefPayload {
+    /// Parses a [`FileRefPayload`] from a `ClipItem.inline_text` JSON string.
+    pub fn from_json(raw: &str) -> Option<Self> {
+        serde_json::from_str(raw).ok()
+    }
+
+    /// Serializes this payload into compact JSON bounded by [`MAX_INLINE_TEXT_BYTES`].
+    pub fn to_json(&self) -> Result<String, ProtocolError> {
+        let json = serde_json::to_string(self).unwrap_or_default();
+        if json.len() > MAX_INLINE_TEXT_BYTES {
+            return Err(ProtocolError::InlineTextTooLarge {
+                actual: json.len(),
+                limit: MAX_INLINE_TEXT_BYTES,
+            });
+        }
+        Ok(json)
+    }
+}
+
+/// Sanitizes an untrusted remote filename into a safe single-segment basename across Windows and macOS.
+///
+/// Strips directory components (`/` and `\`), control characters, Windows-illegal characters,
+/// leading/trailing dots/spaces, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`..`COM9`, `LPT1`..`LPT9`), while preserving the file extension when truncating.
+pub fn sanitize_transfer_filename(raw: &str) -> String {
+    let basename = raw
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("file");
+
+    let mut cleaned = String::with_capacity(basename.len());
+    for ch in basename.chars() {
+        let forbidden = ch.is_control()
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+        if forbidden {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let mut candidate = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "file".to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    // Guard against Windows reserved DOS device names (with or without extension).
+    let stem_upper = candidate
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        candidate = format!("_{candidate}");
+    }
+
+    if candidate.chars().count() > MAX_TRANSFER_FILENAME_CHARS {
+        if let Some(dot_idx) = candidate.rfind('.')
+            && dot_idx > 0
+            && dot_idx + 1 < candidate.len()
+        {
+            let ext = &candidate[dot_idx..];
+            let ext_chars = ext.chars().count();
+            if ext_chars <= 24 {
+                let keep_stem = MAX_TRANSFER_FILENAME_CHARS - ext_chars;
+                let stem: String = candidate[..dot_idx].chars().take(keep_stem).collect();
+                candidate = format!("{stem}{ext}");
+                return candidate;
+            }
+        }
+        candidate = candidate
+            .chars()
+            .take(MAX_TRANSFER_FILENAME_CHARS)
+            .collect();
+    }
+
+    candidate
+}
+
 /// Canonical clipboard event replicated across desktop clients and relay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipItem {
@@ -72,7 +224,7 @@ pub struct ClipItem {
 impl ClipItem {
     /// Validates payload size caps and lazy-blob invariants before transmission.
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        if self.byte_size > MAX_BLOB_BYTES {
+        if self.kind != ClipKind::FileRef && self.byte_size > MAX_BLOB_BYTES {
             return Err(ProtocolError::BlobTooLarge {
                 actual: self.byte_size,
                 limit: MAX_BLOB_BYTES,
@@ -309,5 +461,49 @@ mod tests {
         let encoded = serde_json::to_string(&frame).expect("serialize");
         let decoded: ClientFrame = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn sanitize_transfer_filename_blocks_traversal_reserved_names_and_preserves_extension() {
+        assert_eq!(sanitize_transfer_filename("../../etc/passwd"), "passwd");
+        assert_eq!(
+            sanitize_transfer_filename("C:\\Users\\Alice\\evil:name?.zip"),
+            "evil_name_.zip"
+        );
+        assert_eq!(sanitize_transfer_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_transfer_filename("nul"), "_nul");
+        assert_eq!(sanitize_transfer_filename("..."), "file");
+
+        let long_name = format!("{}.tar.gz", "a".repeat(260));
+        let sanitized = sanitize_transfer_filename(&long_name);
+        assert!(sanitized.chars().count() <= MAX_TRANSFER_FILENAME_CHARS);
+        assert!(sanitized.ends_with(".gz"));
+    }
+
+    #[test]
+    fn file_ref_clip_item_allows_large_declared_size_while_bounding_inline_json() {
+        let payload = FileRefPayload {
+            version: 1,
+            transfer_id: "xfer-01".to_string(),
+            source_mode: FileTransferSourceMode::ClipboardPull,
+            files: vec![FileRefEntry {
+                file_name: "archive.iso".to_string(),
+                byte_size: 4 * 1024 * 1024 * 1024,
+                sha256: String::new(),
+                mime: "application/octet-stream".to_string(),
+                relay_available: false,
+            }],
+            total_bytes: 4 * 1024 * 1024 * 1024,
+        };
+        let json = payload.to_json().expect("encode file_ref payload");
+        let decoded = FileRefPayload::from_json(&json).expect("decode file_ref payload");
+        assert_eq!(decoded, payload);
+
+        let mut item = sample_text_item();
+        item.kind = ClipKind::FileRef;
+        item.mime = "application/vnd.palex.file-ref+json".to_string();
+        item.byte_size = payload.total_bytes;
+        item.inline_text = Some(json);
+        assert_eq!(item.validate(), Ok(()));
     }
 }

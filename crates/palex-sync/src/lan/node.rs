@@ -142,11 +142,20 @@ enum BlobResponse {
     Disconnected,
 }
 
+/// Inbound streaming file-transfer frame delivered over a backpressured bounded channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanFileFrameEvent {
+    pub peer_id: String,
+    pub conn_id: u64,
+    pub frame: LanFrame,
+}
+
 #[derive(Clone)]
 struct ActivePeerSender {
     conn_id: u64,
     device_id: String,
     ctrl_tx: mpsc::Sender<LanFrame>,
+    blob_tx: mpsc::Sender<LanFrame>,
     latency_ms: Option<u64>,
 }
 
@@ -154,6 +163,7 @@ struct SharedState {
     active_senders: RwLock<HashMap<String, ActivePeerSender>>,
     peers_snapshot: RwLock<Vec<LanPeerInfo>>,
     pending_blobs: Mutex<HashMap<(u64, u64), mpsc::Sender<BlobResponse>>>,
+    file_frame_sink: RwLock<Option<mpsc::Sender<LanFileFrameEvent>>>,
     next_blob_req_id: AtomicU64,
 }
 
@@ -163,8 +173,16 @@ impl SharedState {
             active_senders: RwLock::new(HashMap::new()),
             peers_snapshot: RwLock::new(Vec::new()),
             pending_blobs: Mutex::new(HashMap::new()),
+            file_frame_sink: RwLock::new(None),
             next_blob_req_id: AtomicU64::new(1),
         }
+    }
+
+    fn lookup_file_frame_sink(&self) -> Option<mpsc::Sender<LanFileFrameEvent>> {
+        self.file_frame_sink
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     fn lookup_blob_sender(
@@ -379,6 +397,71 @@ impl LanHandle {
             .read()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns the device IDs of all currently connected and mutually authenticated LAN peers.
+    pub fn connected_peer_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .shared
+            .active_senders
+            .read()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    }
+
+    /// Attaches (or clears) a bounded sink receiving inbound streaming file-transfer frames.
+    ///
+    /// Using a bounded channel applies natural TCP backpressure when disk writes are slower than
+    /// the LAN link so large file transfers keep RAM strictly bounded.
+    pub fn set_file_frame_sink(&self, sink: Option<mpsc::Sender<LanFileFrameEvent>>) {
+        if let Ok(mut guard) = self.shared.file_frame_sink.write() {
+            *guard = sink;
+        }
+    }
+
+    /// Sends a single streaming file-transfer frame to `target_device_id` with backpressure.
+    ///
+    /// Control frames (`FileOffer`, `FileAccept`, `FileCancel`, etc.) travel on the high-priority
+    /// control channel while `FileChunk` frames travel on the bounded bulk channel.
+    pub async fn send_file_frame(
+        &self,
+        target_device_id: &str,
+        frame: LanFrame,
+    ) -> Result<(), SyncError> {
+        if self.shutdown_guard.is_shutting_down() {
+            return Err(SyncError::Shutdown);
+        }
+        if !frame.is_file_frame() {
+            return Err(SyncError::InvalidConfig(
+                "send_file_frame only accepts file-transfer LanFrame variants".to_string(),
+            ));
+        }
+        let _ = frame.encode().map_err(SyncError::from)?;
+
+        let peer = self
+            .shared
+            .active_senders
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(target_device_id).cloned())
+            .ok_or_else(|| {
+                SyncError::Io(format!(
+                    "target LAN peer '{target_device_id}' is not currently connected"
+                ))
+            })?;
+
+        let tx = if frame.is_bulk_data() {
+            peer.blob_tx
+        } else {
+            peer.ctrl_tx
+        };
+        tx.send(frame).await.map_err(|_| {
+            SyncError::Io(format!(
+                "LAN connection to peer '{target_device_id}' closed during file transfer"
+            ))
+        })
     }
 
     /// Returns the latest `LanStatus` snapshot.
@@ -673,6 +756,7 @@ struct ActiveConnection {
     conn_id: u64,
     direction: ConnectionDirection,
     ctrl_tx: mpsc::Sender<LanFrame>,
+    blob_tx: mpsc::Sender<LanFrame>,
     close_tx: watch::Sender<bool>,
     last_activity_ms: Arc<AtomicI64>,
     pending_ping: Option<(i64, Instant)>,
@@ -1236,6 +1320,7 @@ impl LanNodeWorker {
             conn_id,
             direction,
             ctrl_tx,
+            blob_tx,
             close_tx,
             last_activity_ms,
             pending_ping: initial_ping,
@@ -1317,7 +1402,14 @@ impl LanNodeWorker {
             LanFrame::Ping { .. }
             | LanFrame::BlobRequest { .. }
             | LanFrame::BlobChunk { .. }
-            | LanFrame::BlobNotFound { .. } => {}
+            | LanFrame::BlobNotFound { .. }
+            | LanFrame::FileOffer { .. }
+            | LanFrame::FileAccept { .. }
+            | LanFrame::FileReject { .. }
+            | LanFrame::FileChunk { .. }
+            | LanFrame::FileComplete { .. }
+            | LanFrame::FileCancel { .. }
+            | LanFrame::FilePullRequest { .. } => {}
         }
     }
 
@@ -1502,6 +1594,7 @@ impl LanNodeWorker {
                             conn_id: active.conn_id,
                             device_id: record.device_id.clone(),
                             ctrl_tx: active.ctrl_tx.clone(),
+                            blob_tx: active.blob_tx.clone(),
                             latency_ms: record.latency_ms,
                         },
                     );
@@ -1808,6 +1901,21 @@ async fn run_peer_reader(
                     break;
                 }
             }
+            file_frame if file_frame.is_file_frame() => {
+                if let Some(sink) = shared.lookup_file_frame_sink() {
+                    let event = LanFileFrameEvent {
+                        peer_id: peer_id.clone(),
+                        conn_id,
+                        frame: file_frame,
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut close_rx) => break,
+                        _ = sink.send(event) => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

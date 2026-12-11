@@ -190,6 +190,12 @@ impl SyncConfig {
         Ok(format!("{}/v1/blobs/{sha256}", self.normalized_http_base()?))
     }
 
+    /// Derives the content-addressed relay file endpoint URL (`{http_base}/v1/files/{sha256}`).
+    pub fn file_url(&self, sha256: &str) -> Result<String, SyncError> {
+        validate_sha256_hex(sha256)?;
+        Ok(format!("{}/v1/files/{sha256}", self.normalized_http_base()?))
+    }
+
     /// Computes a deterministic 64-char hex namespace digest isolating persisted sync state
     /// (cursor + outbound queue) by normalized Relay URL and sync identity (`device_id`,
     /// `platform`, and SHA-256 of the Bearer token). Raw tokens are never exposed.

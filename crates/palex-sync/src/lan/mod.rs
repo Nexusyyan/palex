@@ -25,12 +25,12 @@ pub use discovery::{
 };
 pub use error::LanError;
 pub use node::{
-    LanDiscoverySource, LanEvent, LanHandle, LanNode, LanPeerInfo, LanStatus, LocalBlobProvider,
-    NoopBlobProvider,
+    LanDiscoverySource, LanEvent, LanFileFrameEvent, LanHandle, LanNode, LanPeerInfo, LanStatus,
+    LocalBlobProvider, NoopBlobProvider,
 };
 pub use protocol::{
-    BLOB_CHUNK_SIZE, ClientAuth, ClientHello, LanFrame, MAX_HANDSHAKE_FRAME_BYTES,
-    ServerAuthResult, ServerHello,
+    BLOB_CHUNK_SIZE, ClientAuth, ClientHello, FileOfferEntry, FileOfferPayload, LanFrame,
+    MAX_HANDSHAKE_FRAME_BYTES, ServerAuthResult, ServerHello,
 };
 pub use transport::{
     DEFAULT_HANDSHAKE_TIMEOUT, EncryptedReader, EncryptedStream, EncryptedWriter, PeerIdentity,

@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use palex_protocol::MAX_BLOB_BYTES;
+use palex_protocol::{MAX_BLOB_BYTES, MAX_RELAY_FILE_BYTES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -45,6 +45,13 @@ pub(crate) fn build_router_from_state(state: Arc<RelayState>) -> Router {
         .route(
             "/blobs/{*sha256}",
             put(put_blob)
+                .head(head_blob)
+                .get(get_blob)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/files/{*sha256}",
+            put(put_file)
                 .head(head_blob)
                 .get(get_blob)
                 .layer(DefaultBodyLimit::disable()),
@@ -103,9 +110,28 @@ async fn put_blob(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<BlobUploadResponse>, ApiError> {
+    put_content_with_limit(state, sha256, headers, body, MAX_BLOB_BYTES).await
+}
+
+async fn put_file(
+    State(state): State<Arc<RelayState>>,
+    Path(sha256): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<BlobUploadResponse>, ApiError> {
+    put_content_with_limit(state, sha256, headers, body, MAX_RELAY_FILE_BYTES).await
+}
+
+async fn put_content_with_limit(
+    state: Arc<RelayState>,
+    sha256: String,
+    headers: HeaderMap,
+    body: Body,
+    protocol_cap_bytes: u64,
+) -> Result<Json<BlobUploadResponse>, ApiError> {
     validate_digest_param(&sha256)?;
 
-    let max_upload_bytes = MAX_BLOB_BYTES.min(state.config.max_blob_bytes);
+    let max_upload_bytes = protocol_cap_bytes.min(state.config.max_blob_bytes);
 
     if let Some(raw_len) = headers.get(CONTENT_LENGTH)
         && let Ok(len_str) = raw_len.to_str()

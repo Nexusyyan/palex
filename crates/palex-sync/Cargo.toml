@@ -14,7 +14,7 @@ hkdf = "0.12"
 hmac = "0.12"
 http = "1"
 palex-protocol = { path = "../palex-protocol" }
-reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -22,8 +22,9 @@ sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
 subtle = "2"
 thiserror = { workspace = true }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+tokio-util = { workspace = true, features = ["io"] }
 url = "2"
 zeroize = "1"
 

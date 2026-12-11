@@ -1,6 +1,8 @@
 //! Handshake messages and compact binary-safe wire frames for Palex LAN P2P sync.
 
-use palex_protocol::{ClipItem, DevicePlatform, MAX_BLOB_BYTES};
+use palex_protocol::{
+    ClipItem, DevicePlatform, FileTransferSourceMode, MAX_BLOB_BYTES, MAX_FILE_TRANSFER_ITEMS,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::config::validate_sha256_hex;
@@ -16,6 +18,12 @@ pub const BLOB_CHUNK_SIZE: usize = 256 * 1024;
 /// Maximum UTF-8 byte length accepted for a `DeleteItem` identifier.
 pub const MAX_DELETE_ID_BYTES: usize = 256;
 
+/// Maximum UTF-8 byte length accepted for a `transfer_id` in LAN file transfer frames.
+pub const MAX_TRANSFER_ID_BYTES: usize = 128;
+
+/// Maximum UTF-8 byte length accepted for rejection/cancellation reason strings.
+pub const MAX_TRANSFER_REASON_BYTES: usize = 512;
+
 const TAG_PUSH_ITEM: u8 = 0x01;
 const TAG_DELETE_ITEM: u8 = 0x02;
 const TAG_BLOB_REQUEST: u8 = 0x03;
@@ -23,8 +31,38 @@ const TAG_BLOB_CHUNK: u8 = 0x04;
 const TAG_BLOB_NOT_FOUND: u8 = 0x05;
 const TAG_PING: u8 = 0x06;
 const TAG_PONG: u8 = 0x07;
+const TAG_FILE_OFFER: u8 = 0x10;
+const TAG_FILE_ACCEPT: u8 = 0x11;
+const TAG_FILE_REJECT: u8 = 0x12;
+const TAG_FILE_CHUNK: u8 = 0x13;
+const TAG_FILE_COMPLETE: u8 = 0x14;
+const TAG_FILE_CANCEL: u8 = 0x15;
+const TAG_FILE_PULL_REQUEST: u8 = 0x16;
 
 const FLAG_IS_LAST: u8 = 0x01;
+
+/// Single file metadata entry carried inside [`LanFrame::FileOffer`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOfferEntry {
+    pub file_index: u32,
+    pub file_name: String,
+    pub byte_size: u64,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// Batch metadata payload carried inside [`LanFrame::FileOffer`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOfferPayload {
+    pub transfer_id: String,
+    pub source_mode: FileTransferSourceMode,
+    pub auto_accept: bool,
+    pub total_bytes: u64,
+    pub files: Vec<FileOfferEntry>,
+}
 
 /// First handshake message sent by the connecting peer (`Client -> Server`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,9 +133,66 @@ pub enum LanFrame {
     Pong {
         ts_ms: i64,
     },
+    FileOffer {
+        offer: FileOfferPayload,
+    },
+    FileAccept {
+        transfer_id: String,
+        file_index: u32,
+        offset: u64,
+    },
+    FileReject {
+        transfer_id: String,
+        reason: String,
+    },
+    FileChunk {
+        transfer_id: String,
+        file_index: u32,
+        offset: u64,
+        total_size: u64,
+        is_last: bool,
+        data: Vec<u8>,
+    },
+    FileComplete {
+        transfer_id: String,
+        file_index: u32,
+        sha256: String,
+    },
+    FileCancel {
+        transfer_id: String,
+        reason: String,
+    },
+    FilePullRequest {
+        transfer_id: String,
+        file_index: u32,
+    },
 }
 
 impl LanFrame {
+    /// Returns true if this frame belongs to the streaming file-transfer extension (`0x10..=0x16`).
+    pub fn is_file_frame(&self) -> bool {
+        matches!(
+            self,
+            Self::FileOffer { .. }
+                | Self::FileAccept { .. }
+                | Self::FileReject { .. }
+                | Self::FileChunk { .. }
+                | Self::FileComplete { .. }
+                | Self::FileCancel { .. }
+                | Self::FilePullRequest { .. }
+        )
+    }
+
+    /// Returns true if this frame belongs to the ordered bulk data stream (`blob_tx`).
+    ///
+    /// `FileComplete` MUST share `blob_tx` with `FileChunk` so the prioritized control queue
+    /// (`ctrl_tx`) can never deliver `FileComplete` ahead of buffered trailing chunks.
+    pub fn is_bulk_data(&self) -> bool {
+        matches!(
+            self,
+            Self::BlobChunk { .. } | Self::FileChunk { .. } | Self::FileComplete { .. }
+        )
+    }
     /// Encodes this frame into a compact binary `[1-byte tag][payload]` buffer ready for AEAD encryption.
     pub fn encode(&self) -> Result<Vec<u8>, LanError> {
         let out = match self {
@@ -188,6 +283,108 @@ impl LanFrame {
                 let mut buf = Vec::with_capacity(1 + 8);
                 buf.push(TAG_PONG);
                 buf.extend_from_slice(&ts_ms.to_be_bytes());
+                buf
+            }
+            LanFrame::FileOffer { offer } => {
+                validate_transfer_id(&offer.transfer_id)?;
+                if offer.files.is_empty() || offer.files.len() > MAX_FILE_TRANSFER_ITEMS {
+                    return Err(LanError::Protocol(format!(
+                        "FileOffer file count must be in 1..={MAX_FILE_TRANSFER_ITEMS}"
+                    )));
+                }
+                let json = serde_json::to_vec(offer).map_err(|err| {
+                    LanError::Protocol(format!("failed to encode FileOffer: {err}"))
+                })?;
+                let mut buf = Vec::with_capacity(1 + json.len());
+                buf.push(TAG_FILE_OFFER);
+                buf.extend_from_slice(&json);
+                buf
+            }
+            LanFrame::FileAccept {
+                transfer_id,
+                file_index,
+                offset,
+            } => {
+                validate_transfer_id(transfer_id)?;
+                let mut buf = Vec::with_capacity(1 + 2 + transfer_id.len() + 4 + 8);
+                buf.push(TAG_FILE_ACCEPT);
+                buf.extend_from_slice(&(transfer_id.len() as u16).to_be_bytes());
+                buf.extend_from_slice(transfer_id.as_bytes());
+                buf.extend_from_slice(&file_index.to_be_bytes());
+                buf.extend_from_slice(&offset.to_be_bytes());
+                buf
+            }
+            LanFrame::FileReject {
+                transfer_id,
+                reason,
+            } => encode_transfer_reason_frame(TAG_FILE_REJECT, transfer_id, reason)?,
+            LanFrame::FileChunk {
+                transfer_id,
+                file_index,
+                offset,
+                total_size,
+                is_last,
+                data,
+            } => {
+                validate_transfer_id(transfer_id)?;
+                if data.len() > BLOB_CHUNK_SIZE {
+                    return Err(LanError::Protocol(format!(
+                        "FileChunk data exceeds {BLOB_CHUNK_SIZE} bytes"
+                    )));
+                }
+                if data.is_empty() && (!*is_last || *total_size > 0) {
+                    return Err(LanError::Protocol(
+                        "FileChunk must carry non-empty data unless total_size == 0 and is_last"
+                            .to_string(),
+                    ));
+                }
+                let end = offset.saturating_add(data.len() as u64);
+                if end > *total_size {
+                    return Err(LanError::Protocol(
+                        "FileChunk range exceeds declared total_size".to_string(),
+                    ));
+                }
+                let mut buf =
+                    Vec::with_capacity(1 + 2 + transfer_id.len() + 4 + 8 + 8 + 1 + data.len());
+                buf.push(TAG_FILE_CHUNK);
+                buf.extend_from_slice(&(transfer_id.len() as u16).to_be_bytes());
+                buf.extend_from_slice(transfer_id.as_bytes());
+                buf.extend_from_slice(&file_index.to_be_bytes());
+                buf.extend_from_slice(&offset.to_be_bytes());
+                buf.extend_from_slice(&total_size.to_be_bytes());
+                buf.push(if *is_last { FLAG_IS_LAST } else { 0 });
+                buf.extend_from_slice(data);
+                buf
+            }
+            LanFrame::FileComplete {
+                transfer_id,
+                file_index,
+                sha256,
+            } => {
+                validate_transfer_id(transfer_id)?;
+                validate_digest(sha256)?;
+                let mut buf = Vec::with_capacity(1 + 2 + transfer_id.len() + 4 + 64);
+                buf.push(TAG_FILE_COMPLETE);
+                buf.extend_from_slice(&(transfer_id.len() as u16).to_be_bytes());
+                buf.extend_from_slice(transfer_id.as_bytes());
+                buf.extend_from_slice(&file_index.to_be_bytes());
+                buf.extend_from_slice(sha256.as_bytes());
+                buf
+            }
+            LanFrame::FileCancel {
+                transfer_id,
+                reason,
+            } => encode_transfer_reason_frame(TAG_FILE_CANCEL, transfer_id, reason)?,
+            LanFrame::FilePullRequest {
+                transfer_id,
+                file_index,
+            } => {
+                validate_transfer_id(transfer_id)?;
+                let mut buf = Vec::with_capacity(1 + 2 + transfer_id.len() + 4);
+                buf.push(TAG_FILE_PULL_REQUEST);
+                buf.extend_from_slice(&(transfer_id.len() as u16).to_be_bytes());
+                buf.extend_from_slice(transfer_id.as_bytes());
+                buf.extend_from_slice(&file_index.to_be_bytes());
                 buf
             }
         };
@@ -307,6 +504,120 @@ impl LanFrame {
                     ts_ms: read_i64_be(payload),
                 })
             }
+            TAG_FILE_OFFER => {
+                let offer: FileOfferPayload = serde_json::from_slice(payload).map_err(|err| {
+                    LanError::Protocol(format!("invalid FileOffer JSON payload: {err}"))
+                })?;
+                validate_transfer_id(&offer.transfer_id)?;
+                if offer.files.is_empty() || offer.files.len() > MAX_FILE_TRANSFER_ITEMS {
+                    return Err(LanError::Protocol(format!(
+                        "FileOffer file count must be in 1..={MAX_FILE_TRANSFER_ITEMS}"
+                    )));
+                }
+                Ok(LanFrame::FileOffer { offer })
+            }
+            TAG_FILE_ACCEPT => {
+                let (transfer_id, rest) = decode_transfer_id_prefix(payload)?;
+                if rest.len() != 12 {
+                    return Err(LanError::Protocol(
+                        "invalid FileAccept payload length".to_string(),
+                    ));
+                }
+                let file_index = read_u32_be(&rest[0..4]);
+                let offset = read_u64_be(&rest[4..12]);
+                Ok(LanFrame::FileAccept {
+                    transfer_id,
+                    file_index,
+                    offset,
+                })
+            }
+            TAG_FILE_REJECT => {
+                let (transfer_id, reason) = decode_transfer_reason_payload(payload)?;
+                Ok(LanFrame::FileReject {
+                    transfer_id,
+                    reason,
+                })
+            }
+            TAG_FILE_CHUNK => {
+                let (transfer_id, rest) = decode_transfer_id_prefix(payload)?;
+                const FIXED_LEN: usize = 4 + 8 + 8 + 1;
+                if rest.len() < FIXED_LEN {
+                    return Err(LanError::Protocol(
+                        "FileChunk payload shorter than header".to_string(),
+                    ));
+                }
+                let file_index = read_u32_be(&rest[0..4]);
+                let offset = read_u64_be(&rest[4..12]);
+                let total_size = read_u64_be(&rest[12..20]);
+                let flags = rest[20];
+                if (flags & !FLAG_IS_LAST) != 0 {
+                    return Err(LanError::Protocol(
+                        "FileChunk contains unknown flag bits".to_string(),
+                    ));
+                }
+                let data = rest[FIXED_LEN..].to_vec();
+                let is_last = (flags & FLAG_IS_LAST) != 0;
+                if data.len() > BLOB_CHUNK_SIZE {
+                    return Err(LanError::Protocol(format!(
+                        "FileChunk data exceeds {BLOB_CHUNK_SIZE} bytes"
+                    )));
+                }
+                if data.is_empty() && (!is_last || total_size > 0) {
+                    return Err(LanError::Protocol(
+                        "FileChunk must carry non-empty data unless total_size == 0 and is_last"
+                            .to_string(),
+                    ));
+                }
+                let end = offset.saturating_add(data.len() as u64);
+                if end > total_size {
+                    return Err(LanError::Protocol(
+                        "FileChunk range exceeds declared total_size".to_string(),
+                    ));
+                }
+                Ok(LanFrame::FileChunk {
+                    transfer_id,
+                    file_index,
+                    offset,
+                    total_size,
+                    is_last,
+                    data,
+                })
+            }
+            TAG_FILE_COMPLETE => {
+                let (transfer_id, rest) = decode_transfer_id_prefix(payload)?;
+                if rest.len() != 4 + 64 {
+                    return Err(LanError::Protocol(
+                        "invalid FileComplete payload length".to_string(),
+                    ));
+                }
+                let file_index = read_u32_be(&rest[0..4]);
+                let sha256 = parse_digest_slice(&rest[4..68])?;
+                Ok(LanFrame::FileComplete {
+                    transfer_id,
+                    file_index,
+                    sha256,
+                })
+            }
+            TAG_FILE_CANCEL => {
+                let (transfer_id, reason) = decode_transfer_reason_payload(payload)?;
+                Ok(LanFrame::FileCancel {
+                    transfer_id,
+                    reason,
+                })
+            }
+            TAG_FILE_PULL_REQUEST => {
+                let (transfer_id, rest) = decode_transfer_id_prefix(payload)?;
+                if rest.len() != 4 {
+                    return Err(LanError::Protocol(
+                        "invalid FilePullRequest payload length".to_string(),
+                    ));
+                }
+                let file_index = read_u32_be(&rest[0..4]);
+                Ok(LanFrame::FilePullRequest {
+                    transfer_id,
+                    file_index,
+                })
+            }
             other => Err(LanError::Protocol(format!(
                 "unknown LAN frame tag 0x{other:02x}"
             ))),
@@ -337,10 +648,78 @@ fn decode_blob_id_payload(payload: &[u8], kind: &str) -> Result<(u64, String), L
     Ok((request_id, sha256))
 }
 
+fn read_u32_be(slice: &[u8]) -> u32 {
+    let mut arr = [0u8; 4];
+    arr.copy_from_slice(&slice[..4]);
+    u32::from_be_bytes(arr)
+}
+
 fn read_u64_be(slice: &[u8]) -> u64 {
     let mut arr = [0u8; 8];
     arr.copy_from_slice(&slice[..8]);
     u64::from_be_bytes(arr)
+}
+
+fn validate_transfer_id(id: &str) -> Result<(), LanError> {
+    if id.trim().is_empty() || id.len() > MAX_TRANSFER_ID_BYTES {
+        return Err(LanError::Protocol(format!(
+            "transfer_id must be non-empty and <= {MAX_TRANSFER_ID_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn decode_transfer_id_prefix(payload: &[u8]) -> Result<(String, &[u8]), LanError> {
+    if payload.len() < 2 {
+        return Err(LanError::Protocol(
+            "file frame missing transfer_id length prefix".to_string(),
+        ));
+    }
+    let tid_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+    if tid_len == 0 || tid_len > MAX_TRANSFER_ID_BYTES || payload.len() < 2 + tid_len {
+        return Err(LanError::Protocol("invalid transfer_id prefix".to_string()));
+    }
+    let tid = std::str::from_utf8(&payload[2..2 + tid_len])
+        .map_err(|_| LanError::Protocol("transfer_id is not valid UTF-8".to_string()))?
+        .to_string();
+    validate_transfer_id(&tid)?;
+    Ok((tid, &payload[2 + tid_len..]))
+}
+
+fn encode_transfer_reason_frame(
+    tag: u8,
+    transfer_id: &str,
+    reason: &str,
+) -> Result<Vec<u8>, LanError> {
+    validate_transfer_id(transfer_id)?;
+    let trimmed = if reason.len() > MAX_TRANSFER_REASON_BYTES {
+        let mut end = MAX_TRANSFER_REASON_BYTES;
+        while end > 0 && !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        &reason[..end]
+    } else {
+        reason
+    };
+    let mut buf = Vec::with_capacity(1 + 2 + transfer_id.len() + trimmed.len());
+    buf.push(tag);
+    buf.extend_from_slice(&(transfer_id.len() as u16).to_be_bytes());
+    buf.extend_from_slice(transfer_id.as_bytes());
+    buf.extend_from_slice(trimmed.as_bytes());
+    Ok(buf)
+}
+
+fn decode_transfer_reason_payload(payload: &[u8]) -> Result<(String, String), LanError> {
+    let (transfer_id, rest) = decode_transfer_id_prefix(payload)?;
+    if rest.len() > MAX_TRANSFER_REASON_BYTES {
+        return Err(LanError::Protocol(
+            "file transfer reason exceeds limit".to_string(),
+        ));
+    }
+    let reason = std::str::from_utf8(rest)
+        .map_err(|_| LanError::Protocol("file transfer reason is not valid UTF-8".to_string()))?
+        .to_string();
+    Ok((transfer_id, reason))
 }
 
 fn read_i64_be(slice: &[u8]) -> i64 {
@@ -556,5 +935,63 @@ mod tests {
         assert!(encoded.len() < 256);
         let decoded: ClientHello = serde_json::from_slice(&encoded).expect("decode hello");
         assert_eq!(decoded, hello);
+    }
+
+    #[test]
+    fn file_transfer_frames_roundtrip_including_large_declared_totals() {
+        let frames = vec![
+            LanFrame::FileOffer {
+                offer: FileOfferPayload {
+                    transfer_id: "xfer-123".to_string(),
+                    source_mode: FileTransferSourceMode::ExplicitSend,
+                    auto_accept: true,
+                    total_bytes: 5 * 1024 * 1024 * 1024,
+                    files: vec![FileOfferEntry {
+                        file_index: 0,
+                        file_name: "video.mkv".to_string(),
+                        byte_size: 5 * 1024 * 1024 * 1024,
+                        mime: "video/x-matroska".to_string(),
+                        sha256: None,
+                    }],
+                },
+            },
+            LanFrame::FileAccept {
+                transfer_id: "xfer-123".to_string(),
+                file_index: 0,
+                offset: 0,
+            },
+            LanFrame::FileChunk {
+                transfer_id: "xfer-123".to_string(),
+                file_index: 0,
+                offset: 2 * 1024 * 1024 * 1024,
+                total_size: 5 * 1024 * 1024 * 1024,
+                is_last: false,
+                data: vec![0x5au8; 4096],
+            },
+            LanFrame::FileComplete {
+                transfer_id: "xfer-123".to_string(),
+                file_index: 0,
+                sha256: sha256_hex(b"ok"),
+            },
+            LanFrame::FileReject {
+                transfer_id: "xfer-123".to_string(),
+                reason: "disk full".to_string(),
+            },
+            LanFrame::FileCancel {
+                transfer_id: "xfer-123".to_string(),
+                reason: "user cancelled".to_string(),
+            },
+            LanFrame::FilePullRequest {
+                transfer_id: "xfer-123".to_string(),
+                file_index: 0,
+            },
+        ];
+
+        for frame in frames {
+            assert!(frame.is_file_frame());
+            let encoded = frame.encode().expect("encode file frame");
+            let decoded = LanFrame::decode(&encoded).expect("decode file frame");
+            assert_eq!(decoded, frame);
+        }
     }
 }
