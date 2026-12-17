@@ -3389,13 +3389,79 @@ html.palex-runtime-tauri[data-view="palette"] .palex-toast {
 }
 
 .palex-update-notes {
+  --rn-scrollbar-thumb: var(--ui-text-tertiary);
+  --rn-scrollbar-track: transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   font-size: 12.5px;
   line-height: 1.55;
   color: var(--ui-text-secondary);
-  white-space: pre-line;
-  max-height: 112px;
+  max-height: 200px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rn-scrollbar-thumb) var(--rn-scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .palex-update-notes {
+    scrollbar-width: auto;
+  }
+
+  .palex-update-notes::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .palex-update-notes::-webkit-scrollbar-thumb {
+    background: var(--rn-scrollbar-thumb);
+    border-radius: 9999px;
+  }
+
+  .palex-update-notes::-webkit-scrollbar-track {
+    background: var(--rn-scrollbar-track);
+  }
+}
+
+.palex-update-notes--empty {
+  color: var(--ui-text-tertiary);
+}
+
+.palex-rn-heading {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ui-text-primary);
+}
+
+.palex-rn-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.palex-rn-para {
+  margin: 0;
+}
+
+.palex-rn-strong {
+  font-weight: 600;
+  color: var(--ui-text-primary);
+}
+
+.palex-rn-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--ui-bg-subtle);
+  border: 1px solid var(--ui-border-subtle);
+  color: var(--ui-text-primary);
 }
 
 .palex-update-progress {

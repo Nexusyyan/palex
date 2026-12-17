@@ -580,6 +580,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download all platform release artifacts
         uses: actions/download-artifact@v4
@@ -590,6 +592,7 @@ jobs:
       - name: Generate unified SHA256SUMS.txt and release notes
         env:
           RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tag="${RELEASE_TAG}"
@@ -626,7 +629,7 @@ jobs:
             awk -v name="$1" '$2 == name { print tolower($1) }' release-artifacts/SHA256SUMS.txt
           }
 
-          cat > release-notes.md <<EOF
+          cat > release-downloads.md <<EOF
           ### Downloads
 
           | Package | Platform | Description | SHA-256 |
@@ -639,6 +642,92 @@ jobs:
           | \`${relay_win_exe}\` | Windows (x64) | Standalone \`palex-relay\` private sync relay server binary. | \`$(get_hash "${relay_win_exe}")\` |
 
           > Built transparently from source via GitHub Actions (\`macos-latest\`, \`windows-latest\`, \`ubuntu-latest\`). Verify downloads against \`SHA256SUMS.txt\`.
+          EOF
+
+          node - <<'EOF'
+          const { execFileSync } = require("node:child_process");
+          const fs = require("node:fs");
+
+          const tag = process.env.RELEASE_TAG || "";
+          const repo = process.env.GH_REPO || "";
+          const headSha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+          const tags = execFileSync("git", ["tag", "--merged", "HEAD", "--sort=-v:refname"], { encoding: "utf8" })
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter((s) => /^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(s) && s !== tag);
+
+          let prevTag = "";
+          for (const candidate of tags) {
+            const candidateSha = execFileSync("git", ["rev-parse", `${candidate}^{commit}`], { encoding: "utf8" }).trim();
+            if (candidateSha !== headSha) {
+              prevTag = candidate;
+              break;
+            }
+          }
+
+          const range = prevTag ? `${prevTag}..HEAD` : "HEAD";
+          const rawLog = execFileSync(
+            "git",
+            ["log", range, "--no-merges", "--max-count=50", "--pretty=format:%h%x09%s"],
+            { encoding: "utf8" }
+          ).trim();
+
+          const allCommits = rawLog
+            ? rawLog.split(/\r?\n/).map((line) => {
+                const idx = line.indexOf("\t");
+                const sha = idx >= 0 ? line.slice(0, idx).trim() : "";
+                const rawSubject = idx >= 0 ? line.slice(idx + 1).trim() : line.trim();
+                const subject = rawSubject.replace(/\s*\[(skip ci|ci skip)\]\s*/gi, " ").trim();
+                return { sha, subject };
+              }).filter((c) => c.subject.length > 0)
+            : [];
+
+          const isNoise = (subject) =>
+            /^chore\(release\)\s*:/i.test(subject) ||
+            /^release\s*:\s*v?\d+\.\d+\.\d+/i.test(subject) ||
+            /^bump version to v?\d+\.\d+\.\d+/i.test(subject);
+
+          const filtered = allCommits.filter((c) => !isNoise(c.subject));
+          const commits = filtered.length > 0 ? filtered : allCommits;
+
+          const groups = [
+            { title: "Features", types: new Set(["feat"]), items: [] },
+            { title: "Fixes", types: new Set(["fix"]), items: [] },
+            { title: "Improvements", types: new Set(["perf", "refactor"]), items: [] },
+            { title: "Other Changes", types: null, items: [] },
+          ];
+
+          for (const { sha, subject } of commits) {
+            const m = subject.match(/^([a-z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$/i);
+            const type = m ? m[1].toLowerCase() : "";
+            const scope = m && m[2] ? m[2].trim() : "";
+            const breaking = m && m[3] ? "**[BREAKING]** " : "";
+            const desc = m ? m[4].trim() : subject;
+            const bullet = scope
+              ? `- ${breaking}**${scope}**: ${desc} (\`${sha}\`)`
+              : `- ${breaking}${desc} (\`${sha}\`)`;
+            const bucket = groups.find((g) => g.types && g.types.has(type)) || groups[groups.length - 1];
+            bucket.items.push(bullet);
+          }
+
+          const changelogLines = ["### What's Changed", ""];
+          let hasBullets = false;
+          for (const g of groups) {
+            if (g.items.length === 0) continue;
+            hasBullets = true;
+            changelogLines.push(`#### ${g.title}`);
+            changelogLines.push(...g.items);
+            changelogLines.push("");
+          }
+          if (!hasBullets) {
+            changelogLines.push(`- Maintenance release (${tag}).`, "");
+          }
+          if (prevTag && repo) {
+            changelogLines.push(`**Full Changelog**: https://github.com/${repo}/compare/${prevTag}...${tag}`, "");
+          }
+
+          const downloads = fs.readFileSync("release-downloads.md", "utf8");
+          fs.writeFileSync("release-notes.md", changelogLines.join("\n") + "\n" + downloads, "utf8");
           EOF
 
           cat release-artifacts/SHA256SUMS.txt
@@ -672,7 +761,6 @@ jobs:
               "${assets[@]}"
               --title "${APP_DISPLAY_NAME} ${tag}"
               --notes-file release-notes.md
-              --generate-notes
               --target "${GITHUB_SHA}"
             )
             if [[ "${tag}" == *-* ]]; then

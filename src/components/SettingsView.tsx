@@ -55,6 +55,7 @@ import {
 import { BrandLogo } from "./BrandLogo";
 import { ExtensionsSettingsSection } from "./ExtensionsSettingsSection";
 import { FileTransferSettingsSection } from "./FileTransferSettingsSection";
+import { ReleaseNotesContent } from "./ReleaseNotesContent";
 import { SegmentedControl } from "./SegmentedControl";
 
 const PAIRING_KEY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
@@ -1156,10 +1157,10 @@ export function SettingsView({
                             </div>
                           </div>
 
-                          <div className="palex-update-notes">
-                            {updateStatus.releaseNotes?.trim() ||
-                              t("settings.generalFields.updatesNotesFallback")}
-                          </div>
+                          <ReleaseNotesContent
+                            raw={updateStatus.releaseNotes}
+                            fallback={t("settings.generalFields.updatesNotesFallback")}
+                          />
 
                           {(updateStatus.phase === "downloading" ||
                             updateStatus.phase === "verifying" ||
