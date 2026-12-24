@@ -345,6 +345,7 @@ fn present_existing_palette_window(app: &AppHandle, window: &tauri::WebviewWindo
     let (should_clear, refresh_needed, sync_refresh_needed) = if was_visible {
         (false, false, false)
     } else if let Some(state) = app.try_state::<Arc<DesktopState>>() {
+        state.maybe_spawn_stale_app_refresh(true);
         (
             state.take_should_clear_on_palette_open(),
             state.take_palette_clipboard_dirty(),
@@ -385,6 +386,7 @@ fn ensure_and_show_palette_window(app: &AppHandle) {
         return;
     };
     if let Some(state) = app.try_state::<Arc<DesktopState>>() {
+        state.maybe_spawn_stale_app_refresh(true);
         let _ = state.take_should_clear_on_palette_open();
         state.clear_palette_dirty_flags();
     }
@@ -702,6 +704,9 @@ pub async fn search_palette(
     query_id: Option<u64>,
     scope: Option<String>,
 ) -> Result<PaletteSearchResponse, String> {
+    if matches!(tab, PaletteTab::All | PaletteTab::Apps) {
+        state.inner().maybe_spawn_stale_app_refresh(false);
+    }
     let limit = limit.unwrap_or(50);
     let offset = offset.unwrap_or(0);
     state

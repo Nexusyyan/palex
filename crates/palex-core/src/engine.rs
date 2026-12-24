@@ -1,18 +1,23 @@
 //! Unified local launcher facade combining apps, commands, calculator,
-//! fuzzy ranking, frecency weighting, and bounded icon disk caching.
+//! tiered fuzzy/Pinyin/typo ranking, frecency weighting, directory mtime
+//! staleness detection, and bounded icon disk caching.
 
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
 use crate::app_provider::{
-    AppEntry, default_app_directories, launch_application, scan_app_directories,
+    AppEntry, default_app_directories, is_generic_bundle_segment, launch_application,
+    scan_app_directories,
 };
 use crate::calculator::evaluate_expression;
 use crate::command_provider::{BuiltinCommand, builtin_commands};
 use crate::frecency::{FrecencyStore, current_epoch_ms};
-use crate::fuzzy::fuzzy_score_text;
+use crate::fuzzy::{fuzzy_score_text, fuzzy_score_text_tolerant};
 use crate::icon_cache::IconCache;
+use crate::pinyin_index::build_pinyin_aliases;
 use crate::{CoreError, ResultCategory};
 
 const CALCULATOR_PINNED_SCORE: u32 = 10_000;
@@ -49,6 +54,22 @@ pub struct ScoredPaletteEntry {
 struct IndexedApp {
     entry: AppEntry,
     icon_path: Option<String>,
+    pinyin_aliases: Vec<String>,
+    bundle_tokens: Vec<String>,
+    folder_keyword: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedCommand {
+    cmd: BuiltinCommand,
+    pinyin_aliases: Vec<String>,
+}
+
+/// Pre-scanned application batch built off-lock before being swapped into [`LauncherEngine`].
+#[derive(Debug, Clone)]
+pub struct PreparedAppIndex {
+    apps: Vec<IndexedApp>,
+    fingerprint: u64,
 }
 
 /// Stateful local launcher engine holding indexed apps, commands, frecency, and icon cache.
@@ -56,9 +77,11 @@ struct IndexedApp {
 pub struct LauncherEngine {
     apps: Vec<IndexedApp>,
     commands: Vec<BuiltinCommand>,
+    indexed_commands: Vec<IndexedCommand>,
     frecency: FrecencyStore,
     icon_cache: Option<IconCache>,
     app_dirs: Vec<PathBuf>,
+    app_dirs_fingerprint: Option<u64>,
 }
 
 impl LauncherEngine {
@@ -74,35 +97,90 @@ impl LauncherEngine {
         icon_cache: Option<IconCache>,
         frecency: FrecencyStore,
     ) -> Self {
+        let commands = builtin_commands();
+        let indexed_commands = commands
+            .iter()
+            .cloned()
+            .map(|cmd| {
+                let mut pinyin_aliases = Vec::new();
+                collect_pinyin_aliases(&mut pinyin_aliases, &cmd.title);
+                for kw in &cmd.keywords {
+                    collect_pinyin_aliases(&mut pinyin_aliases, kw);
+                }
+                IndexedCommand {
+                    cmd,
+                    pinyin_aliases,
+                }
+            })
+            .collect();
+
         Self {
             apps: Vec::new(),
-            commands: builtin_commands(),
+            commands,
+            indexed_commands,
             frecency,
             icon_cache,
             app_dirs,
+            app_dirs_fingerprint: None,
         }
+    }
+
+    /// Returns a cloned snapshot of configured app directories and icon cache so callers can
+    /// execute [`Self::prepare_app_scan`] off-lock without blocking interactive searches.
+    pub fn scan_snapshot(&self) -> (Vec<PathBuf>, Option<IconCache>) {
+        (self.app_dirs.clone(), self.icon_cache.clone())
+    }
+
+    /// Scans `app_dirs`, resolves cached 64px icons, and precomputes Pinyin/metadata search
+    /// tokens entirely off-lock. Pass the result to [`Self::apply_prepared_apps`].
+    pub fn prepare_app_scan(
+        app_dirs: &[PathBuf],
+        icon_cache: Option<&IconCache>,
+    ) -> PreparedAppIndex {
+        // Capture fingerprint BEFORE walking directories so any concurrent install during the
+        // scan is still detected as stale on the next open.
+        let fingerprint = compute_app_dirs_fingerprint(app_dirs);
+        let discovered = scan_app_directories(app_dirs);
+        let apps = discovered
+            .into_iter()
+            .map(|entry| build_indexed_app(entry, icon_cache))
+            .collect();
+        PreparedAppIndex { apps, fingerprint }
+    }
+
+    /// Atomically swaps in a pre-scanned [`PreparedAppIndex`] and returns the new app count.
+    pub fn apply_prepared_apps(&mut self, prepared: PreparedAppIndex) -> usize {
+        self.apps = prepared.apps;
+        self.app_dirs_fingerprint = Some(prepared.fingerprint);
+        self.apps.len()
     }
 
     /// Rescans configured application directories and caches 64px icons on disk.
     /// Returns the total number of indexed applications.
     pub fn refresh_apps(&mut self) -> usize {
-        let discovered = scan_app_directories(&self.app_dirs);
-        self.set_apps(discovered);
-        self.apps.len()
+        let prepared = Self::prepare_app_scan(&self.app_dirs, self.icon_cache.as_ref());
+        self.apply_prepared_apps(prepared)
+    }
+
+    /// Returns `true` when any configured application root directory (or immediate subfolder)
+    /// changed `mtime` since the last scan. Performs only lightweight filesystem metadata checks
+    /// with zero background timers.
+    pub fn app_index_is_stale(&self) -> bool {
+        if self.app_dirs.is_empty() {
+            return false;
+        }
+        let Some(prev) = self.app_dirs_fingerprint else {
+            return false;
+        };
+        compute_app_dirs_fingerprint(&self.app_dirs) != prev
     }
 
     /// Replaces the indexed application list directly (resolving cached icons if configured).
     pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
+        let icon_cache = self.icon_cache.as_ref();
         self.apps = apps
             .into_iter()
-            .map(|entry| {
-                let icon_path = self
-                    .icon_cache
-                    .as_ref()
-                    .and_then(|cache| cache.resolve_app_icon_best_effort(&entry))
-                    .map(|p| p.to_string_lossy().into_owned());
-                IndexedApp { entry, icon_path }
-            })
+            .map(|entry| build_indexed_app(entry, icon_cache))
             .collect();
     }
 
@@ -232,7 +310,7 @@ impl LauncherEngine {
                         calculator_value: None,
                     });
                 } else if let Some((fuzzy_score, match_indices)) =
-                    score_candidate(trimmed, &app.name, &subtitle, &app.keywords)
+                    score_app_candidate(trimmed, indexed, &subtitle)
                 {
                     results.push(ScoredPaletteEntry {
                         id: app.id.clone(),
@@ -252,7 +330,8 @@ impl LauncherEngine {
 
         // 3. Built-in commands.
         if matches!(filter, SearchFilter::All | SearchFilter::Commands) {
-            for cmd in &self.commands {
+            for indexed_cmd in &self.indexed_commands {
+                let cmd = &indexed_cmd.cmd;
                 let boost = self.frecency.score_boost_at(&cmd.id, now_ms);
 
                 if is_empty_query {
@@ -269,7 +348,7 @@ impl LauncherEngine {
                         calculator_value: None,
                     });
                 } else if let Some((fuzzy_score, match_indices)) =
-                    score_candidate(trimmed, &cmd.title, &cmd.subtitle, &cmd.keywords)
+                    score_command_candidate(trimmed, indexed_cmd)
                 {
                     results.push(ScoredPaletteEntry {
                         id: cmd.id.clone(),
@@ -307,6 +386,147 @@ impl LauncherEngine {
     }
 }
 
+fn build_indexed_app(entry: AppEntry, icon_cache: Option<&IconCache>) -> IndexedApp {
+    let icon_path = icon_cache
+        .and_then(|cache| cache.resolve_app_icon_best_effort(&entry))
+        .map(|p| p.to_string_lossy().into_owned());
+
+    let mut pinyin_aliases = Vec::new();
+    collect_pinyin_aliases(&mut pinyin_aliases, &entry.name);
+    for kw in &entry.keywords {
+        collect_pinyin_aliases(&mut pinyin_aliases, kw);
+    }
+
+    let mut bundle_tokens = Vec::new();
+    if let Some(ref bid) = entry.bundle_id {
+        for seg in bid.split('.') {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() || is_generic_bundle_segment(trimmed) {
+                continue;
+            }
+            if trimmed.eq_ignore_ascii_case(&entry.name)
+                || entry
+                    .keywords
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(trimmed))
+                || bundle_tokens
+                    .iter()
+                    .any(|k: &String| k.eq_ignore_ascii_case(trimmed))
+            {
+                continue;
+            }
+            bundle_tokens.push(trimmed.to_string());
+        }
+    }
+
+    let folder_keyword = entry
+        .path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().trim().to_string())
+        .filter(|folder| !is_generic_app_folder(folder))
+        .filter(|folder| {
+            !folder.eq_ignore_ascii_case(&entry.name)
+                && !entry
+                    .keywords
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(folder))
+        });
+
+    IndexedApp {
+        entry,
+        icon_path,
+        pinyin_aliases,
+        bundle_tokens,
+        folder_keyword,
+    }
+}
+
+fn collect_pinyin_aliases(out: &mut Vec<String>, text: &str) {
+    for alias in build_pinyin_aliases(text) {
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&alias)) {
+            out.push(alias);
+        }
+    }
+}
+
+fn is_generic_app_folder(folder: &str) -> bool {
+    let lower = folder.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "applications" | "programs" | "start menu" | "coreservices" | "system" | "users"
+    )
+}
+
+/// Computes a deterministic 64-bit FNV-1a fingerprint over configured app root directories
+/// (and immediate non-`.app` subdirectories) using lightweight filesystem `mtime` metadata.
+pub fn compute_app_dirs_fingerprint(dirs: &[PathBuf]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for root in dirs {
+        hash_path_mtime(&mut hash, root);
+        // If `root` is a directory (not a direct `.app` bundle like `Finder.app`), also hash
+        // immediate non-`.app` subdirectories so nested Start Menu vendor folders and
+        // `/Applications/Utilities` trigger auto-refresh when updated.
+        let is_bundle = root
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+        if !is_bundle && let Ok(entries) = fs::read_dir(root) {
+            let mut subdirs: Vec<PathBuf> = Vec::new();
+            let mut entry_count: u64 = 0;
+            for entry in entries.flatten() {
+                entry_count += 1;
+                let path = entry.path();
+                let is_child_bundle = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+                if !is_child_bundle
+                    && let Ok(ft) = entry.file_type()
+                    && ft.is_dir()
+                {
+                    subdirs.push(path);
+                }
+            }
+            fnv_mix_u64(&mut hash, entry_count);
+            subdirs.sort();
+            for sub in subdirs {
+                hash_path_mtime(&mut hash, &sub);
+            }
+        }
+    }
+    hash
+}
+
+fn hash_path_mtime(hash: &mut u64, path: &Path) {
+    fnv_mix_bytes(hash, path.to_string_lossy().as_bytes());
+    match fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(mtime) => {
+            fnv_mix_u64(hash, 1);
+            let nanos = mtime
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            fnv_mix_u64(hash, nanos as u64);
+            fnv_mix_u64(hash, (nanos >> 64) as u64);
+        }
+        Err(_) => {
+            fnv_mix_u64(hash, 0);
+        }
+    }
+}
+
+fn fnv_mix_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+fn fnv_mix_u64(hash: &mut u64, value: u64) {
+    fnv_mix_bytes(hash, &value.to_le_bytes());
+}
+
 fn empty_query_category_rank(category: ResultCategory) -> u8 {
     match category {
         ResultCategory::Calculator => 0,
@@ -316,42 +536,119 @@ fn empty_query_category_rank(category: ResultCategory) -> u8 {
     }
 }
 
-fn score_candidate(
+fn score_app_candidate(
     query: &str,
-    title: &str,
+    indexed: &IndexedApp,
     subtitle: &str,
-    keywords: &[String],
 ) -> Option<(u32, Vec<usize>)> {
-    let title_match = fuzzy_score_text(query, title);
+    let app = &indexed.entry;
 
+    // Tier 1 (100%): Direct title match.
+    let title_match = fuzzy_score_text(query, &app.name);
+
+    // Tier 2 (95%): Human-facing aliases (localized Chinese names, bundle stem, non-generic tail,
+    // Windows Start Menu folder keywords).
     let mut best_secondary: u32 = 0;
-    for kw in keywords {
+    for kw in &app.keywords {
         if let Some((kw_score, _)) = fuzzy_score_text(query, kw) {
-            let weighted = (kw_score * 85) / 100;
-            if weighted > best_secondary {
-                best_secondary = weighted;
-            }
+            best_secondary = best_secondary.max((kw_score * 95) / 100);
         }
     }
-    if let Some((sub_score, _)) = fuzzy_score_text(query, subtitle) {
-        let weighted = (sub_score * 70) / 100;
-        if weighted > best_secondary {
-            best_secondary = weighted;
+
+    // Tier 3 (90%): Precomputed Pinyin full & initials aliases.
+    for py in &indexed.pinyin_aliases {
+        if let Some((py_score, _)) = fuzzy_score_text(query, py) {
+            best_secondary = best_secondary.max((py_score * 90) / 100);
         }
+    }
+
+    // Tier 4 (60%): Low-priority metadata fallback (non-generic bundle tokens, non-generic parent
+    // folder, explicit dotted bundle IDs, or explicit path queries containing `/` or `\`).
+    for token in &indexed.bundle_tokens {
+        if let Some((tok_score, _)) = fuzzy_score_text(query, token) {
+            best_secondary = best_secondary.max((tok_score * 60) / 100);
+        }
+    }
+    if let Some(ref folder) = indexed.folder_keyword
+        && let Some((f_score, _)) = fuzzy_score_text(query, folder)
+    {
+        best_secondary = best_secondary.max((f_score * 60) / 100);
+    }
+    if query.contains('.')
+        && let Some(ref bid) = app.bundle_id
+        && let Some((bid_score, _)) = fuzzy_score_text(query, bid)
+    {
+        best_secondary = best_secondary.max((bid_score * 60) / 100);
+    }
+    if (query.contains('/') || query.contains('\\'))
+        && let Some((sub_score, _)) = fuzzy_score_text(query, subtitle)
+    {
+        best_secondary = best_secondary.max((sub_score * 60) / 100);
     }
 
     match title_match {
-        Some((t_score, indices)) if t_score >= best_secondary => Some((t_score, indices)),
-        Some((_, _)) => Some((best_secondary, Vec::new())),
-        None if best_secondary > 0 => Some((best_secondary, Vec::new())),
-        None => None,
+        Some((t_score, indices)) if t_score >= best_secondary => return Some((t_score, indices)),
+        Some(_) => return Some((best_secondary, Vec::new())),
+        None if best_secondary > 0 => return Some((best_secondary, Vec::new())),
+        None => {}
     }
+
+    // Tier 5 (<= 620): Bounded typo-tolerance fallback only when no subsequence match hit.
+    let mut best_typo: u32 = 0;
+    if let Some((typo_title, _)) = fuzzy_score_text_tolerant(query, &app.name) {
+        best_typo = best_typo.max(typo_title);
+    }
+    for kw in &app.keywords {
+        if let Some((typo_kw, _)) = fuzzy_score_text_tolerant(query, kw) {
+            best_typo = best_typo.max((typo_kw * 95) / 100);
+        }
+    }
+    (best_typo > 0).then_some((best_typo, Vec::new()))
+}
+
+fn score_command_candidate(query: &str, indexed: &IndexedCommand) -> Option<(u32, Vec<usize>)> {
+    let cmd = &indexed.cmd;
+    let title_match = fuzzy_score_text(query, &cmd.title);
+
+    let mut best_secondary: u32 = 0;
+    for kw in &cmd.keywords {
+        if let Some((kw_score, _)) = fuzzy_score_text(query, kw) {
+            best_secondary = best_secondary.max((kw_score * 90) / 100);
+        }
+    }
+    for py in &indexed.pinyin_aliases {
+        if let Some((py_score, _)) = fuzzy_score_text(query, py) {
+            best_secondary = best_secondary.max((py_score * 85) / 100);
+        }
+    }
+    if let Some((sub_score, _)) = fuzzy_score_text(query, &cmd.subtitle) {
+        best_secondary = best_secondary.max((sub_score * 70) / 100);
+    }
+
+    match title_match {
+        Some((t_score, indices)) if t_score >= best_secondary => return Some((t_score, indices)),
+        Some(_) => return Some((best_secondary, Vec::new())),
+        None if best_secondary > 0 => return Some((best_secondary, Vec::new())),
+        None => {}
+    }
+
+    // Typo fallback on command title and keywords when no direct match exists.
+    let mut best_typo: u32 = 0;
+    if let Some((typo_title, _)) = fuzzy_score_text_tolerant(query, &cmd.title) {
+        best_typo = best_typo.max(typo_title);
+    }
+    for kw in &cmd.keywords {
+        if let Some((typo_kw, _)) = fuzzy_score_text_tolerant(query, kw) {
+            best_typo = best_typo.max((typo_kw * 90) / 100);
+        }
+    }
+    (best_typo > 0).then_some((best_typo, Vec::new()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command_provider::{CMD_SETTINGS, CMD_TOGGLE_THEME};
+    use crate::command_provider::{CMD_REFRESH_APPS, CMD_SETTINGS, CMD_TOGGLE_THEME};
     use crate::icon_cache::IconCacheConfig;
     use icns::{IconFamily, IconType, PixelFormat};
     use std::fs::{self, File};
@@ -457,7 +754,19 @@ mod tests {
         assert_eq!(theme_results[0].command_id.as_deref(), Some(CMD_TOGGLE_THEME));
         assert_eq!(theme_results[0].match_indices, vec![0, 1, 2, 3, 4, 5]);
 
-        // 5. Inline calculator ranks first in All mode, and is omitted in Apps mode.
+        // 5. Built-in command matches Chinese & Pinyin keywords (refresh = \u{5237}\u{65B0}).
+        let zh_refresh = engine.search_at("\u{5237}\u{65B0}", SearchFilter::Commands, 10, now);
+        assert_eq!(
+            zh_refresh.first().and_then(|r| r.command_id.as_deref()),
+            Some(CMD_REFRESH_APPS)
+        );
+        let py_refresh = engine.search_at("shuaxin", SearchFilter::Commands, 10, now);
+        assert_eq!(
+            py_refresh.first().and_then(|r| r.command_id.as_deref()),
+            Some(CMD_REFRESH_APPS)
+        );
+
+        // 6. Inline calculator ranks first in All mode, and is omitted in Apps mode.
         let calc_all = engine.search_at("(12 + 8) * 3", SearchFilter::All, 5, now);
         assert_eq!(calc_all[0].category, ResultCategory::Calculator);
         assert_eq!(calc_all[0].calculator_value.as_deref(), Some("60"));
@@ -466,8 +775,137 @@ mod tests {
         let calc_apps = engine.search_at("(12 + 8) * 3", SearchFilter::Apps, 5, now);
         assert!(calc_apps.is_empty());
 
-        // 6. Empty query floats frequently used app to top.
+        // 7. Empty query floats frequently used app to top.
         let empty_res = engine.search_at("", SearchFilter::All, 5, now);
         assert_eq!(empty_res[0].id, "app:com.apple.SafariTechnologyPreview");
+    }
+
+    #[test]
+    fn desk_query_ranks_usagedesk_and_filters_generic_desktop_bundle_ids() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let apps_dir = tmp.path().join("Applications");
+        fs::create_dir_all(&apps_dir).expect("apps dir");
+
+        create_mock_bundle_with_icon(&apps_dir, "Deskex.app", "Deskex", "com.example.deskex");
+        create_mock_bundle_with_icon(&apps_dir, "Deskflow.app", "Deskflow", "org.deskflow.deskflow");
+        create_mock_bundle_with_icon(
+            &apps_dir,
+            "WebCodex Desktop.app",
+            "WebCodex Desktop",
+            "dev.webcodex.desktop",
+        );
+        create_mock_bundle_with_icon(
+            &apps_dir,
+            "UsageDesk.app",
+            "UsageDesk",
+            "io.example.usagedesk",
+        );
+        create_mock_bundle_with_icon(&apps_dir, "Unbind.app", "Unbind", "com.unbind.desktop");
+        create_mock_bundle_with_icon(&apps_dir, "Bypax.app", "Bypax", "com.bypax.desktop");
+
+        let apps = crate::app_provider::scan_macos_app_bundles(&[apps_dir]);
+        let mut engine =
+            LauncherEngine::with_app_dirs(Vec::new(), None, FrecencyStore::new_in_memory());
+        engine.set_apps(apps);
+
+        let now: i64 = 1_780_000_000_000;
+        let hits = engine.search_at("desk", SearchFilter::Apps, 10, now);
+        let titles: Vec<&str> = hits.iter().map(|h| h.title.as_str()).collect();
+
+        assert_eq!(
+            titles,
+            vec!["Deskex", "Deskflow", "UsageDesk", "WebCodex Desktop"],
+            "generic `.desktop` bundle IDs (Unbind/Bypax) must not pollute `desk` and UsageDesk must rank in top 4"
+        );
+
+        // Explicit dotted bundle ID lookup still finds Unbind.
+        let explicit_bid = engine.search_at("com.unbind.desktop", SearchFilter::Apps, 5, now);
+        assert_eq!(
+            explicit_bid.first().map(|h| h.title.as_str()),
+            Some("Unbind")
+        );
+
+        // Typo query recovers UsageDesk cleanly.
+        let typo = engine.search_at("usagedsek", SearchFilter::Apps, 5, now);
+        assert_eq!(typo.first().map(|h| h.title.as_str()), Some("UsageDesk"));
+    }
+
+    #[test]
+    fn localized_chinese_and_pinyin_search_works_for_macos_and_windows_apps() {
+        let mut engine =
+            LauncherEngine::with_app_dirs(Vec::new(), None, FrecencyStore::new_in_memory());
+        engine.set_apps(vec![
+            AppEntry {
+                id: "app:com.tencent.xinWeChat".to_string(),
+                name: "WeChat".to_string(),
+                bundle_id: Some("com.tencent.xinWeChat".to_string()),
+                path: PathBuf::from("/Applications/WeChat.app"),
+                icon_source: None,
+                keywords: vec!["\u{5FAE}\u{4FE1}".to_string()],
+            },
+            AppEntry {
+                id: "app:com.netease.163music".to_string(),
+                name: "NeteaseMusic".to_string(),
+                bundle_id: Some("com.netease.163music".to_string()),
+                path: PathBuf::from("/Applications/NeteaseMusic.app"),
+                icon_source: None,
+                keywords: vec!["\u{7F51}\u{6613}\u{4E91}\u{97F3}\u{4E50}".to_string()],
+            },
+            AppEntry {
+                id: "app:win:feishu".to_string(),
+                name: "\u{98DE}\u{4E66}".to_string(),
+                bundle_id: None,
+                path: PathBuf::from("C:/StartMenu/Feishu.lnk"),
+                icon_source: None,
+                keywords: Vec::new(),
+            },
+        ]);
+
+        let now: i64 = 1_780_000_000_000;
+        for (query, expected_id) in [
+            ("\u{5FAE}\u{4FE1}", "app:com.tencent.xinWeChat"),
+            ("wx", "app:com.tencent.xinWeChat"),
+            ("weixin", "app:com.tencent.xinWeChat"),
+            ("wecaht", "app:com.tencent.xinWeChat"),
+            ("\u{7F51}\u{6613}\u{4E91}", "app:com.netease.163music"),
+            ("wyy", "app:com.netease.163music"),
+            ("yinyue", "app:com.netease.163music"),
+            ("fs", "app:win:feishu"),
+            ("feishu", "app:win:feishu"),
+        ] {
+            let hits = engine.search_at(query, SearchFilter::Apps, 5, now);
+            assert_eq!(
+                hits.first().map(|h| h.id.as_str()),
+                Some(expected_id),
+                "query `{query}` expected `{expected_id}`, got {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn app_dirs_fingerprint_detects_newly_installed_app_lazily() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let apps_dir = tmp.path().join("Applications");
+        fs::create_dir_all(&apps_dir).expect("apps dir");
+        create_mock_bundle_with_icon(&apps_dir, "Alpha.app", "Alpha", "com.example.alpha");
+
+        let mut engine = LauncherEngine::with_app_dirs(
+            vec![apps_dir.clone()],
+            None,
+            FrecencyStore::new_in_memory(),
+        );
+        assert!(!engine.app_index_is_stale(), "not stale before initial scan");
+        engine.refresh_apps();
+        assert!(!engine.app_index_is_stale(), "fresh immediately after scan");
+
+        // Adding a new app bundle into the scanned root flips staleness immediately.
+        create_mock_bundle_with_icon(&apps_dir, "Beta.app", "Beta", "com.example.beta");
+        assert!(
+            engine.app_index_is_stale(),
+            "adding Beta.app must mark index stale"
+        );
+
+        engine.refresh_apps();
+        assert!(!engine.app_index_is_stale(), "fresh again after refresh");
     }
 }

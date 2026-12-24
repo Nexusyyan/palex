@@ -9,6 +9,7 @@ pub mod error;
 pub mod frecency;
 pub mod fuzzy;
 pub mod icon_cache;
+pub mod pinyin_index;
 
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +27,8 @@ pub use command_provider::{
 pub use engine::{LauncherEngine, ScoredPaletteEntry, SearchFilter};
 pub use error::CoreError;
 pub use frecency::{FrecencyEntry, FrecencyStore, MAX_FRECENCY_BOOST};
-pub use fuzzy::{MAX_FUZZY_SCORE, fuzzy_score_text};
+pub use fuzzy::{MAX_FUZZY_SCORE, MAX_TYPO_SCORE, fuzzy_score_text, fuzzy_score_text_tolerant};
+pub use pinyin_index::build_pinyin_aliases;
 pub use icon_cache::{
     DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_CACHE_ENTRIES, IconCache, IconCacheConfig,
     IconCacheStats, MAX_ICON_EDGE_PX, bgra_dib_to_rgba,

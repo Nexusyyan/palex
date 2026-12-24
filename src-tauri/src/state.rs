@@ -304,6 +304,9 @@ pub fn strip_clip_prefix(id: &str) -> &str {
     id.strip_prefix(CLIP_ID_PREFIX).unwrap_or(id)
 }
 
+/// Minimum interval between opportunistic app-directory `mtime` checks while typing.
+const APP_STALENESS_CHECK_COOLDOWN: Duration = Duration::from_secs(3);
+
 /// Thread-safe desktop application state shared across Tauri commands, tray actions, watcher, and sync.
 pub struct DesktopState {
     launcher: Arc<Mutex<LauncherEngine>>,
@@ -321,6 +324,8 @@ pub struct DesktopState {
     last_palette_hidden: Mutex<Option<(Instant, SystemTime)>>,
     palette_clipboard_dirty: AtomicBool,
     palette_sync_dirty: AtomicBool,
+    app_refresh_in_flight: AtomicBool,
+    last_app_staleness_check: Mutex<Option<Instant>>,
     watcher: Mutex<Option<ClipboardWatcher>>,
 }
 
@@ -451,6 +456,8 @@ impl DesktopState {
             last_palette_hidden: Mutex::new(None),
             palette_clipboard_dirty: AtomicBool::new(false),
             palette_sync_dirty: AtomicBool::new(false),
+            app_refresh_in_flight: AtomicBool::new(false),
+            last_app_staleness_check: Mutex::new(None),
             watcher: Mutex::new(None),
         }
     }
@@ -795,14 +802,78 @@ impl DesktopState {
         Ok(outcome)
     }
 
-    /// Rescans installed applications and updates the bounded 64px icon cache.
+    /// Rescans installed applications off-lock and updates the bounded 64px icon cache.
     pub fn refresh_app_index(&self) -> Result<RefreshAppIndexResponse, String> {
+        let (app_dirs, icon_cache) = {
+            let engine = self
+                .launcher
+                .lock()
+                .map_err(|_| "launcher state lock poisoned".to_string())?;
+            engine.scan_snapshot()
+        };
+        let prepared = LauncherEngine::prepare_app_scan(&app_dirs, icon_cache.as_ref());
         let mut engine = self
             .launcher
             .lock()
             .map_err(|_| "launcher state lock poisoned".to_string())?;
-        let indexed_app_count = engine.refresh_apps();
+        let indexed_app_count = engine.apply_prepared_apps(prepared);
         Ok(RefreshAppIndexResponse { indexed_app_count })
+    }
+
+    /// Lazily checks whether any configured application directory changed `mtime` since the
+    /// last index scan, spawning a single non-blocking background refresh when stale.
+    ///
+    /// Runs zero background timers or idle wakeups: called only when summoning the palette
+    /// (`force_check = true`) or opportunistically during `All`/`Apps` searches (`force_check = false`,
+    /// throttled to [`APP_STALENESS_CHECK_COOLDOWN`]).
+    pub fn maybe_spawn_stale_app_refresh(self: &Arc<Self>, force_check: bool) -> bool {
+        if self.app_refresh_in_flight.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = Instant::now();
+        if let Ok(mut guard) = self.last_app_staleness_check.lock() {
+            if !force_check
+                && let Some(prev) = *guard
+                && now.saturating_duration_since(prev) < APP_STALENESS_CHECK_COOLDOWN
+            {
+                return false;
+            }
+            *guard = Some(now);
+        }
+
+        let is_stale = self
+            .launcher
+            .lock()
+            .map(|engine| engine.app_index_is_stale())
+            .unwrap_or(false);
+        if !is_stale {
+            return false;
+        }
+
+        if self
+            .app_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+
+        let state = Arc::clone(self);
+        self.sync_manager.runtime_handle().spawn_blocking(move || {
+            struct RefreshInFlightReset<'a>(&'a AtomicBool);
+            impl Drop for RefreshInFlightReset<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _reset = RefreshInFlightReset(&state.app_refresh_in_flight);
+            if state.refresh_app_index().is_ok()
+                && let Ok(sink) = state.event_sink.read()
+            {
+                sink.emit_clipboard_updated();
+            }
+        });
+        true
     }
 
     /// Searches applications, built-in commands, inline calculator, local clipboard history,
@@ -1040,9 +1111,16 @@ impl DesktopState {
                             self.clipboard.as_ref(),
                         ));
                     } else if let Some((score, match_indices)) = score_clip_entry(trimmed, &clip) {
+                        let adjusted_score = if tab == PaletteTab::All {
+                            // Keep clipboard snippets discoverable in `All` without allowing
+                            // path/log snippets (e.g. `~/Desktop/...`) to bury matching apps.
+                            ((score * 72) / 100).max(1)
+                        } else {
+                            score
+                        };
                         results.push(map_clip_entry(
                             clip,
-                            score,
+                            adjusted_score,
                             match_indices,
                             self.clipboard.as_ref(),
                         ));
@@ -2690,5 +2768,173 @@ mod tests {
         state.clear_palette_dirty_flags();
         assert!(!state.take_palette_clipboard_dirty());
         assert!(!state.take_palette_sync_dirty());
+    }
+
+    #[test]
+    fn all_tab_prioritizes_matching_apps_over_noisy_desktop_clipboard_snippets() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clip_dir = tmp.path().join("clipboard");
+        let backend = Arc::new(MemoryClipboardBackend::new());
+        let config = ClipboardConfig::new(&clip_dir, "test-mac");
+        let clipboard =
+            Arc::new(ClipboardService::new(config, backend.clone()).expect("clipboard service"));
+
+        let mut engine =
+            LauncherEngine::with_app_dirs(Vec::new(), None, FrecencyStore::new_in_memory());
+        engine.set_apps(vec![
+            AppEntry {
+                id: "app:com.example.deskex".to_string(),
+                name: "Deskex".to_string(),
+                bundle_id: Some("com.example.deskex".to_string()),
+                path: PathBuf::from("/Applications/Deskex.app"),
+                icon_source: None,
+                keywords: Vec::new(),
+            },
+            AppEntry {
+                id: "app:io.example.usagedesk".to_string(),
+                name: "UsageDesk".to_string(),
+                bundle_id: Some("io.example.usagedesk".to_string()),
+                path: PathBuf::from("/Applications/UsageDesk.app"),
+                icon_source: None,
+                keywords: Vec::new(),
+            },
+            AppEntry {
+                id: "app:com.unbind.desktop".to_string(),
+                name: "Unbind".to_string(),
+                bundle_id: Some("com.unbind.desktop".to_string()),
+                path: PathBuf::from("/Applications/Unbind.app"),
+                icon_source: None,
+                keywords: Vec::new(),
+            },
+            AppEntry {
+                id: "app:com.tencent.xinWeChat".to_string(),
+                name: "WeChat".to_string(),
+                bundle_id: Some("com.tencent.xinWeChat".to_string()),
+                path: PathBuf::from("/Applications/WeChat.app"),
+                icon_source: None,
+                keywords: vec!["\u{5FAE}\u{4FE1}".to_string()],
+            },
+        ]);
+
+        let state = DesktopState::new(
+            engine,
+            clipboard,
+            AppSettings::default(),
+            tmp.path().join("settings.json"),
+        );
+
+        for i in 0..8 {
+            backend.push_text(
+                format!("~/Desktop/project-{i}/report.md"),
+                Vec::new(),
+                Some("Terminal".to_string()),
+                None,
+            );
+            state
+                .clipboard()
+                .poll_once_at(10_000 + i * 1_000)
+                .expect("poll desktop clip");
+        }
+        backend.push_text(
+            "\u{5FAE}\u{4FE1} wx message snippet",
+            Vec::new(),
+            Some("WeChat".to_string()),
+            None,
+        );
+        state.clipboard().poll_once_at(50_000).expect("poll wx clip");
+
+        let desk = state
+            .search_palette("desk", PaletteTab::All, 20)
+            .expect("search desk");
+        assert_eq!(desk.items[0].title, "Deskex");
+        assert_eq!(desk.items[1].title, "UsageDesk");
+        assert_eq!(desk.items[1].category, PaletteCategory::App);
+        assert!(
+            !desk.items.iter().any(|item| item.title == "Unbind"),
+            "generic `.desktop` bundle ID must not surface Unbind on `desk`"
+        );
+        assert!(
+            desk.items[2..].iter().any(|item| item.category == PaletteCategory::Clipboard),
+            "clipboard items remain discoverable below matching apps"
+        );
+
+        let wx = state
+            .search_palette("wx", PaletteTab::All, 10)
+            .expect("search wx");
+        assert_eq!(wx.items[0].title, "WeChat");
+        assert_eq!(wx.items[0].category, PaletteCategory::App);
+
+        let zh_wx = state
+            .search_palette("\u{5FAE}\u{4FE1}", PaletteTab::All, 10)
+            .expect("search chinese wechat");
+        assert_eq!(zh_wx.items[0].title, "WeChat");
+        assert_eq!(zh_wx.items[0].category, PaletteCategory::App);
+    }
+
+    #[test]
+    fn lazy_stale_app_refresh_detects_new_app_and_updates_index_in_background() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let apps_dir = tmp.path().join("Applications");
+        std::fs::create_dir_all(&apps_dir).expect("apps dir");
+
+        let make_app = |folder: &str, name: &str, bid: &str| {
+            let contents = apps_dir.join(folder).join("Contents");
+            std::fs::create_dir_all(&contents).expect("contents");
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDisplayName</key><string>{name}</string>
+<key>CFBundleIdentifier</key><string>{bid}</string>
+</dict></plist>"#
+            );
+            std::fs::write(contents.join("Info.plist"), xml).expect("write plist");
+        };
+
+        make_app("FirstApp.app", "FirstApp", "com.example.first");
+
+        let clip_cfg = palex_clipboard::ClipboardConfig::new(tmp.path().join("clip"), "dev-1");
+        let clipboard = Arc::new(
+            ClipboardService::with_default_backend(clip_cfg).expect("clipboard service"),
+        );
+        let engine = LauncherEngine::with_app_dirs(
+            vec![apps_dir.clone()],
+            None,
+            FrecencyStore::new_in_memory(),
+        );
+        let state = Arc::new(DesktopState::new(
+            engine,
+            clipboard,
+            AppSettings::default(),
+            tmp.path().join("settings.json"),
+        ));
+
+        let initial = state.refresh_app_index().expect("initial scan");
+        if cfg!(target_os = "macos") {
+            assert_eq!(initial.indexed_app_count, 1);
+            assert!(!state.maybe_spawn_stale_app_refresh(true));
+
+            // Install a second app into the scanned directory.
+            make_app("UsageDesk.app", "UsageDesk", "io.example.usagedesk");
+            assert!(
+                state.maybe_spawn_stale_app_refresh(true),
+                "stale directory mtime must trigger background refresh"
+            );
+
+            // Wait up to 2s for background scan to land.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut found = false;
+            while Instant::now() < deadline {
+                let res = state
+                    .search_palette("desk", PaletteTab::Apps, 10)
+                    .expect("search");
+                if res.items.iter().any(|i| i.title == "UsageDesk") {
+                    found = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(found, "UsageDesk must appear automatically after lazy refresh");
+        }
     }
 }

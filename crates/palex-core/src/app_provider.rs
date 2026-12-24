@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -37,6 +38,8 @@ pub fn default_app_directories() -> Vec<PathBuf> {
             PathBuf::from("/Applications"),
             PathBuf::from("/System/Applications"),
             PathBuf::from("/System/Applications/Utilities"),
+            PathBuf::from("/System/Library/CoreServices/Applications"),
+            PathBuf::from("/System/Library/CoreServices/Finder.app"),
         ];
         if let Some(home) = std::env::var_os("HOME") {
             dirs.push(PathBuf::from(home).join("Applications"));
@@ -125,6 +128,10 @@ pub fn scan_macos_app_bundles(dirs: &[PathBuf]) -> Vec<AppEntry> {
         if !root.is_dir() {
             continue;
         }
+        if is_app_bundle_path(root) {
+            record_macos_app_bundle(root, &mut seen_paths, &mut seen_bundle_ids, &mut apps);
+            continue;
+        }
         walk_macos_dir(
             root,
             0,
@@ -175,18 +182,7 @@ fn walk_macos_dir(
         }
 
         if is_app_bundle_path(&path) {
-            let canonical_bundle = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if !seen_paths.insert(canonical_bundle) {
-                continue;
-            }
-            if let Some(entry) = parse_macos_app_bundle(&path) {
-                if let Some(ref bid) = entry.bundle_id
-                    && !seen_bundle_ids.insert(bid.to_lowercase())
-                {
-                    continue;
-                }
-                out.push(entry);
-            }
+            record_macos_app_bundle(&path, seen_paths, seen_bundle_ids, out);
         } else if depth + 1 < MAX_APP_SCAN_DEPTH {
             walk_macos_dir(
                 &path,
@@ -197,6 +193,26 @@ fn walk_macos_dir(
                 out,
             );
         }
+    }
+}
+
+fn record_macos_app_bundle(
+    path: &Path,
+    seen_paths: &mut HashSet<PathBuf>,
+    seen_bundle_ids: &mut HashSet<String>,
+    out: &mut Vec<AppEntry>,
+) {
+    let canonical_bundle = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !seen_paths.insert(canonical_bundle) {
+        return;
+    }
+    if let Some(entry) = parse_macos_app_bundle(path) {
+        if let Some(ref bid) = entry.bundle_id
+            && !seen_bundle_ids.insert(bid.to_lowercase())
+        {
+            return;
+        }
+        out.push(entry);
     }
 }
 
@@ -250,11 +266,17 @@ pub fn parse_macos_app_bundle(bundle_path: &Path) -> Option<AppEntry> {
     if let Some(ref bn) = bundle_name {
         push_unique_keyword(&mut keywords, &name, bn);
     }
-    if let Some(ref bid) = bundle_id {
-        push_unique_keyword(&mut keywords, &name, bid);
-        if let Some(tail) = bid.rsplit('.').next() {
-            push_unique_keyword(&mut keywords, &name, tail);
-        }
+    for localized in read_macos_localized_names(bundle_path) {
+        push_unique_keyword(&mut keywords, &name, &localized);
+    }
+    // Only promote non-generic bundle identifier tails (e.g. `VSCode` from `com.microsoft.VSCode`).
+    // Generic suffixes such as `desktop`, `mac`, `macos`, `client`, or `app` must NOT enter
+    // high-priority keywords or they pollute unrelated searches (e.g. `desk` -> `com.foo.desktop`).
+    if let Some(ref bid) = bundle_id
+        && let Some(tail) = bid.rsplit('.').next()
+        && !is_generic_bundle_segment(tail)
+    {
+        push_unique_keyword(&mut keywords, &name, tail);
     }
 
     let icon_source = resolve_macos_icon_path(
@@ -271,6 +293,316 @@ pub fn parse_macos_app_bundle(bundle_path: &Path) -> Option<AppEntry> {
         icon_source,
         keywords,
     })
+}
+
+/// Returns `true` for generic packaging/platform bundle identifier segments that should not
+/// become standalone search keywords (e.g. `com.foo.desktop` must not rank for `"desk"`).
+pub(crate) fn is_generic_bundle_segment(segment: &str) -> bool {
+    let lower = segment.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "com"
+            | "org"
+            | "io"
+            | "net"
+            | "dev"
+            | "ai"
+            | "cn"
+            | "co"
+            | "me"
+            | "xyz"
+            | "github"
+            | "gitlab"
+            | "desktop"
+            | "mac"
+            | "macos"
+            | "osx"
+            | "darwin"
+            | "win"
+            | "win32"
+            | "win64"
+            | "windows"
+            | "linux"
+            | "client"
+            | "app"
+            | "application"
+            | "gui"
+            | "ui"
+            | "main"
+            | "launcher"
+            | "helper"
+            | "agent"
+            | "service"
+            | "daemon"
+            | "core"
+            | "host"
+            | "shell"
+            | "bin"
+            | "release"
+    )
+}
+
+/// Extracts localized display names (`CFBundleDisplayName` / `CFBundleName`) from a macOS
+/// `.app` bundle's `InfoPlist.strings` (`zh-Hans`, `zh_CN`, `zh-Hant`, `en`) and macOS 13+
+/// `InfoPlist.loctable` without spawning subprocesses.
+fn read_macos_localized_names(bundle_path: &Path) -> Vec<String> {
+    const LPROJ_DIRS: &[&str] = &[
+        "zh-Hans.lproj",
+        "zh_CN.lproj",
+        "zh-Hant.lproj",
+        "en.lproj",
+    ];
+    const LOCTABLE_LOCALES: &[&str] = &[
+        "zh_CN",
+        "zh-Hans",
+        "zh_Hans",
+        "zh-Hans_CN",
+        "zh_TW",
+        "zh-Hant",
+        "en",
+        "en_US",
+    ];
+
+    let resources_dir = bundle_path.join("Contents").join("Resources");
+    if !resources_dir.is_dir() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+
+    // 1. Legacy & third-party `*.lproj/InfoPlist.strings` (bplist, XML plist, UTF-8, or UTF-16).
+    for lproj in LPROJ_DIRS {
+        let strings_path = resources_dir.join(lproj).join("InfoPlist.strings");
+        if let Ok(bytes) = fs::read(&strings_path) {
+            for value in parse_infoplist_strings_names(&bytes) {
+                if !out.iter().any(|e: &String| e.eq_ignore_ascii_case(&value)) {
+                    out.push(value);
+                }
+            }
+        }
+    }
+
+    // 2. Modern macOS 13+ system app `InfoPlist.loctable` (binary plist keyed by locale).
+    let loctable_path = resources_dir.join("InfoPlist.loctable");
+    if loctable_path.is_file()
+        && let Ok(plist::Value::Dictionary(root)) = plist::Value::from_file(&loctable_path)
+    {
+        for locale in LOCTABLE_LOCALES {
+            if let Some(plist::Value::Dictionary(locale_dict)) = root.get(locale) {
+                for key in ["CFBundleDisplayName", "CFBundleName"] {
+                    if let Some(value) = plist_non_empty_string(locale_dict, key)
+                        && !out.iter().any(|e| e.eq_ignore_ascii_case(&value))
+                    {
+                        out.push(value);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn parse_infoplist_strings_names(bytes: &[u8]) -> Vec<String> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+
+    // Binary plist (`bplist00...`) or XML plist (`<?xml...`).
+    if bytes.starts_with(b"bplist") || bytes.starts_with(b"<?xml") {
+        if let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_reader(Cursor::new(bytes)) {
+            let mut names = Vec::new();
+            for key in ["CFBundleDisplayName", "CFBundleName"] {
+                if let Some(v) = plist_non_empty_string(&dict, key)
+                    && !names.iter().any(|e: &String| e.eq_ignore_ascii_case(&v))
+                {
+                    names.push(v);
+                }
+            }
+            return names;
+        }
+        return Vec::new();
+    }
+
+    let Some(decoded) = decode_strings_text(bytes) else {
+        return Vec::new();
+    };
+    parse_openstep_strings_names(&decoded)
+}
+
+fn decode_strings_text(bytes: &[u8]) -> Option<String> {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let payload = &bytes[2..];
+        let units: Vec<u16> = payload
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let payload = &bytes[2..];
+        let units: Vec<u16> = payload
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    let utf8_slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    Some(String::from_utf8_lossy(utf8_slice).into_owned())
+}
+
+fn parse_openstep_strings_names(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut display_name: Option<String> = None;
+    let mut bundle_name: Option<String> = None;
+
+    while i < len {
+        skip_strings_ws_and_comments(&chars, &mut i);
+        if i >= len {
+            break;
+        }
+        let Some(key) = read_strings_token(&chars, &mut i) else {
+            i += 1;
+            continue;
+        };
+        skip_strings_ws_and_comments(&chars, &mut i);
+        if i >= len || chars[i] != '=' {
+            while i < len && chars[i] != ';' && chars[i] != '\n' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1; // consume '='
+        skip_strings_ws_and_comments(&chars, &mut i);
+        let Some(val) = read_strings_token(&chars, &mut i) else {
+            while i < len && chars[i] != ';' && chars[i] != '\n' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            continue;
+        };
+        skip_strings_ws_and_comments(&chars, &mut i);
+        if i < len && chars[i] == ';' {
+            i += 1;
+        }
+
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            if key == "CFBundleDisplayName" && display_name.is_none() {
+                display_name = Some(trimmed.to_string());
+            } else if key == "CFBundleName" && bundle_name.is_none() {
+                bundle_name = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    if let Some(dn) = display_name {
+        out.push(dn);
+    }
+    if let Some(bn) = bundle_name
+        && !out.iter().any(|e| e.eq_ignore_ascii_case(&bn))
+    {
+        out.push(bn);
+    }
+    out
+}
+
+fn skip_strings_ws_and_comments(chars: &[char], i: &mut usize) {
+    let len = chars.len();
+    while *i < len {
+        let ch = chars[*i];
+        if ch.is_whitespace() || ch == '\u{FEFF}' {
+            *i += 1;
+            continue;
+        }
+        if ch == '/' && *i + 1 < len {
+            if chars[*i + 1] == '/' {
+                *i += 2;
+                while *i < len && chars[*i] != '\n' {
+                    *i += 1;
+                }
+                continue;
+            }
+            if chars[*i + 1] == '*' {
+                *i += 2;
+                while *i + 1 < len && !(chars[*i] == '*' && chars[*i + 1] == '/') {
+                    *i += 1;
+                }
+                *i = (*i + 2).min(len);
+                continue;
+            }
+        }
+        break;
+    }
+}
+
+fn read_strings_token(chars: &[char], i: &mut usize) -> Option<String> {
+    let len = chars.len();
+    if *i >= len {
+        return None;
+    }
+    if chars[*i] == '"' {
+        *i += 1;
+        let mut out = String::new();
+        while *i < len {
+            let ch = chars[*i];
+            if ch == '"' {
+                *i += 1;
+                return Some(out);
+            }
+            if ch == '\\' && *i + 1 < len {
+                *i += 1;
+                let esc = chars[*i];
+                match esc {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'U' | 'u' if *i + 4 < len => {
+                        let hex: String = chars[*i + 1..=*i + 4].iter().collect();
+                        if let Ok(code) = u32::from_str_radix(&hex, 16)
+                            && let Some(decoded) = char::from_u32(code)
+                        {
+                            out.push(decoded);
+                            *i += 4;
+                        } else {
+                            out.push(esc);
+                        }
+                    }
+                    other => out.push(other),
+                }
+                *i += 1;
+                continue;
+            }
+            out.push(ch);
+            *i += 1;
+        }
+        return Some(out);
+    }
+
+    // Unquoted identifier key (e.g. `CFBundleDisplayName = "...";`).
+    let start = *i;
+    while *i < len && !chars[*i].is_whitespace() && chars[*i] != '=' && chars[*i] != ';' {
+        *i += 1;
+    }
+    if *i > start {
+        Some(chars[start..*i].iter().collect())
+    } else {
+        None
+    }
 }
 
 fn plist_non_empty_string(dict: &plist::Dictionary, key: &str) -> Option<String> {
@@ -1256,6 +1588,136 @@ mod tests {
         assert_eq!(discovered[1].name, "Terminal Mock");
         assert_eq!(discovered[1].id, "app:com.example.terminal");
         assert!(discovered[1].icon_source.as_ref().is_some_and(|p| p.ends_with("Term.icns")));
+    }
+
+    #[test]
+    fn parses_macos_localized_names_across_utf16_utf8_bplist_and_loctable_and_filters_generic_tails()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let apps_dir = tmp.path().join("Applications");
+        fs::create_dir_all(&apps_dir).expect("apps dir");
+
+        // 1. UTF-16LE InfoPlist.strings (e.g. WeChat.app -> \u{5FAE}\u{4FE1}).
+        let wechat = create_mock_app(
+            &apps_dir,
+            "WeChat.app",
+            Some("WeChat"),
+            Some("WeChat"),
+            Some("com.tencent.xinWeChat"),
+            None,
+        );
+        let wechat_zh = wechat.join("Contents").join("Resources").join("zh-Hans.lproj");
+        fs::create_dir_all(&wechat_zh).expect("zh-Hans");
+        let utf16_text =
+            "/* comment */\n\"CFBundleDisplayName\" = \"\u{5FAE}\u{4FE1}\";\n";
+        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+        for unit in utf16_text.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(wechat_zh.join("InfoPlist.strings"), utf16_bytes).expect("write utf16 strings");
+
+        // 2. UTF-8 InfoPlist.strings (e.g. Lark.app -> \u{98DE}\u{4E66}).
+        let lark = create_mock_app(
+            &apps_dir,
+            "Lark.app",
+            Some("Lark"),
+            Some("Feishu"),
+            Some("com.electron.lark"),
+            None,
+        );
+        let lark_zh = lark.join("Contents").join("Resources").join("zh_CN.lproj");
+        fs::create_dir_all(&lark_zh).expect("zh_CN");
+        fs::write(
+            lark_zh.join("InfoPlist.strings"),
+            "// line comment\nCFBundleName = \"\u{98DE}\u{4E66}\";\n",
+        )
+        .expect("write utf8 strings");
+
+        // 3. Binary plist InfoPlist.loctable (macOS 13+ system apps, e.g. System Settings -> \u{7CFB}\u{7EDF}\u{8BBE}\u{7F6E}).
+        let settings = create_mock_app(
+            &apps_dir,
+            "System Settings.app",
+            Some("System Settings"),
+            Some("System Settings"),
+            Some("com.apple.systempreferences"),
+            None,
+        );
+        let mut zh_dict = plist::Dictionary::new();
+        zh_dict.insert(
+            "CFBundleDisplayName".to_string(),
+            plist::Value::String("\u{7CFB}\u{7EDF}\u{8BBE}\u{7F6E}".to_string()),
+        );
+        let mut loctable = plist::Dictionary::new();
+        loctable.insert("zh_CN".to_string(), plist::Value::Dictionary(zh_dict));
+        plist::Value::Dictionary(loctable)
+            .to_file_binary(
+                settings
+                    .join("Contents")
+                    .join("Resources")
+                    .join("InfoPlist.loctable"),
+            )
+            .expect("write loctable");
+
+        // 4. Generic `.desktop` bundle tail must be filtered out while `VSCode` tail is preserved.
+        let unbind = create_mock_app(
+            &apps_dir,
+            "Unbind.app",
+            Some("Unbind"),
+            Some("Unbind"),
+            Some("com.unbind.desktop"),
+            None,
+        );
+        let vscode = create_mock_app(
+            &apps_dir,
+            "Visual Studio Code.app",
+            Some("Code"),
+            Some("Code"),
+            Some("com.microsoft.VSCode"),
+            None,
+        );
+
+        let wechat_entry = parse_macos_app_bundle(&wechat).expect("wechat");
+        assert!(
+            wechat_entry.keywords.iter().any(|k| k == "\u{5FAE}\u{4FE1}"),
+            "expected Chinese display name in {:?}",
+            wechat_entry.keywords
+        );
+
+        let lark_entry = parse_macos_app_bundle(&lark).expect("lark");
+        assert!(lark_entry.keywords.iter().any(|k| k == "\u{98DE}\u{4E66}"));
+        assert!(lark_entry.keywords.iter().any(|k| k == "Feishu"));
+
+        let settings_entry = parse_macos_app_bundle(&settings).expect("settings");
+        assert!(
+            settings_entry
+                .keywords
+                .iter()
+                .any(|k| k == "\u{7CFB}\u{7EDF}\u{8BBE}\u{7F6E}")
+        );
+
+        let unbind_entry = parse_macos_app_bundle(&unbind).expect("unbind");
+        assert!(
+            !unbind_entry
+                .keywords
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case("desktop")),
+            "generic `desktop` suffix must not enter keywords: {:?}",
+            unbind_entry.keywords
+        );
+
+        let vscode_entry = parse_macos_app_bundle(&vscode).expect("vscode");
+        assert!(vscode_entry.keywords.iter().any(|k| k == "VSCode"));
+        assert!(
+            vscode_entry
+                .keywords
+                .iter()
+                .any(|k| k == "Visual Studio Code")
+        );
+
+        // Direct `.app` root entry (like `/System/Library/CoreServices/Finder.app`) is scanned directly.
+        let direct = scan_macos_app_bundles(&[settings]);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].name, "System Settings");
     }
 
     #[test]

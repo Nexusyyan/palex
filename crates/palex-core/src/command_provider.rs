@@ -31,6 +31,8 @@ pub fn builtin_commands() -> Vec<BuiltinCommand> {
                 "config".to_string(),
                 "theme".to_string(),
                 "language".to_string(),
+                "\u{8BBE}\u{7F6E}".to_string(),
+                "\u{504F}\u{597D}\u{8BBE}\u{7F6E}".to_string(),
             ],
         },
         BuiltinCommand {
@@ -41,6 +43,9 @@ pub fn builtin_commands() -> Vec<BuiltinCommand> {
                 "reload".to_string(),
                 "rescan".to_string(),
                 "apps".to_string(),
+                "\u{5237}\u{65B0}".to_string(),
+                "\u{5237}\u{65B0}\u{5E94}\u{7528}".to_string(),
+                "\u{91CD}\u{626B}".to_string(),
             ],
         },
         BuiltinCommand {
@@ -51,6 +56,8 @@ pub fn builtin_commands() -> Vec<BuiltinCommand> {
                 "wipe".to_string(),
                 "reset".to_string(),
                 "history".to_string(),
+                "\u{6E05}\u{7A7A}\u{526A}\u{8D34}\u{677F}".to_string(),
+                "\u{6E05}\u{9664}".to_string(),
             ],
         },
         BuiltinCommand {
@@ -61,6 +68,10 @@ pub fn builtin_commands() -> Vec<BuiltinCommand> {
                 "appearance".to_string(),
                 "dark".to_string(),
                 "light".to_string(),
+                "\u{5207}\u{6362}\u{4E3B}\u{9898}".to_string(),
+                "\u{6DF1}\u{8272}".to_string(),
+                "\u{6D45}\u{8272}".to_string(),
+                "\u{6697}\u{9ED1}".to_string(),
             ],
         },
         BuiltinCommand {
@@ -73,6 +84,8 @@ pub fn builtin_commands() -> Vec<BuiltinCommand> {
                 "file".to_string(),
                 "share".to_string(),
                 "drop".to_string(),
+                "\u{53D1}\u{9001}\u{6587}\u{4EF6}".to_string(),
+                "\u{4F20}\u{6587}\u{4EF6}".to_string(),
             ],
         },
         BuiltinCommand {
@@ -84,13 +97,19 @@ pub fn builtin_commands() -> Vec<BuiltinCommand> {
                 "upgrade".to_string(),
                 "version".to_string(),
                 "release".to_string(),
+                "\u{68C0}\u{67E5}\u{66F4}\u{65B0}".to_string(),
+                "\u{5347}\u{7EA7}".to_string(),
             ],
         },
         BuiltinCommand {
             id: CMD_QUIT.to_string(),
             title: "Quit Palex".to_string(),
             subtitle: "Exit Palex desktop launcher".to_string(),
-            keywords: vec!["exit".to_string(), "close".to_string()],
+            keywords: vec![
+                "exit".to_string(),
+                "close".to_string(),
+                "\u{9000}\u{51FA}".to_string(),
+            ],
         },
     ]
 }

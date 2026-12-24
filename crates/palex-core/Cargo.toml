@@ -10,6 +10,7 @@ repository.workspace = true
 icns = "0.5"
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }
 nucleo-matcher = "0.3"
+pinyin = "0.11"
 plist = "1"
 serde.workspace = true
 serde_json.workspace = true
