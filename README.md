@@ -16,7 +16,7 @@ Low-memory cross-platform command palette launcher, extensible everyday provider
 
 ## Downloads
 
-Pre-built binaries and checksums are published transparently from source on [GitHub Releases](https://github.com/Nexusyyan/palex/releases).
+Pre-built binaries and checksums are published transparently from source on [GitHub Releases](https://github.com/Nexusyyan/palex/releases). Desktop builds include **built-in in-app self-update** (**Settings -> General -> Software Updates**) with proxy-resilient GitHub Releases discovery, mandatory `SHA256SUMS.txt` verification, PE64 / Mach-O + `codesign` validation, download cancellation, and rollback-safe detached atomic replacement (`--apply-update --plan`).
 
 | Platform | Package | Notes |
 | --- | --- | --- |
@@ -89,6 +89,72 @@ Get-Content .\SHA256SUMS.txt
 | `ssh <alias>` | SSH Config | `ssh prod` | Parses `~/.ssh/config` (mtime-cached); launches external terminal |
 | `tr <text>` / `fy <text>` | Translator | `tr ->ja hello world` | Explicit prefix only (`ambient = false`); Free / OpenAI-compatible / DeepL |
 | `uuid`, `b64`, `url`, `jwt`, `sha256`, `json`, `pw` | Dev & Text Utils | `jwt`, `pw 24` | 100% offline; falls back to clipboard; `pw` copies concealed (`record_history = false`) |
+
+---
+
+## AI Integration
+
+Palex exposes both a structured machine-readable **CLI (`--json`)** and an official **stdio MCP Server (`palex mcp`)** from the same desktop binary, allowing AI coding agents (AGY, Claude Code, Codex, Pi) to diagnose issues, inspect redacted state, query clipboard/tools, and perform guarded mutations without touching the GUI.
+
+### CLI (`--json`) & Profile Isolation
+
+Every CLI subcommand runs headlessly without creating GUI windows or stealing the running desktop instance lock. In `--json` mode, stdout prints exactly one JSON envelope (`{"ok":true,"data":...}` or `{"ok":false,"error":{"code","message","hint"}}`; exit `0` success, `1` domain error, `2` usage error). Always pass `--profile <DIR>` (or `PALEX_PROFILE`; legacy `PALEX_DATA_DIR` is also honored) during automated tests:
+
+```bash
+# Self-diagnostics, redacted runtime snapshot, and daily JSONL logs
+palex --profile /tmp/palex-test --json doctor
+palex --profile /tmp/palex-test --json status
+palex --profile /tmp/palex-test --json logs --lines 50
+palex --profile /tmp/palex-test --json debug-bundle --out /tmp/palex-debug.zip
+
+# Headless search, offline eval, clipboard, quicklinks, settings, and SSH host queries
+palex --json eval "100 usd to cny"
+palex --json search "git"
+palex --json clipboard list --limit 10
+palex --json clipboard add "snippet" --dry-run
+palex --json clipboard delete <id> --confirm
+palex --json settings get
+palex --json quicklinks list
+palex --json ssh list
+palex --json extensions list
+```
+
+### MCP Server (`palex mcp`)
+
+Print a ready-to-paste client configuration pointing at your installed executable:
+
+```bash
+palex mcp --print-config
+```
+
+The MCP server exposes 18 annotated tools (`doctor`, `status`, `tail_logs`, `create_debug_bundle`, `search_palette`, `eval_expression`, `list_clipboard`, `add_clipboard_text`, `toggle_pin_clip`, `delete_clip`, `clear_unpinned_clips`, `get_settings`, `update_settings`, `list_quicklinks`, `add_quicklink`, `remove_quicklink`, `list_ssh_hosts`, `list_extensions`). Mutating tools support `dry_run: true`, destructive tools require explicit `confirm: true`, and all mutations write `target: "audit"` entries to `<profile>/logs/app.jsonl.YYYY-MM-DD`.
+
+**AGY** (`~/.gemini/config/mcp_config.json`) / **Claude Code** (`.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "palex": {
+      "command": "/Applications/Palex.app/Contents/MacOS/palex",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**Claude Code CLI**:
+
+```bash
+claude mcp add palex -- /Applications/Palex.app/Contents/MacOS/palex mcp
+```
+
+**Codex** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.palex]
+command = "/Applications/Palex.app/Contents/MacOS/palex"
+args = ["mcp"]
+```
 
 ---
 

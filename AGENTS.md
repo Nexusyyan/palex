@@ -21,23 +21,40 @@ Low-memory cross-platform command palette launcher, extensible provider hub, and
   - `src/` -- React + TypeScript UI (`CommandPalette`, `PaletteDetailPane`, `SettingsView`, `ExtensionsSettingsSection`, `src/styles/tokens.css`, `src/locales/{en,zh-CN}.json`)
   - `DESIGN.md` -- Canonical UI design system locked to `04-notion-arc-warm` (`pinned: true`)
 
+## Agent Interfaces
+
+- **CLI**: `palex <command> --json` -> `{"ok":true,"data":...}` / `{"ok":false,"error":{"code","message","hint"}}`; exit `0` ok, `1` domain error, `2` usage. Headless subcommands dispatch before Tauri/GUI initialization and never spawn windows or steal single-instance locks (`doctor`, `status`, `logs`, `debug-bundle --out <zip>`, `search`, `eval`, `clipboard`, `settings`, `quicklinks`, `ssh`, `extensions`, `update check`).
+- **MCP**: `palex mcp` (official `rmcp` 3.17 stdio JSON-RPC server; `serverInfo` reports `palex` + crate version, annotated tools with `dry_run` on mutations and `confirm: true` on destructive actions). Print ready-to-paste client config: `palex mcp --print-config`.
+- **Diagnostics**: `palex doctor --json`, `palex status --json` (redacted config, clipboard counts, runtime state, last error), `palex logs --lines 100 --json`, `palex debug-bundle --out <zip> --json`.
+- **Logs**: `<profile>/logs/app.jsonl.YYYY-MM-DD` (daily rolling redacted JSONL, 14-day retention, `PALEX_LOG` env filter, WARN+ stderr-only, never stdout; mutations emit `target: "audit"` events). Standalone `palex-relay` writes daily rolling JSONL to `<PALEX_RELAY_DATA_DIR>/logs/relay.jsonl.YYYY-MM-DD` and human logs to stderr only.
+- **Isolation**: always pass `--profile <TEMP_DIR>` (or `PALEX_PROFILE`; legacy `PALEX_DATA_DIR` alias also supported) when testing; isolates storage, settings, JSONL logs, single-instance locks, autostart no-op, and startup update checks without touching real user data.
+
 ## Verification Commands
 
 ```bash
-# 1. Pure 7-bit ASCII source audit & privacy/secret hygiene check
+# 1. Pure 7-bit ASCII source audit, privacy check, and DESIGN.md token lint
 node -e 'const fs=require("node:fs"),p=require("node:path"),ex=new Set(["target","node_modules","dist","dist-release","release-artifacts","release-stage",".git"]),ok=/\.(rs|ts|tsx|js|jsx|mjs|css|ps1|yml)$/i;(function w(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=p.join(d,e.name);if(e.isDirectory()){if(!ex.has(e.name))w(f)}else if(e.isFile()&&ok.test(e.name)&&fs.readFileSync(f).some(b=>b>127)){console.error("Non-ASCII:",f);process.exit(1)}}})(".");console.log("OK: pure 7-bit ASCII");'
 node scripts/check-privacy.mjs
+npx -p @google/design.md designmd lint DESIGN.md
 
 # 2. Frontend typecheck, tests, and build
 pnpm typecheck
 pnpm test
 pnpm build
 
-# 3. Rust strict lint and full workspace tests
+# 3. Rust strict lint (both MCP feature modes) and full workspace tests incl. CLI/MCP contract tests
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p palex --no-default-features --all-targets -- -D warnings
 cargo test --workspace
 
-# 4. Standalone relay binary (example)
+# 4. Agent-interface smoke run in an isolated profile (clean up temp dir afterwards)
+TMP_PROFILE="$(mktemp -d)"
+./target/debug/palex --profile "$TMP_PROFILE" --json doctor
+./target/debug/palex --profile "$TMP_PROFILE" --json status
+./target/debug/palex mcp --print-config
+rm -rf "$TMP_PROFILE"
+
+# 5. Standalone relay binary (example)
 cargo build -p palex-relay --release
 ```
 

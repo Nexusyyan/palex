@@ -209,6 +209,10 @@ jobs:
           console.log('OK: all audited source files are pure 7-bit ASCII');
           EOF
 
+      - name: Privacy and secret hygiene check
+        shell: bash
+        run: node scripts/check-privacy.mjs
+
       - name: Install frontend dependencies
         run: |
           $ErrorActionPreference = 'Stop'
@@ -383,6 +387,7 @@ jobs:
           }
           EOF
 
+          node scripts/check-privacy.mjs
           pnpm typecheck
           pnpm test
           pnpm build

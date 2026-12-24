@@ -16,7 +16,7 @@
 
 ## 下载安装
 
-所有预编译发行包与校验文件均由 GitHub Actions 从源码透明构建并发布至 [GitHub Releases](https://github.com/Nexusyyan/palex/releases)。
+所有预编译发行包与校验文件均由 GitHub Actions 从源码透明构建并发布至 [GitHub Releases](https://github.com/Nexusyyan/palex/releases)。桌面端内置**应用内自更新**（**设置 -> 通用 -> 软件更新**），支持系统代理与直连回退检测、强制 `SHA256SUMS.txt` 校验、PE64 / Mach-O 与 `codesign` 完整性校验、随时取消下载，以及基于独立 `--apply-update --plan` 助手的可回滚原子替换与重启提示。
 
 | 平台 | 发行包 | 说明 |
 | --- | --- | --- |
@@ -89,6 +89,72 @@ Get-Content .\SHA256SUMS.txt
 | `ssh <别名>` | SSH 配置 | `ssh prod` | 解析 `~/.ssh/config`（mtime 缓存），回车直接在外部终端连接 |
 | `tr <文本>` / `fy <文本>` | 双模翻译 | `tr ->ja hello world` | 显式前缀防误传（`ambient = false`）；支持免费 / OpenAI 兼容 / DeepL |
 | `uuid`、`b64`、`url`、`jwt`、`sha256`、`json`、`pw` | 开发者与文本工具 | `jwt`、`pw 24` | 100% 离线；无参数时自动取剪贴板文本；`pw` 隐秘复制不留历史 |
+
+---
+
+## AI 集成
+
+Palex 在同一桌面端二进制中原生提供结构化 **CLI（`--json`）** 与官方 **stdio MCP Server（`palex mcp`）**，方便 AI 代理（AGY、Claude Code、Codex、Pi）在不操作 GUI 的前提下完成健康诊断、状态检查、剪贴板/工具查询与受保护写入。
+
+### CLI（`--json`）与 `--profile` 隔离
+
+所有 CLI 子命令均在无头模式下直接执行，不创建窗口、不抢占桌面单实例锁。开启 `--json` 后 stdout 严格输出单个 JSON 信封（`{"ok":true,"data":...}` 或 `{"ok":false,"error":{"code","message","hint"}}`；退出码 `0` 成功、`1` 业务错误、`2` 参数错误）。自动化测试请始终传入 `--profile <DIR>`（或 `PALEX_PROFILE`，同时兼容旧版 `PALEX_DATA_DIR`）：
+
+```bash
+# 健康诊断、脱敏运行状态、按日滚动 JSONL 日志与诊断包导出
+palex --profile /tmp/palex-test --json doctor
+palex --profile /tmp/palex-test --json status
+palex --profile /tmp/palex-test --json logs --lines 50
+palex --profile /tmp/palex-test --json debug-bundle --out /tmp/palex-debug.zip
+
+# 无头搜索、离线求值、剪贴板、网页直达、设置与 SSH 主机查询
+palex --json eval "100 usd to cny"
+palex --json search "git"
+palex --json clipboard list --limit 10
+palex --json clipboard add "snippet" --dry-run
+palex --json clipboard delete <id> --confirm
+palex --json settings get
+palex --json quicklinks list
+palex --json ssh list
+palex --json extensions list
+```
+
+### MCP 服务（`palex mcp`）
+
+一键打印指向当前可执行文件的客户端配置片段：
+
+```bash
+palex mcp --print-config
+```
+
+MCP 服务内置 18 个带完整注解的工具（`doctor`、`status`、`tail_logs`、`create_debug_bundle`、`search_palette`、`eval_expression`、`list_clipboard`、`add_clipboard_text`、`toggle_pin_clip`、`delete_clip`、`clear_unpinned_clips`、`get_settings`、`update_settings`、`list_quicklinks`、`add_quicklink`、`remove_quicklink`、`list_ssh_hosts`、`list_extensions`）。写操作均支持 `dry_run: true` 预览，删除/清空类高危操作强制要求 `confirm: true`，全部变更自动写入 `<profile>/logs/app.jsonl.YYYY-MM-DD` 的 `target: "audit"` 审计日志。
+
+**AGY**（`~/.gemini/config/mcp_config.json`）/ **Claude Code**（`.mcp.json`）：
+
+```json
+{
+  "mcpServers": {
+    "palex": {
+      "command": "/Applications/Palex.app/Contents/MacOS/palex",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**Claude Code CLI**：
+
+```bash
+claude mcp add palex -- /Applications/Palex.app/Contents/MacOS/palex mcp
+```
+
+**Codex**（`~/.codex/config.toml`）：
+
+```toml
+[mcp_servers.palex]
+command = "/Applications/Palex.app/Contents/MacOS/palex"
+args = ["mcp"]
+```
 
 ---
 
