@@ -147,7 +147,7 @@ const DEFAULT_SYNC_STATUS: SyncStatusDto = {
 
 const DEFAULT_UPDATE_STATUS: UpdateStatusDto = {
   phase: "idle",
-  currentVersion: "0.1.15",
+  currentVersion: "0.1.16",
   latestVersion: null,
   releaseTag: null,
   releaseNotes: null,
