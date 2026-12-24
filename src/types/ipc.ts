@@ -452,6 +452,17 @@ export interface UpdateStatusDto {
   canSelfInstall: boolean;
   checkedAtMs?: number | null;
   message?: string | null;
+  noReleaseYet?: boolean;
+  blockedReason?: string | null;
+}
+
+export interface UpdateApplyResultDto {
+  success: boolean;
+  fromVersion: string;
+  toVersion: string;
+  toTag: string;
+  error?: string | null;
+  appliedAtMs: number;
 }
 
 export interface SyncStatusDto {

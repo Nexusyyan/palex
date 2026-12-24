@@ -344,6 +344,8 @@ pub fn run() {
             commands::get_update_status,
             commands::check_for_updates,
             commands::install_update,
+            commands::cancel_update_download,
+            commands::take_update_apply_result,
             commands::open_release_page,
             commands::quit_app,
         ])

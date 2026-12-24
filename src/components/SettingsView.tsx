@@ -138,6 +138,7 @@ interface SettingsViewProps {
   onRefreshState: () => Promise<void>;
   onCheckForUpdates: () => Promise<void>;
   onInstallUpdate: () => Promise<void>;
+  onCancelUpdateDownload?: () => Promise<void>;
   onOpenReleasePage: () => Promise<void>;
   onBackToPalette: () => void;
   onNotify: (message: string) => void;
@@ -167,6 +168,7 @@ export function SettingsView({
   onRefreshState,
   onCheckForUpdates,
   onInstallUpdate,
+  onCancelUpdateDownload,
   onOpenReleasePage,
   onBackToPalette,
   onNotify,
@@ -750,7 +752,9 @@ export function SettingsView({
         };
       case "up_to_date":
         return {
-          label: t("settings.generalFields.updatesUpToDate"),
+          label: updateStatus.noReleaseYet
+            ? t("settings.generalFields.updatesNoReleaseYet")
+            : t("settings.generalFields.updatesUpToDate"),
           tagClass: "palex-tag--sage",
         };
       case "available":
@@ -1202,12 +1206,24 @@ export function SettingsView({
                           {!updateStatus.canSelfInstall &&
                             updateStatus.phase === "available" && (
                               <span className="palex-field-desc">
-                                {t("settings.generalFields.updatesManualHint")}
+                                {updateStatus.blockedReason === "app_translocation"
+                                  ? t("settings.generalFields.updatesTranslocationHint")
+                                  : t("settings.generalFields.updatesManualHint")}
                               </span>
                             )}
 
                           <div className="palex-update-actions">
-                            {updateStatus.canSelfInstall ? (
+                            {updateStatus.phase === "downloading" && onCancelUpdateDownload ? (
+                              <button
+                                type="button"
+                                className="palex-btn palex-btn--sm"
+                                onClick={() => void onCancelUpdateDownload()}
+                              >
+                                <span>
+                                  {t("settings.generalFields.updatesCancelButton")}
+                                </span>
+                              </button>
+                            ) : updateStatus.canSelfInstall ? (
                               <button
                                 type="button"
                                 className="palex-btn palex-btn--sm palex-btn--primary"

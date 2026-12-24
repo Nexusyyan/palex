@@ -5,6 +5,7 @@ import { SettingsView } from "./components/SettingsView";
 import { TrayPopup } from "./components/TrayPopup";
 import { I18nProvider, translate } from "./lib/i18n";
 import {
+  cancelUpdateDownload,
   checkForUpdates,
   closeCurrentWindow,
   getSettings,
@@ -19,6 +20,7 @@ import {
   subscribeSettingsUpdated,
   subscribeSyncStatus,
   subscribeUpdateStatus,
+  takeUpdateApplyResult,
   updateSettings,
 } from "./lib/ipc";
 import {
@@ -276,6 +278,23 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
         // Keep default idle status if backend is unavailable.
       });
 
+    void takeUpdateApplyResult()
+      .then((applyRes) => {
+        if (!active || !applyRes) return;
+        const msg = applyRes.success
+          ? translate(settings.locale, "toast.updateAppliedSuccess", {
+              version: applyRes.toVersion,
+            })
+          : translate(settings.locale, "toast.updateAppliedFailed", {
+              version: applyRes.toVersion,
+              error: applyRes.error || translate(settings.locale, "toast.updateError"),
+            });
+        notify(msg);
+      })
+      .catch(() => {
+        // Ignore if unavailable in older mock harnesses.
+      });
+
     let unlistenSettings: (() => void) | null = null;
     void subscribeSettingsUpdated((next) => {
       if (active) {
@@ -447,9 +466,11 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
         );
       } else if (next.phase === "up_to_date") {
         notify(
-          translate(settings.locale, "toast.updateUpToDate", {
-            version: next.currentVersion,
-          }),
+          next.noReleaseYet
+            ? translate(settings.locale, "toast.updateNoReleaseYet")
+            : translate(settings.locale, "toast.updateUpToDate", {
+                version: next.currentVersion,
+              }),
         );
       } else if (next.phase === "error") {
         notify(next.message || translate(settings.locale, "toast.updateError"));
@@ -488,6 +509,23 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
         message: detail,
       }));
       notify(detail);
+    }
+  }, [notify, settings.locale]);
+
+  const handleCancelUpdateDownload = useCallback(async () => {
+    try {
+      const cancelled = await cancelUpdateDownload();
+      if (cancelled) {
+        setUpdateStatus((prev) => ({
+          ...prev,
+          phase: prev.latestVersion ? "available" : "idle",
+          downloadedBytes: 0,
+          message: null,
+        }));
+        notify(translate(settings.locale, "toast.updateDownloadCancelled"));
+      }
+    } catch {
+      // Ignore cancellation errors if download already finished.
     }
   }, [notify, settings.locale]);
 
@@ -534,6 +572,7 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
           onRefreshState={refreshSettingsAndSync}
           onCheckForUpdates={handleCheckForUpdates}
           onInstallUpdate={handleInstallUpdate}
+          onCancelUpdateDownload={handleCancelUpdateDownload}
           onOpenReleasePage={handleOpenReleasePage}
           onBackToPalette={handleBackToPalette}
           onNotify={notify}

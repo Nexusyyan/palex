@@ -36,7 +36,10 @@ use crate::sync_manager::{
     SyncConnectionTestDto, SyncManager, SyncStatusDto,
 };
 use crate::token_store::{MemoryTokenStore, TokenStore};
-use crate::updater::{UpdateEmitFn, UpdateManager, UpdateStatusDto, VerifiedArtifact};
+use crate::updater::{
+    UpdateApplyResult, UpdateEmitFn, UpdateManager, UpdateStatusDto, VerifiedArtifact,
+    consume_update_apply_result,
+};
 
 /// Prefix applied to clipboard entry IDs in `PaletteResultItem.id`.
 pub const CLIP_ID_PREFIX: &str = "clip:";
@@ -313,12 +316,14 @@ pub struct DesktopState {
     clipboard: Arc<ClipboardService>,
     settings: Arc<RwLock<AppSettings>>,
     settings_path: PathBuf,
+    data_dir: PathBuf,
     token_store: Arc<dyn TokenStore>,
     event_sink: Arc<RwLock<Arc<dyn DesktopEventSink>>>,
     sync_manager: Arc<SyncManager>,
     file_transfer: Arc<FileTransferManager>,
     provider_hub: Arc<ProviderHub>,
     updater: Arc<UpdateManager>,
+    pending_update_apply_result: Mutex<Option<UpdateApplyResult>>,
     pending_send_files: Mutex<Vec<String>>,
     last_calculator_value: Mutex<Option<String>>,
     last_palette_hidden: Mutex<Option<(Instant, SystemTime)>>,
@@ -413,7 +418,7 @@ impl DesktopState {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         let file_transfer = FileTransferManager::new(
-            data_dir,
+            data_dir.clone(),
             Arc::clone(&shared_settings),
             Arc::clone(&clipboard),
             Arc::clone(&sync_manager),
@@ -439,18 +444,21 @@ impl DesktopState {
             env!("CARGO_PKG_VERSION"),
             cache_dir.clone(),
         ));
+        let pending_update_apply_result = consume_update_apply_result(&data_dir);
 
         Self {
             launcher: shared_launcher,
             clipboard,
             settings: shared_settings,
             settings_path,
+            data_dir,
             token_store,
             event_sink,
             sync_manager,
             file_transfer,
             provider_hub,
             updater,
+            pending_update_apply_result: Mutex::new(pending_update_apply_result),
             pending_send_files: Mutex::new(Vec::new()),
             last_calculator_value: Mutex::new(None),
             last_palette_hidden: Mutex::new(None),
@@ -604,9 +612,28 @@ impl DesktopState {
         Arc::clone(&self.provider_hub)
     }
 
+    /// Returns the resolved application data directory for this desktop instance.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     /// Returns a handle to the cross-platform GitHub Releases updater manager.
     pub fn updater(&self) -> Arc<UpdateManager> {
         Arc::clone(&self.updater)
+    }
+
+    /// Cancels an active update download if one is running.
+    pub fn cancel_update_download(&self) -> bool {
+        let emitter = self.update_emitter();
+        self.updater.cancel_download(Some(&emitter))
+    }
+
+    /// Consumes the post-update apply outcome recorded by the detached update helper on previous launch.
+    pub fn take_update_apply_result(&self) -> Option<UpdateApplyResult> {
+        self.pending_update_apply_result
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
     }
 
     /// Returns a callback that forwards [`UpdateStatusDto`] snapshots to the active event sink.

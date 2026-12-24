@@ -323,10 +323,214 @@ async fn updater_reports_up_to_date_when_latest_matches_current_version() {
         "canSelfInstall",
         "checkedAtMs",
         "message",
+        "noReleaseYet",
     ] {
         assert!(obj.contains_key(key), "missing UpdateStatusDto wire key: {key}");
     }
     assert_eq!(obj.get("phase").and_then(|v| v.as_str()), Some("up_to_date"));
+    assert_eq!(obj.get("noReleaseYet").and_then(|v| v.as_bool()), Some(false));
+}
+
+#[tokio::test]
+async fn updater_maps_http_404_cleanly_to_no_release_yet() {
+    let server = LocalHttpServer::start(HashMap::new());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let manager = UpdateManager::with_config(
+        "0.1.16",
+        format!("{}/releases/latest", server.base_url),
+        true,
+        tmp.path().join("updates"),
+    );
+
+    let status = manager
+        .check_for_updates(None)
+        .await
+        .expect("HTTP 404 must map cleanly to no_release_yet without error");
+    assert_eq!(status.phase, UpdatePhase::UpToDate);
+    assert!(status.no_release_yet);
+    assert!(status.latest_version.is_none());
+    assert!(!status.can_self_install);
+    assert!(status.message.is_none());
+}
+
+#[tokio::test]
+async fn updater_blocks_redirects_to_non_allowlisted_hosts_and_plaintext_github() {
+    for evil_target in [
+        "https://evil.example.com/malicious.exe",
+        "http://github.com/Nexusyyan/palex/releases/latest",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
+        let addr = listener.local_addr().expect("addr");
+        let target = evil_target.to_string();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manager = UpdateManager::with_config(
+            "0.1.1",
+            format!("http://{addr}/releases/latest"),
+            true,
+            tmp.path().join("updates"),
+        );
+        let err = manager
+            .check_for_updates(None)
+            .await
+            .expect_err("redirect to untrusted host must be blocked");
+        assert!(
+            err.contains("failed to contact update server")
+                || err.contains("blocked unsafe updater redirect")
+                || err.contains("not allowed"),
+            "unexpected redirect error for {evil_target}: {err}"
+        );
+        let _ = handle.join();
+    }
+}
+
+#[tokio::test]
+async fn updater_cancel_download_aborts_cleanly_and_removes_partial_file() {
+    let tag = "v9.9.8";
+    let Some(asset_name) = expected_platform_asset_name(tag) else {
+        return;
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind cancel server");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let payload = vec![0xABu8; 64 * 1024];
+    let expected_hash = sha256_hex(&payload);
+    let sums_body = format!("{expected_hash}  {asset_name}\n").into_bytes();
+    let release_json = serde_json::to_vec(&serde_json::json!({
+        "tag_name": tag,
+        "html_url": format!("{base_url}/releases/tag/{tag}"),
+        "body": "Cancel test release",
+        "published_at": "2026-12-01T00:00:00Z",
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+            {
+                "name": asset_name,
+                "browser_download_url": format!("{base_url}/download/{asset_name}"),
+                "size": payload.len()
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": format!("{base_url}/download/SHA256SUMS.txt"),
+                "size": sums_body.len()
+            }
+        ]
+    }))
+    .expect("serialize release");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let download_started = Arc::new(AtomicBool::new(false));
+    let download_started_bg = Arc::clone(&download_started);
+    let asset_path = format!("/download/{asset_name}");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let handle = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path == "/releases/latest" {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            release_json.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&release_json);
+                    } else if path == "/download/SHA256SUMS.txt" {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            sums_body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&sums_body);
+                    } else if path == asset_path {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&payload[..1024]);
+                        let _ = stream.flush();
+                        download_started_bg.store(true, Ordering::Release);
+                        // Drip slowly until client cancels or server stops.
+                        for _ in 0..100 {
+                            if stop_flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    }
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let manager = Arc::new(UpdateManager::with_config(
+        "0.1.1",
+        format!("{base_url}/releases/latest"),
+        true,
+        tmp.path().join("updates"),
+    ));
+
+    let checked = manager.check_for_updates(None).await.expect("check");
+    assert_eq!(checked.phase, UpdatePhase::Available);
+
+    let dl_manager = Arc::clone(&manager);
+    let dl_task = tokio::spawn(async move { dl_manager.download_and_verify(None).await });
+
+    for _ in 0..100 {
+        if download_started.load(Ordering::Acquire) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(download_started.load(Ordering::Acquire), "download should have started");
+    assert!(manager.cancel_download(None), "cancel_download should return true while downloading");
+
+    let dl_res = dl_task.await.expect("join download");
+    assert!(
+        dl_res.as_ref().is_err_and(|e| e.contains("cancelled")),
+        "expected cancelled error, got: {dl_res:?}"
+    );
+    assert_eq!(manager.status().phase, UpdatePhase::Available);
+    assert_eq!(manager.status().downloaded_bytes, 0);
+    assert!(
+        !tmp.path()
+            .join("updates")
+            .join(tag)
+            .join(format!("{asset_name}.part"))
+            .exists(),
+        "partial download file must be cleaned up on cancel"
+    );
+
+    stop.store(true, Ordering::Release);
+    let _ = handle.join();
 }
 
 #[tokio::test]

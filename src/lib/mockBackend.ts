@@ -4997,6 +4997,27 @@ class MockPalexBackend {
     return { ...this.updateStatus };
   }
 
+  cancelUpdateDownload(): boolean {
+    if (this.updateStatus.phase !== "downloading") {
+      return false;
+    }
+    for (const timer of this.activeUpdateTimers.splice(0)) {
+      clearTimeout(timer);
+    }
+    this.updateStatus = {
+      ...this.updateStatus,
+      phase: "available",
+      downloadedBytes: 0,
+      message: null,
+    };
+    this.emitUpdateStatus();
+    return true;
+  }
+
+  takeUpdateApplyResult(): null {
+    return null;
+  }
+
   openReleasePage(): void {
     const url = this.updateStatus.releaseUrl || MOCK_RELEASE_URL;
     if (typeof window !== "undefined" && typeof window.open === "function") {

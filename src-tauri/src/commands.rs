@@ -26,7 +26,7 @@ use crate::state::{
 use crate::sync_manager::{
     LanPeerDto, SaveLanSecretResponse, SaveSyncTokenResponse, SyncConnectionTestDto, SyncStatusDto,
 };
-use crate::updater::{self, UpdateStatusDto};
+use crate::updater::{self, UpdateApplyResult, UpdateStatusDto};
 
 /// Window label for the primary always-available Command Palette window.
 pub const PALETTE_WINDOW_LABEL: &str = "palette";
@@ -1140,7 +1140,11 @@ pub async fn install_update(
     let emitter = state.update_emitter();
     state.updater().mark_installing(Some(&emitter));
 
-    if let Err(err) = updater::stage_and_spawn_self_replace(&artifact) {
+    if let Err(err) = updater::stage_and_spawn_self_replace(
+        &artifact,
+        env!("CARGO_PKG_VERSION"),
+        state.data_dir(),
+    ) {
         state.updater().mark_error(err.clone(), Some(&emitter));
         return Err(err);
     }
@@ -1155,6 +1159,16 @@ pub async fn install_update(
     state.shutdown();
     app.exit(0);
     Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_update_download(state: State<'_, Arc<DesktopState>>) -> bool {
+    state.cancel_update_download()
+}
+
+#[tauri::command]
+pub fn take_update_apply_result(state: State<'_, Arc<DesktopState>>) -> Option<UpdateApplyResult> {
+    state.take_update_apply_result()
 }
 
 #[tauri::command]

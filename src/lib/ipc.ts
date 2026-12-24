@@ -39,6 +39,7 @@ import type {
   TestSyncConnectionParams,
   TogglePinClipParams,
   TogglePinClipResponse,
+  UpdateApplyResultDto,
   UpdateSettingsParams,
   UpdateStatusDto,
 } from "../types/ipc";
@@ -450,6 +451,32 @@ export async function installUpdate(): Promise<UpdateStatusDto> {
     return invoke<UpdateStatusDto>("install_update", {});
   }
   return mockBackend.installUpdate();
+}
+
+export async function cancelUpdateDownload(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    const res = await invoke<boolean | undefined>("cancel_update_download", {});
+    return Boolean(res);
+  }
+  return mockBackend.cancelUpdateDownload();
+}
+
+export async function takeUpdateApplyResult(): Promise<UpdateApplyResultDto | null> {
+  if (isTauriRuntime()) {
+    try {
+      const res = await invoke<UpdateApplyResultDto | null | undefined>(
+        "take_update_apply_result",
+        {},
+      );
+      if (res && typeof res === "object" && "success" in res) {
+        return res;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  return mockBackend.takeUpdateApplyResult();
 }
 
 export async function openReleasePage(): Promise<void> {
