@@ -18,8 +18,6 @@ use std::time::Duration;
 use palex_protocol::MAX_FILE_TRANSFER_ITEMS;
 use sha2::{Digest, Sha256};
 
-use crate::autostart::ISOLATION_DATA_DIR_ENV;
-
 const DEFAULT_INSTANCE_SCOPE: &str = "default";
 const SECONDARY_RETRY_ATTEMPTS: usize = 60;
 const SECONDARY_RETRY_DELAY: Duration = Duration::from_millis(30);
@@ -151,10 +149,37 @@ pub fn resolve_instance_scope_from_value(data_dir_override: Option<&str>) -> Str
     format!("data-{hex}")
 }
 
-/// Resolves the active instance scope key from the current process environment.
+/// Resolves the active instance scope key from the current process environment
+/// (`PALEX_PROFILE` or legacy `PALEX_DATA_DIR`).
 pub fn resolve_instance_scope() -> String {
-    let value = std::env::var(ISOLATION_DATA_DIR_ENV).ok();
+    let value = crate::profile::resolve_env_profile_override()
+        .map(|p| p.to_string_lossy().into_owned());
     resolve_instance_scope_from_value(value.as_deref())
+}
+
+/// Resolves the instance scope key for an explicit optional profile override (falling back to env).
+pub fn resolve_instance_scope_for_profile(profile_override: Option<&std::path::Path>) -> String {
+    if let Some(dir) = profile_override.filter(|p| !p.as_os_str().is_empty()) {
+        let dir_str = dir.to_string_lossy();
+        return resolve_instance_scope_from_value(Some(dir_str.as_ref()));
+    }
+    resolve_instance_scope()
+}
+
+/// Non-invasively probes whether a primary Palex desktop instance appears to be running
+/// for `scope`, without acquiring the lock or summoning any window.
+pub fn is_primary_instance_running(scope: &str) -> bool {
+    platform::is_primary_instance_running(scope)
+}
+
+/// Claims single-instance ownership for an optional CLI `--profile` override (or env scope),
+/// or forwards `intent` to the existing primary instance.
+pub fn acquire_or_notify_with_profile(
+    profile_override: Option<&std::path::Path>,
+    intent: &LaunchIntent,
+) -> SingleInstanceOutcome {
+    let scope = resolve_instance_scope_for_profile(profile_override);
+    acquire_or_notify_for_scope_with_intent(&scope, intent)
 }
 
 /// Claims single-instance ownership for the current environment scope, or forwards `intent`
@@ -632,6 +657,21 @@ mod platform {
         );
         SingleInstanceOutcome::SecondaryNotified
     }
+
+    pub fn is_primary_instance_running(scope: &str) -> bool {
+        let class_wide = to_wide_null(&window_class_for_scope(scope));
+        let title_wide = to_wide_null(&window_title_for_scope(scope));
+        // SAFETY: Read-only lookup of existing message-only activation window.
+        let hwnd = unsafe {
+            FindWindowExW(
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                class_wide.as_ptr(),
+                title_wide.as_ptr(),
+            )
+        };
+        !hwnd.is_null()
+    }
 }
 
 #[cfg(unix)]
@@ -893,6 +933,15 @@ mod platform {
         );
         SingleInstanceOutcome::SecondaryNotified
     }
+
+    pub fn is_primary_instance_running(scope: &str) -> bool {
+        let sock_path = resolve_unix_socket_path(scope);
+        if !sock_path.exists() {
+            return false;
+        }
+        // Connect and immediately drop without sending ACTIVATE (listener ignores EOF cleanly).
+        UnixStream::connect(&sock_path).is_ok()
+    }
 }
 
 #[cfg(not(any(target_os = "windows", unix)))]
@@ -913,6 +962,10 @@ mod platform {
         SingleInstanceOutcome::Primary(SingleInstanceGuard {
             inner: PlatformGuard,
         })
+    }
+
+    pub fn is_primary_instance_running(_scope: &str) -> bool {
+        false
     }
 }
 

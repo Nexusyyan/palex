@@ -838,6 +838,13 @@ pub fn toggle_pin_clip(
     id: String,
 ) -> Result<TogglePinClipResponse, String> {
     let response = state.toggle_pin_clip(&id)?;
+    tracing::info!(
+        target: "audit",
+        source = "gui",
+        action = "toggle_pin_clip",
+        object_id = %response.id,
+        pinned = response.pinned,
+    );
     emit_clipboard_updated(&app);
     Ok(response)
 }
@@ -850,6 +857,12 @@ pub fn delete_clip(
 ) -> Result<DeleteClipResponse, String> {
     let response = state.delete_clip(&id)?;
     if response.deleted {
+        tracing::info!(
+            target: "audit",
+            source = "gui",
+            action = "delete_clip",
+            object_id = %id,
+        );
         emit_clipboard_updated(&app);
     }
     Ok(response)
@@ -862,6 +875,13 @@ pub fn clear_unpinned_clips(
 ) -> Result<ClearUnpinnedClipsResponse, String> {
     let response = state.clear_unpinned_clips()?;
     if response.removed_count > 0 {
+        tracing::info!(
+            target: "audit",
+            source = "gui",
+            action = "clear_unpinned_clips",
+            object_id = "unpinned",
+            removed_count = response.removed_count,
+        );
         emit_clipboard_updated(&app);
     }
     Ok(response)
@@ -917,13 +937,19 @@ pub async fn update_settings(
     if hotkey_changed
         && let Err(err) = register_global_hotkey(&app, &saved.hotkey)
     {
-        eprintln!("[palex] warning: {err}");
+        tracing::warn!(error = %err, "failed to register updated hotkey");
     }
     if saved.launch_at_login != prev_launch_at_login
         && let Err(err) = crate::autostart::sync_launch_at_login(saved.launch_at_login)
     {
-        eprintln!("[palex] warning: failed to sync launch_at_login: {err}");
+        tracing::warn!(error = %err, "failed to sync launch_at_login");
     }
+    tracing::info!(
+        target: "audit",
+        source = "gui",
+        action = "update_settings",
+        object_id = "settings.json",
+    );
     reschedule_idle_reclaim(&app);
     let _ = app.emit(EVENT_SETTINGS_UPDATED, &saved);
     emit_sync_status(&app, &sync_status);

@@ -1,8 +1,14 @@
 //! Palex Tauri v2 desktop host library wiring `palex-core`, `palex-clipboard`, `palex-sync`, and the React UI.
 
+pub mod ai_core;
 pub mod autostart;
+pub mod cli;
 pub mod commands;
 pub mod file_transfer;
+pub mod logging;
+#[cfg(feature = "mcp")]
+pub mod mcp;
+pub mod profile;
 pub mod provider_hub;
 pub mod settings;
 pub mod single_instance;
@@ -97,21 +103,29 @@ pub fn resolve_portable_data_dir(exe_dir: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((data_dir, cache_dir))
 }
 
-fn resolve_data_and_cache_dirs(app: &tauri::App) -> Result<(PathBuf, PathBuf), String> {
-    if let Ok(raw) = std::env::var("PALEX_DATA_DIR") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let data_dir = PathBuf::from(trimmed);
-            let cache_dir = data_dir.join("cache");
-            return Ok((data_dir, cache_dir));
-        }
+fn resolve_data_and_cache_dirs(
+    app: &tauri::App,
+    cli_profile: Option<&Path>,
+) -> Result<(PathBuf, PathBuf, PathBuf, bool), String> {
+    if let Some(explicit) = cli_profile.filter(|p| !p.as_os_str().is_empty()) {
+        let data_dir = explicit.to_path_buf();
+        let cache_dir = data_dir.join("cache");
+        let log_dir = data_dir.join("logs");
+        return Ok((data_dir, cache_dir, log_dir, true));
+    }
+
+    if let Some(env_dir) = profile::resolve_env_profile_override() {
+        let cache_dir = env_dir.join("cache");
+        let log_dir = env_dir.join("logs");
+        return Ok((env_dir, cache_dir, log_dir, true));
     }
 
     if let Ok(exe_path) = std::env::current_exe()
         && let Some(exe_dir) = exe_path.parent()
-        && let Some(portable_dirs) = resolve_portable_data_dir(exe_dir)
+        && let Some((data_dir, cache_dir)) = resolve_portable_data_dir(exe_dir)
     {
-        return Ok(portable_dirs);
+        let log_dir = data_dir.join("logs");
+        return Ok((data_dir, cache_dir, log_dir, false));
     }
 
     let data_dir: PathBuf = app
@@ -122,18 +136,32 @@ fn resolve_data_and_cache_dirs(app: &tauri::App) -> Result<(PathBuf, PathBuf), S
         .path()
         .app_cache_dir()
         .unwrap_or_else(|_| data_dir.join("cache"));
-    Ok((data_dir, cache_dir))
+    let log_dir = data_dir.join("logs");
+    Ok((data_dir, cache_dir, log_dir, false))
 }
 
-/// Boots the Palex desktop runtime, IPC commands, system tray, hotkey, and background watcher.
+/// Boots the Palex desktop runtime using environment/default profile resolution.
 pub fn run() {
-    let initial_intent = single_instance::parse_current_launch_intent();
-    let single_instance_guard =
-        match single_instance::acquire_or_notify_with_intent(&initial_intent) {
-            single_instance::SingleInstanceOutcome::Primary(guard) => Arc::new(guard),
-            single_instance::SingleInstanceOutcome::SecondaryNotified => return,
-        };
+    run_with_profile(None, Vec::new());
+}
+
+/// Boots the Palex desktop runtime, IPC commands, system tray, hotkey, and background watcher
+/// with an optional CLI `--profile <DIR>` isolation override and optional `--send` paths.
+pub fn run_with_profile(cli_profile: Option<PathBuf>, send_paths: Vec<PathBuf>) {
+    let initial_intent = if send_paths.is_empty() {
+        single_instance::parse_current_launch_intent()
+    } else {
+        single_instance::LaunchIntent::SendFiles(send_paths)
+    };
+    let single_instance_guard = match single_instance::acquire_or_notify_with_profile(
+        cli_profile.as_deref(),
+        &initial_intent,
+    ) {
+        single_instance::SingleInstanceOutcome::Primary(guard) => Arc::new(guard),
+        single_instance::SingleInstanceOutcome::SecondaryNotified => return,
+    };
     let setup_single_instance = Arc::clone(&single_instance_guard);
+    let setup_cli_profile = cli_profile.clone();
 
     let app = tauri::Builder::default()
         .plugin(
@@ -146,10 +174,15 @@ pub fn run() {
                 .build(),
         )
         .setup(move |app| {
-            let (data_dir, cache_dir) = resolve_data_and_cache_dirs(app)?;
+            let (data_dir, cache_dir, log_dir, is_isolated_profile) =
+                resolve_data_and_cache_dirs(app, setup_cli_profile.as_deref())?;
 
             fs::create_dir_all(&data_dir)?;
             fs::create_dir_all(&cache_dir)?;
+            fs::create_dir_all(&log_dir)?;
+            if let Some(log_guard) = logging::init_logging(&log_dir) {
+                app.manage(log_guard);
+            }
             // Allow resolved data and cache directories in Tauri's asset protocol scope so
             // Portable Mode (`portable.json`) and `PALEX_DATA_DIR` serve cached icons cleanly.
             let _ = app.asset_protocol_scope().allow_directory(&data_dir, true);
@@ -203,9 +236,11 @@ pub fn run() {
             }));
 
             // Best-effort startup reconciliation of OS Launch-at-Login registration
-            // (automatically a clean no-op when `PALEX_DATA_DIR` is set in tests).
-            if let Err(err) = autostart::sync_launch_at_login(loaded_settings.launch_at_login) {
-                eprintln!("[palex] warning: failed to reconcile launch_at_login: {err}");
+            // (automatically a clean no-op when isolated via --profile / PALEX_PROFILE / PALEX_DATA_DIR).
+            if !is_isolated_profile
+                && let Err(err) = autostart::sync_launch_at_login(loaded_settings.launch_at_login)
+            {
+                tracing::warn!(error = %err, "failed to reconcile launch_at_login");
             }
 
             // Discover Tier 2 external plugin manifests without spawning any subprocesses.
@@ -221,7 +256,7 @@ pub fn run() {
                 },
             ) {
                 Ok(watcher) => desktop_state.attach_watcher(watcher),
-                Err(err) => eprintln!("[palex] warning: failed to start clipboard watcher: {err}"),
+                Err(err) => tracing::warn!(error = %err, "failed to start clipboard watcher"),
             }
 
             // Reconcile background relay sync without blocking initial UI paint.
@@ -229,7 +264,7 @@ pub fn run() {
 
             // Register global shortcut without crashing on conflicts.
             if let Err(err) = register_global_hotkey(app.handle(), &loaded_settings.hotkey) {
-                eprintln!("[palex] warning: {err}");
+                tracing::warn!(error = %err, "failed to register global shortcut");
             }
 
             // Keep primary palette window hidden instead of destroyed on OS close requests,
@@ -251,8 +286,8 @@ pub fn run() {
                 });
 
             // Quiet single-shot startup update check (15s after launch, zero idle polling,
-            // skipped automatically during isolated `PALEX_DATA_DIR` test runs).
-            if loaded_settings.auto_check_updates && std::env::var_os("PALEX_DATA_DIR").is_none() {
+            // skipped automatically during isolated --profile / PALEX_PROFILE / PALEX_DATA_DIR runs).
+            if loaded_settings.auto_check_updates && !is_isolated_profile {
                 let update_state = Arc::clone(&desktop_state);
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;

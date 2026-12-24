@@ -29,8 +29,13 @@ fn is_isolated_env_value(value: Option<&str>) -> bool {
     value.is_some_and(|raw| !raw.trim().is_empty())
 }
 
-/// Returns `true` when `PALEX_DATA_DIR` is set to a non-empty value, disabling host autostart writes.
+/// Returns `true` when `PALEX_PROFILE` or `PALEX_DATA_DIR` is set to a non-empty value,
+/// disabling host autostart writes.
 pub fn is_autostart_isolated() -> bool {
+    let profile = std::env::var(crate::profile::PROFILE_ENV).ok();
+    if is_isolated_env_value(profile.as_deref()) {
+        return true;
+    }
     let value = std::env::var(ISOLATION_DATA_DIR_ENV).ok();
     is_isolated_env_value(value.as_deref())
 }
