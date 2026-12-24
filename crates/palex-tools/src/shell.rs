@@ -588,6 +588,7 @@ impl SearchProvider for QuickShellProvider {
         if ctx.action_id == "run_terminal" {
             return Ok(HostEffect::LaunchExternalTerminal {
                 command: Some(command),
+                argv: None,
                 cwd,
                 message: "Launched command in external terminal".to_string(),
             });

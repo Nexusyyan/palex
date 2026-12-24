@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use palex_clipboard::{ClipListOrder, ClipListQuery, ClipboardService};
 use palex_core::{
     IconCache, IconCacheConfig, LauncherEngine, fuzzy_score_text, launch_external_terminal,
-    open_path_or_url, reveal_in_file_manager,
+    launch_external_terminal_argv, open_path_or_url, reveal_in_file_manager,
 };
 use palex_files::{
     ACTION_COPY_PATH, FILE_AMBIENT_MIN_LEN, FILE_PROVIDER_ID, FileSearchBackend, FileSearchConfig,
@@ -44,6 +44,9 @@ use crate::token_store::TokenStore;
 
 /// HTTP client timeout budget shared across providers.
 const PROVIDER_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// HTTP client TCP/TLS connect timeout shared across providers.
+const PROVIDER_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Minimum timeout budget for explicit scoped macOS Spotlight (`mdfind`) searches.
 const SPOTLIGHT_SCOPED_TIMEOUT_MS: u64 = 1_500;
@@ -155,10 +158,21 @@ impl DesktopHostContext {
         latest_query_id: Arc<AtomicU64>,
     ) -> Self {
         let http_client = reqwest::Client::builder()
+            .connect_timeout(PROVIDER_HTTP_CONNECT_TIMEOUT)
             .timeout(PROVIDER_HTTP_TIMEOUT)
             .user_agent(concat!("palex/", env!("CARGO_PKG_VERSION")))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .or_else(|err| {
+                eprintln!(
+                    "[palex] warning: primary provider HTTP client build failed ({err}); falling back to no_proxy client with timeouts"
+                );
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .connect_timeout(PROVIDER_HTTP_CONNECT_TIMEOUT)
+                    .timeout(PROVIDER_HTTP_TIMEOUT)
+                    .build()
+            })
+            .expect("minimal timeout-bounded reqwest client must build");
 
         Self {
             kv_cache,
@@ -1180,17 +1194,21 @@ impl ProviderHub {
 
             HostEffect::LaunchExternalTerminal {
                 command,
+                argv,
                 cwd,
                 message,
             } => {
                 let preferred = self.snapshot_settings().shell.preferred_terminal;
                 let preferred_ref = (!preferred.trim().is_empty()).then_some(preferred.as_str());
-                launch_external_terminal(
-                    command.as_deref(),
-                    cwd.as_deref().map(Path::new),
-                    preferred_ref,
-                )
-                .map_err(|err| format!("failed to launch external terminal: {err}"))?;
+                let cwd_ref = cwd.as_deref().map(Path::new);
+                let launch_res = match argv.as_deref() {
+                    Some([program, rest @ ..]) => {
+                        let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+                        launch_external_terminal_argv(program, &arg_refs, cwd_ref, preferred_ref)
+                    }
+                    _ => launch_external_terminal(command.as_deref(), cwd_ref, preferred_ref),
+                };
+                launch_res.map_err(|err| format!("failed to launch external terminal: {err}"))?;
                 Ok(ExecuteOutcome {
                     response: ExecutePaletteItemResponse {
                         action: "launched_terminal".to_string(),

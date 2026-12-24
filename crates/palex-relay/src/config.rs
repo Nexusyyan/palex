@@ -25,6 +25,12 @@ pub const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 300;
 /// Default WebSocket Hello handshake timeout in seconds.
 pub const DEFAULT_HELLO_TIMEOUT_SECS: u64 = 15;
 
+/// Default per-chunk read/idle timeout for streaming blob/file uploads in seconds.
+pub const DEFAULT_UPLOAD_IDLE_TIMEOUT_SECS: u64 = 30;
+
+/// Default overall wall-clock timeout for a single streaming blob/file upload in seconds.
+pub const DEFAULT_UPLOAD_TOTAL_TIMEOUT_SECS: u64 = 300;
+
 /// Placeholder token shipped in `.env.example` that must be rejected at startup.
 pub const PLACEHOLDER_TOKEN: &str = "YOUR_DEVICE_BEARER_TOKEN_HERE";
 
@@ -41,6 +47,8 @@ pub struct RelayConfig {
     pub ttl: Duration,
     pub sweep_interval: Duration,
     pub hello_timeout: Duration,
+    pub upload_idle_timeout: Duration,
+    pub upload_total_timeout: Duration,
 }
 
 impl fmt::Debug for RelayConfig {
@@ -53,6 +61,8 @@ impl fmt::Debug for RelayConfig {
             .field("ttl", &self.ttl)
             .field("sweep_interval", &self.sweep_interval)
             .field("hello_timeout", &self.hello_timeout)
+            .field("upload_idle_timeout", &self.upload_idle_timeout)
+            .field("upload_total_timeout", &self.upload_total_timeout)
             .finish()
     }
 }
@@ -100,6 +110,24 @@ impl RelayConfig {
             RelayError::Config("PALEX_RELAY_TTL_DAYS overflows duration".to_string())
         })?;
 
+        let upload_idle_secs = match lookup("PALEX_RELAY_UPLOAD_IDLE_TIMEOUT_SECS") {
+            Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|err| {
+                RelayError::Config(format!(
+                    "invalid PALEX_RELAY_UPLOAD_IDLE_TIMEOUT_SECS '{raw}': {err}"
+                ))
+            })?,
+            _ => DEFAULT_UPLOAD_IDLE_TIMEOUT_SECS,
+        };
+
+        let upload_total_secs = match lookup("PALEX_RELAY_UPLOAD_TOTAL_TIMEOUT_SECS") {
+            Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|err| {
+                RelayError::Config(format!(
+                    "invalid PALEX_RELAY_UPLOAD_TOTAL_TIMEOUT_SECS '{raw}': {err}"
+                ))
+            })?,
+            _ => DEFAULT_UPLOAD_TOTAL_TIMEOUT_SECS,
+        };
+
         let bearer_token = lookup("PALEX_RELAY_TOKEN").ok_or_else(|| {
             RelayError::Config("PALEX_RELAY_TOKEN environment variable is required".to_string())
         })?;
@@ -112,6 +140,8 @@ impl RelayConfig {
             ttl: Duration::from_secs(ttl_secs),
             sweep_interval: Duration::from_secs(DEFAULT_SWEEP_INTERVAL_SECS),
             hello_timeout: Duration::from_secs(DEFAULT_HELLO_TIMEOUT_SECS),
+            upload_idle_timeout: Duration::from_secs(upload_idle_secs),
+            upload_total_timeout: Duration::from_secs(upload_total_secs),
         };
         config.validate()?;
         Ok(config)
@@ -127,6 +157,8 @@ impl RelayConfig {
             ttl: Duration::from_secs(DEFAULT_TTL_DAYS * SECS_PER_DAY),
             sweep_interval: Duration::from_secs(DEFAULT_SWEEP_INTERVAL_SECS),
             hello_timeout: Duration::from_secs(DEFAULT_HELLO_TIMEOUT_SECS),
+            upload_idle_timeout: Duration::from_secs(DEFAULT_UPLOAD_IDLE_TIMEOUT_SECS),
+            upload_total_timeout: Duration::from_secs(DEFAULT_UPLOAD_TOTAL_TIMEOUT_SECS),
         }
     }
 
@@ -165,6 +197,16 @@ impl RelayConfig {
         if self.hello_timeout.is_zero() {
             return Err(RelayError::Config(
                 "hello_timeout must be greater than zero".to_string(),
+            ));
+        }
+        if self.upload_idle_timeout.is_zero() {
+            return Err(RelayError::Config(
+                "upload_idle_timeout must be greater than zero".to_string(),
+            ));
+        }
+        if self.upload_total_timeout.is_zero() {
+            return Err(RelayError::Config(
+                "upload_total_timeout must be greater than zero".to_string(),
             ));
         }
         Ok(())

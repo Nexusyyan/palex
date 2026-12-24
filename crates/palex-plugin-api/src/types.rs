@@ -301,6 +301,8 @@ pub enum HostEffect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        argv: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
         message: String,
     },

@@ -977,14 +977,7 @@ pub fn launch_external_terminal(
 ) -> Result<(), CoreError> {
     let clean_command = sanitize_optional_command(command)?;
     let clean_preferred = sanitize_optional_app_name(preferred_app)?;
-    if let Some(dir) = cwd
-        && !dir.is_dir()
-    {
-        return Err(CoreError::InvalidPath(format!(
-            "terminal working directory does not exist: {}",
-            dir.display()
-        )));
-    }
+    validate_optional_cwd(cwd)?;
 
     #[cfg(target_os = "macos")]
     {
@@ -1004,6 +997,76 @@ pub fn launch_external_terminal(
         let candidates = build_linux_terminal_invocations(clean_command, cwd, clean_preferred);
         spawn_terminal_fallback_chain(&candidates)
     }
+}
+
+/// Launches an external terminal window executing `program` with explicit `args` as safe argv
+/// (never interpolating untrusted tokens into shell, AppleScript, or PowerShell code).
+pub fn launch_external_terminal_argv(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    preferred_app: Option<&str>,
+) -> Result<(), CoreError> {
+    let clean_program = sanitize_argv_token(program, "program")?;
+    let mut clean_args: Vec<&str> = Vec::with_capacity(args.len());
+    for arg in args {
+        clean_args.push(sanitize_argv_token(arg, "argument")?);
+    }
+    let clean_preferred = sanitize_optional_app_name(preferred_app)?;
+    validate_optional_cwd(cwd)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let spec = build_macos_terminal_argv_invocation(
+            clean_program,
+            &clean_args,
+            cwd,
+            clean_preferred,
+        );
+        let os_args: Vec<OsString> = spec.args.into_iter().map(OsString::from).collect();
+        spawn_detached_os(&spec.program, &os_args, spec.cwd.as_deref())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let candidates = build_windows_terminal_argv_invocations(
+            clean_program,
+            &clean_args,
+            cwd,
+            clean_preferred,
+        );
+        spawn_terminal_fallback_chain(&candidates)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let candidates = build_linux_terminal_argv_invocations(
+            clean_program,
+            &clean_args,
+            cwd,
+            clean_preferred,
+        );
+        spawn_terminal_fallback_chain(&candidates)
+    }
+}
+
+fn validate_optional_cwd(cwd: Option<&Path>) -> Result<(), CoreError> {
+    let Some(dir) = cwd else {
+        return Ok(());
+    };
+    let dir_str = dir.to_string_lossy();
+    if dir_str.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        return Err(CoreError::InvalidPath(
+            "terminal working directory contains control characters".to_string(),
+        ));
+    }
+    if !dir.is_dir() {
+        return Err(CoreError::InvalidPath(format!(
+            "terminal working directory does not exist: {}",
+            dir.display()
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1104,19 +1167,36 @@ fn sanitize_optional_command(command: Option<&str>) -> Result<Option<&str>, Core
     let Some(cmd) = command.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if cmd.contains('\0') {
+    if cmd
+        .bytes()
+        .any(|b| b == 0 || b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
         return Err(CoreError::InvalidPath(
-            "terminal command contains NUL byte".to_string(),
+            "terminal command contains disallowed control characters".to_string(),
         ));
     }
     Ok(Some(cmd))
+}
+
+fn sanitize_argv_token<'a>(token: &'a str, label: &str) -> Result<&'a str, CoreError> {
+    if token.is_empty() {
+        return Err(CoreError::InvalidPath(format!(
+            "terminal {label} cannot be empty"
+        )));
+    }
+    if token.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(CoreError::InvalidPath(format!(
+            "terminal {label} contains disallowed control characters"
+        )));
+    }
+    Ok(token)
 }
 
 fn sanitize_optional_app_name(preferred: Option<&str>) -> Result<Option<&str>, CoreError> {
     let Some(app) = preferred.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if app.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+    if app.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(CoreError::InvalidPath(
             "preferred terminal name contains control characters".to_string(),
         ));
@@ -1125,23 +1205,91 @@ fn sanitize_optional_app_name(preferred: Option<&str>) -> Result<Option<&str>, C
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn escape_applescript_string(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\r' => {}
-            '\n' => out.push_str("\" & linefeed & \""),
-            _ => out.push(ch),
-        }
-    }
-    out
+fn posix_shell_quote(input: &str) -> String {
+    format!("'{}'", input.replace('\'', "'\"'\"'"))
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn posix_shell_quote(input: &str) -> String {
-    format!("'{}'", input.replace('\'', "'\"'\"'"))
+fn format_posix_argv_command(program: &str, args: &[&str], cwd: Option<&Path>) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(posix_shell_quote(program));
+    for arg in args {
+        parts.push(posix_shell_quote(arg));
+    }
+    let quoted_invocation = parts.join(" ");
+    match cwd {
+        Some(dir) => format!(
+            "cd -- {} && {quoted_invocation}",
+            posix_shell_quote(&dir.to_string_lossy())
+        ),
+        None => quoted_invocation,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_osascript_argv_invocation(app_kind: &str, full_cmd: String) -> TerminalInvocation {
+    let args = if app_kind == "iTerm" {
+        vec![
+            "-e".to_string(),
+            "on run argv".to_string(),
+            "-e".to_string(),
+            "tell application \"iTerm\"".to_string(),
+            "-e".to_string(),
+            "activate".to_string(),
+            "-e".to_string(),
+            "set newWindow to (create window with default profile)".to_string(),
+            "-e".to_string(),
+            "tell current session of newWindow to write text (item 1 of argv)".to_string(),
+            "-e".to_string(),
+            "end tell".to_string(),
+            "-e".to_string(),
+            "end run".to_string(),
+            "--".to_string(),
+            full_cmd,
+        ]
+    } else {
+        vec![
+            "-e".to_string(),
+            "on run argv".to_string(),
+            "-e".to_string(),
+            "tell application \"Terminal\"".to_string(),
+            "-e".to_string(),
+            "activate".to_string(),
+            "-e".to_string(),
+            "do script (item 1 of argv)".to_string(),
+            "-e".to_string(),
+            "end tell".to_string(),
+            "-e".to_string(),
+            "end run".to_string(),
+            "--".to_string(),
+            full_cmd,
+        ]
+    };
+    TerminalInvocation {
+        program: "osascript".to_string(),
+        args,
+        cwd: None,
+        #[cfg(any(target_os = "windows", test))]
+        new_console: false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+enum MacTerminalApp<'a> {
+    Terminal,
+    ITerm,
+    Ghostty,
+    Custom(&'a str),
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_terminal_app(preferred_app: Option<&str>) -> MacTerminalApp<'_> {
+    match preferred_app.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("terminal" | "terminal.app") => MacTerminalApp::Terminal,
+        Some("iterm" | "iterm2" | "iterm.app" | "iterm2.app") => MacTerminalApp::ITerm,
+        Some("ghostty" | "ghostty.app") => MacTerminalApp::Ghostty,
+        Some(_) => MacTerminalApp::Custom(preferred_app.unwrap_or("Terminal")),
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1150,26 +1298,14 @@ fn build_macos_terminal_invocation(
     cwd: Option<&Path>,
     preferred_app: Option<&str>,
 ) -> TerminalInvocation {
-    enum MacApp<'a> {
-        Terminal,
-        ITerm,
-        Ghostty,
-        Custom(&'a str),
-    }
-
-    let app = match preferred_app.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("terminal" | "terminal.app") => MacApp::Terminal,
-        Some("iterm" | "iterm2" | "iterm.app" | "iterm2.app") => MacApp::ITerm,
-        Some("ghostty" | "ghostty.app") => MacApp::Ghostty,
-        Some(_) => MacApp::Custom(preferred_app.unwrap_or("Terminal")),
-    };
+    let app = classify_macos_terminal_app(preferred_app);
 
     let Some(cmd) = command else {
         let app_name = match app {
-            MacApp::Terminal => "Terminal",
-            MacApp::ITerm => "iTerm",
-            MacApp::Ghostty => "Ghostty",
-            MacApp::Custom(name) => name,
+            MacTerminalApp::Terminal => "Terminal",
+            MacTerminalApp::ITerm => "iTerm",
+            MacTerminalApp::Ghostty => "Ghostty",
+            MacTerminalApp::Custom(name) => name,
         };
         let mut args = vec!["-a".to_string(), app_name.to_string()];
         if let Some(dir) = cwd {
@@ -1190,7 +1326,7 @@ fn build_macos_terminal_invocation(
     };
 
     match app {
-        MacApp::Ghostty => TerminalInvocation {
+        MacTerminalApp::Ghostty => TerminalInvocation {
             program: "open".to_string(),
             args: vec![
                 "-na".to_string(),
@@ -1199,58 +1335,106 @@ fn build_macos_terminal_invocation(
                 "-e".to_string(),
                 "/bin/sh".to_string(),
                 "-c".to_string(),
-                format!("{full_cmd}; exec \"${{SHELL:-/bin/zsh}}\" -i"),
+                "if [ -n \"$1\" ]; then cd -- \"$1\" || exit 1; fi; eval \"$2\"; exec \"${SHELL:-/bin/zsh}\" -i".to_string(),
+                "--".to_string(),
+                cwd.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
+                cmd.to_string(),
             ],
             cwd: None,
             #[cfg(any(target_os = "windows", test))]
             new_console: false,
         },
-        MacApp::ITerm => {
-            let escaped = escape_applescript_string(&full_cmd);
+        MacTerminalApp::ITerm => build_macos_osascript_argv_invocation("iTerm", full_cmd),
+        MacTerminalApp::Terminal | MacTerminalApp::Custom(_) => {
+            build_macos_osascript_argv_invocation("Terminal", full_cmd)
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_terminal_argv_invocation(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    preferred_app: Option<&str>,
+) -> TerminalInvocation {
+    let app = classify_macos_terminal_app(preferred_app);
+    match app {
+        MacTerminalApp::Ghostty => {
+            let mut ghostty_args = vec![
+                "-na".to_string(),
+                "Ghostty".to_string(),
+                "--args".to_string(),
+                "-e".to_string(),
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "if [ -n \"$1\" ]; then cd -- \"$1\" || exit 1; fi; shift; \"$@\"; exec \"${SHELL:-/bin/zsh}\" -i".to_string(),
+                "--".to_string(),
+                cwd.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
+                program.to_string(),
+            ];
+            ghostty_args.extend(args.iter().map(|s| (*s).to_string()));
             TerminalInvocation {
-                program: "osascript".to_string(),
-                args: vec![
-                    "-e".to_string(),
-                    "tell application \"iTerm\"".to_string(),
-                    "-e".to_string(),
-                    "activate".to_string(),
-                    "-e".to_string(),
-                    "set newWindow to (create window with default profile)".to_string(),
-                    "-e".to_string(),
-                    format!("tell current session of newWindow to write text \"{escaped}\""),
-                    "-e".to_string(),
-                    "end tell".to_string(),
-                ],
+                program: "open".to_string(),
+                args: ghostty_args,
                 cwd: None,
                 #[cfg(any(target_os = "windows", test))]
                 new_console: false,
             }
         }
-        MacApp::Terminal | MacApp::Custom(_) => {
-            let escaped = escape_applescript_string(&full_cmd);
-            TerminalInvocation {
-                program: "osascript".to_string(),
-                args: vec![
-                    "-e".to_string(),
-                    "tell application \"Terminal\"".to_string(),
-                    "-e".to_string(),
-                    "activate".to_string(),
-                    "-e".to_string(),
-                    format!("do script \"{escaped}\""),
-                    "-e".to_string(),
-                    "end tell".to_string(),
-                ],
-                cwd: None,
-                #[cfg(any(target_os = "windows", test))]
-                new_console: false,
-            }
+        MacTerminalApp::ITerm => {
+            let full_cmd = format_posix_argv_command(program, args, cwd);
+            build_macos_osascript_argv_invocation("iTerm", full_cmd)
+        }
+        MacTerminalApp::Terminal | MacTerminalApp::Custom(_) => {
+            let full_cmd = format_posix_argv_command(program, args, cwd);
+            build_macos_osascript_argv_invocation("Terminal", full_cmd)
         }
     }
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn build_windows_terminal_invocations(
-    command: Option<&str>,
+fn ps_single_quote(input: &str) -> String {
+    format!("'{}'", input.replace('\'', "''"))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn encode_base64_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64_standard(&bytes)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_powershell_encoded_invocations(
+    encoded_script: Option<&str>,
     cwd: Option<&Path>,
     preferred_app: Option<&str>,
 ) -> Vec<TerminalInvocation> {
@@ -1260,11 +1444,12 @@ fn build_windows_terminal_invocations(
             args.push("-d".to_string());
             args.push(dir.to_string_lossy().into_owned());
         }
-        if let Some(cmd) = command {
+        if let Some(encoded) = encoded_script {
             args.push("powershell.exe".to_string());
+            args.push("-NoProfile".to_string());
             args.push("-NoExit".to_string());
-            args.push("-Command".to_string());
-            args.push(cmd.to_string());
+            args.push("-EncodedCommand".to_string());
+            args.push(encoded.to_string());
         }
         TerminalInvocation {
             program: "wt.exe".to_string(),
@@ -1275,10 +1460,10 @@ fn build_windows_terminal_invocations(
     };
 
     let make_shell = |exe: &str| {
-        let mut args = vec!["-NoExit".to_string()];
-        if let Some(cmd) = command {
-            args.push("-Command".to_string());
-            args.push(cmd.to_string());
+        let mut args = vec!["-NoProfile".to_string(), "-NoExit".to_string()];
+        if let Some(encoded) = encoded_script {
+            args.push("-EncodedCommand".to_string());
+            args.push(encoded.to_string());
         }
         TerminalInvocation {
             program: exe.to_string(),
@@ -1295,6 +1480,38 @@ fn build_windows_terminal_invocations(
         }
         _ => vec![make_wt(), make_shell("powershell.exe")],
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_terminal_invocations(
+    command: Option<&str>,
+    cwd: Option<&Path>,
+    preferred_app: Option<&str>,
+) -> Vec<TerminalInvocation> {
+    let encoded = command.map(encode_powershell_utf16le_base64);
+    build_windows_powershell_encoded_invocations(encoded.as_deref(), cwd, preferred_app)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn format_powershell_argv_script(program: &str, args: &[&str]) -> String {
+    let mut script = format!("& {}", ps_single_quote(program));
+    for arg in args {
+        script.push(' ');
+        script.push_str(&ps_single_quote(arg));
+    }
+    script
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_terminal_argv_invocations(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    preferred_app: Option<&str>,
+) -> Vec<TerminalInvocation> {
+    let script = format_powershell_argv_script(program, args);
+    let encoded = encode_powershell_utf16le_base64(&script);
+    build_windows_powershell_encoded_invocations(Some(&encoded), cwd, preferred_app)
 }
 
 #[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
@@ -1318,15 +1535,67 @@ fn build_linux_terminal_invocations(
         .map(|program| {
             let args = match command {
                 Some(cmd) => {
-                    let shell_cmd = format!("{cmd}; exec \"${{SHELL:-sh}}\" -i");
-                    if program.ends_with("gnome-terminal") {
-                        vec!["--".to_string(), "sh".to_string(), "-c".to_string(), shell_cmd]
+                    let prefix = if program.ends_with("gnome-terminal") {
+                        "--"
                     } else {
-                        vec!["-e".to_string(), "sh".to_string(), "-c".to_string(), shell_cmd]
-                    }
+                        "-e"
+                    };
+                    vec![
+                        prefix.to_string(),
+                        "sh".to_string(),
+                        "-c".to_string(),
+                        "eval \"$1\"; exec \"${SHELL:-sh}\" -i".to_string(),
+                        "--".to_string(),
+                        cmd.to_string(),
+                    ]
                 }
                 None => Vec::new(),
             };
+            TerminalInvocation {
+                program,
+                args,
+                cwd: cwd.map(Path::to_path_buf),
+                #[cfg(any(target_os = "windows", test))]
+                new_console: false,
+            }
+        })
+        .collect()
+}
+
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+fn build_linux_terminal_argv_invocations(
+    program_bin: &str,
+    program_args: &[&str],
+    cwd: Option<&Path>,
+    preferred_app: Option<&str>,
+) -> Vec<TerminalInvocation> {
+    let mut programs: Vec<String> = Vec::new();
+    if let Some(pref) = preferred_app {
+        programs.push(pref.to_string());
+    }
+    for default_prog in ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"] {
+        if !programs.iter().any(|p| p == default_prog) {
+            programs.push(default_prog.to_string());
+        }
+    }
+
+    programs
+        .into_iter()
+        .map(|program| {
+            let prefix = if program.ends_with("gnome-terminal") {
+                "--"
+            } else {
+                "-e"
+            };
+            let mut args = vec![
+                prefix.to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                "\"$@\"; exec \"${SHELL:-sh}\" -i".to_string(),
+                "--".to_string(),
+                program_bin.to_string(),
+            ];
+            args.extend(program_args.iter().map(|a| (*a).to_string()));
             TerminalInvocation {
                 program,
                 args,
@@ -1918,7 +2187,7 @@ mod tests {
 
     #[test]
     fn external_terminal_arg_builders_and_error_paths() {
-        // Error paths: missing cwd, NUL in command, newline in preferred app.
+        // Error paths: missing cwd, NUL/newline in command, newline in preferred app, control chars in argv.
         let missing_dir = Path::new("/nonexistent/palex-cwd-missing");
         assert!(matches!(
             launch_external_terminal(Some("echo hi"), Some(missing_dir), None),
@@ -1929,7 +2198,23 @@ mod tests {
             Err(CoreError::InvalidPath(_))
         ));
         assert!(matches!(
+            launch_external_terminal(Some("echo hi\nwhoami"), None, None),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            launch_external_terminal(Some("echo hi\rwhoami"), None, None),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
             launch_external_terminal(None, None, Some("Terminal\nEvil")),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            launch_external_terminal_argv("", &["arg"], None, None),
+            Err(CoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            launch_external_terminal_argv("ssh", &["host\nid"], None, None),
             Err(CoreError::InvalidPath(_))
         ));
 
@@ -1940,51 +2225,110 @@ mod tests {
         assert_eq!(mac_open.program, "open");
         assert_eq!(mac_open.args, vec!["-a", "Terminal", "/tmp/my 'project'"]);
 
-        // macOS Terminal (with command + quotes) -> safely escaped AppleScript
+        // macOS Terminal (with command + AppleScript injection attempt) -> passed strictly via `on run argv`
+        let applescript_injection = "echo \"hi\" & (do shell script \"id\") \\ test";
         let mac_term = build_macos_terminal_invocation(
-            Some("echo \"hi\" \\ test"),
+            Some(applescript_injection),
             Some(cwd),
             Some("Terminal"),
         );
         assert_eq!(mac_term.program, "osascript");
-        let do_script_arg = mac_term
+        assert!(mac_term.args.contains(&"on run argv".to_string()));
+        assert!(mac_term.args.contains(&"do script (item 1 of argv)".to_string()));
+        // None of the `-e` AppleScript source snippets may interpolate user data.
+        for pair in mac_term.args.windows(2) {
+            if pair[0] == "-e" {
+                assert!(!pair[1].contains("do shell script"));
+                assert!(!pair[1].contains("project"));
+            }
+        }
+        let sep_idx = mac_term
             .args
             .iter()
-            .find(|a| a.starts_with("do script"))
-            .expect("do script arg");
-        assert!(do_script_arg.contains(r#"cd -- '/tmp/my '\"'\"'project'\"'\"''"#));
-        assert!(do_script_arg.contains("\\\"hi\\\""));
-        assert!(do_script_arg.contains("\\\\ test"));
+            .position(|a| a == "--")
+            .expect("argv separator");
+        assert!(mac_term.args[sep_idx + 1].contains(r#"cd -- '/tmp/my '"'"'project'"'"''"#));
+        assert!(mac_term.args[sep_idx + 1].contains(applescript_injection));
 
-        // macOS iTerm2
+        // macOS iTerm2 uses `on run argv` as well
         let mac_iterm = build_macos_terminal_invocation(Some("ssh prod"), None, Some("iTerm2"));
         assert_eq!(mac_iterm.program, "osascript");
         assert!(mac_iterm.args.iter().any(|a| a.contains("\"iTerm\"")));
-        assert!(mac_iterm.args.iter().any(|a| a.contains("write text \"ssh prod\"")));
+        assert!(
+            mac_iterm
+                .args
+                .iter()
+                .any(|a| a.contains("write text (item 1 of argv)"))
+        );
+        assert_eq!(mac_iterm.args.last().map(String::as_str), Some("ssh prod"));
 
-        // macOS Ghostty
-        let mac_ghostty = build_macos_terminal_invocation(Some("git status"), None, Some("Ghostty"));
+        // macOS Ghostty passes cwd and cmd as positional argv after `--` (never interpolated into `-c`)
+        let mac_ghostty = build_macos_terminal_invocation(
+            Some("git status; echo $HOME"),
+            Some(cwd),
+            Some("Ghostty"),
+        );
         assert_eq!(mac_ghostty.program, "open");
-        assert_eq!(&mac_ghostty.args[..4], &["-na", "Ghostty", "--args", "-e"]);
+        assert_eq!(&mac_ghostty.args[..6], &["-na", "Ghostty", "--args", "-e", "/bin/sh", "-c"]);
+        assert!(!mac_ghostty.args[6].contains("git status"));
+        assert_eq!(mac_ghostty.args[7], "--");
+        assert_eq!(mac_ghostty.args[8], "/tmp/my 'project'");
+        assert_eq!(mac_ghostty.args[9], "git status; echo $HOME");
 
-        // Windows default chain: wt.exe -> powershell.exe
-        let win_default = build_windows_terminal_invocations(Some("git status"), Some(cwd), None);
+        // Structured argv builders safely neutralize shell/PowerShell/AppleScript metacharacters.
+        let payload = "box;id$(whoami)`uname`'|\"&";
+        let mac_argv_ghostty =
+            build_macos_terminal_argv_invocation("ssh", &[payload], None, Some("Ghostty"));
+        assert!(mac_argv_ghostty.args[6].contains("\"$@\""));
+        assert!(!mac_argv_ghostty.args[6].contains(payload));
+        assert_eq!(mac_argv_ghostty.args.last().map(String::as_str), Some(payload));
+
+        let mac_argv_term =
+            build_macos_terminal_argv_invocation("ssh", &[payload], None, Some("Terminal"));
+        assert_eq!(mac_argv_term.program, "osascript");
+        let term_cmd = mac_argv_term.args.last().expect("argv cmd");
+        assert_eq!(term_cmd, &format!("'ssh' {}", posix_shell_quote(payload)));
+
+        // Windows default chain: wt.exe -> powershell.exe using UTF-16LE Base64 -EncodedCommand
+        let win_default = build_windows_terminal_invocations(Some("git status; whoami"), Some(cwd), None);
         assert_eq!(win_default.len(), 2);
         assert_eq!(win_default[0].program, "wt.exe");
+        let expected_b64 = encode_powershell_utf16le_base64("git status; whoami");
         assert_eq!(
             win_default[0].args,
-            vec!["-d", "/tmp/my 'project'", "powershell.exe", "-NoExit", "-Command", "git status"]
+            vec![
+                "-d",
+                "/tmp/my 'project'",
+                "powershell.exe",
+                "-NoProfile",
+                "-NoExit",
+                "-EncodedCommand",
+                expected_b64.as_str(),
+            ]
         );
+        // No raw `;` in wt.exe command arg (prevents Windows Terminal subcommand splitting).
+        assert!(!win_default[0].args.last().unwrap().contains(';'));
         assert!(!win_default[0].new_console);
         assert_eq!(win_default[1].program, "powershell.exe");
-        assert_eq!(win_default[1].args, vec!["-NoExit", "-Command", "git status"]);
+        assert_eq!(
+            win_default[1].args,
+            vec!["-NoProfile", "-NoExit", "-EncodedCommand", expected_b64.as_str()]
+        );
         assert_eq!(win_default[1].cwd, Some(cwd.to_path_buf()));
         assert!(win_default[1].new_console);
+
+        // Windows structured argv single-quotes every arg inside -EncodedCommand (zero expansion).
+        let win_argv = build_windows_terminal_argv_invocations("ssh", &[payload], None, None);
+        let expected_ps_script = format!("& 'ssh' {}", ps_single_quote(payload));
+        assert_eq!(
+            win_argv[0].args.last().map(String::as_str),
+            Some(encode_powershell_utf16le_base64(&expected_ps_script).as_str())
+        );
 
         // Windows explicit pwsh preference
         let win_pwsh = build_windows_terminal_invocations(None, None, Some("pwsh"));
         assert_eq!(win_pwsh[0].program, "pwsh.exe");
-        assert_eq!(win_pwsh[0].args, vec!["-NoExit"]);
+        assert_eq!(win_pwsh[0].args, vec!["-NoProfile", "-NoExit"]);
         assert_eq!(win_pwsh[1].program, "wt.exe");
 
         // Linux chain: preferred -> x-terminal-emulator -> gnome-terminal -> konsole -> xterm
@@ -1995,7 +2339,16 @@ mod tests {
             vec!["alacritty", "x-terminal-emulator", "gnome-terminal", "konsole", "xterm"]
         );
         assert_eq!(linux[0].args[0], "-e");
+        assert!(!linux[0].args[3].contains("ls -la"));
+        assert_eq!(linux[0].args[4], "--");
+        assert_eq!(linux[0].args[5], "ls -la");
         assert_eq!(linux[2].args[0], "--");
         assert_eq!(linux[0].cwd, Some(cwd.to_path_buf()));
+
+        let linux_argv = build_linux_terminal_argv_invocations("ssh", &[payload], None, Some("xterm"));
+        assert!(linux_argv[0].args[3].contains("\"$@\""));
+        assert!(!linux_argv[0].args[3].contains(payload));
+        assert_eq!(linux_argv[0].args[5], "ssh");
+        assert_eq!(linux_argv[0].args[6], payload);
     }
 }

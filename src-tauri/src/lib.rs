@@ -31,7 +31,7 @@ use crate::commands::{
     register_global_hotkey, toggle_palette_window,
 };
 use crate::file_transfer::FileTransferDto;
-use crate::settings::{AppSettings, load_settings, save_settings};
+use crate::settings::{AppSettings, load_settings_checked, save_settings};
 use crate::state::DesktopState;
 use crate::sync_manager::{DesktopEventSink, SyncStatusDto};
 use crate::token_store::create_desktop_token_store;
@@ -156,21 +156,13 @@ pub fn run() {
             let _ = app.asset_protocol_scope().allow_directory(&cache_dir, true);
 
             let settings_path = data_dir.join("settings.json");
-            let needs_initial_save = match fs::read_to_string(&settings_path) {
-                Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw)
-                    .ok()
-                    .and_then(|val| {
-                        val.get("deviceId")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.trim().is_empty())
-                    })
-                    .unwrap_or(true),
-                Err(_) => true,
-            };
-            let loaded_settings = load_settings(&settings_path);
-            if needs_initial_save {
+            let settings_outcome = load_settings_checked(&settings_path);
+            let loaded_settings = settings_outcome.settings;
+            if settings_outcome.needs_initial_save {
                 // Persist auto-generated stable deviceId and OS locale on first launch or Phase 1 upgrade.
-                let _ = save_settings(&settings_path, &loaded_settings);
+                if let Err(err) = save_settings(&settings_path, &loaded_settings) {
+                    eprintln!("[palex] warning: failed to save initial settings: {err}");
+                }
             }
 
             let icon_cache = IconCache::new(IconCacheConfig::new(cache_dir.join("icons"))).ok();

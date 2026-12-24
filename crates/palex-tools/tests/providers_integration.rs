@@ -743,6 +743,7 @@ async fn ssh_hosts_provider_parses_caches_and_executes() {
         connect,
         HostEffect::LaunchExternalTerminal {
             command: Some("ssh prod-box".to_string()),
+            argv: Some(vec!["ssh".to_string(), "prod-box".to_string()]),
             cwd: None,
             message: "Connecting to prod-box".to_string(),
         }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use palex_clipboard::{DEFAULT_MAX_UNPINNED_ITEMS, DEFAULT_RETENTION_DAYS, PrivacyPolicy};
@@ -1017,26 +1017,160 @@ impl AppSettings {
     }
 }
 
+/// Result of loading `settings.json` safely without silently overwriting corrupt files.
+#[derive(Debug, Clone)]
+pub struct SettingsLoadOutcome {
+    pub settings: AppSettings,
+    /// `true` when `settings.json` did not exist yet or was valid JSON missing a `deviceId`.
+    /// Always `false` when the existing file failed to read or parse as JSON.
+    pub needs_initial_save: bool,
+    /// Path where a corrupt `settings.json` was preserved (`settings.json.corrupt.<ts>`).
+    pub corrupt_backup_path: Option<PathBuf>,
+    /// Underlying read/parse error when falling back to defaults.
+    pub error: Option<String>,
+}
+
+fn backup_corrupt_settings(path: &Path) -> Result<PathBuf, String> {
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
+
+    let mut candidate = path.with_file_name(format!("{base_name}.corrupt.{ts_ms}"));
+    let mut suffix = 1u32;
+    while candidate.exists() && suffix < 1000 {
+        candidate = path.with_file_name(format!("{base_name}.corrupt.{ts_ms}.{suffix}"));
+        suffix += 1;
+    }
+
+    if fs::rename(path, &candidate).is_ok() {
+        return Ok(candidate);
+    }
+    fs::copy(path, &candidate)
+        .map_err(|err| format!("failed to back up corrupt settings file: {err}"))?;
+    Ok(candidate)
+}
+
 /// Loads settings from `path`, auto-detecting the OS locale when no settings file exists yet.
+///
+/// If an existing `settings.json` is corrupt (invalid JSON or unreadable), preserves the original
+/// bytes in `settings.json.corrupt.<ts>`, emits a warning to stderr, and returns defaults with
+/// `needs_initial_save = false` so startup never silently overwrites user data.
 ///
 /// Seamlessly migrates legacy `settings.json` files that predate `autoReplaceMode`:
 /// - Legacy `"autoCopyRemoteText": true` upgrades to `AutoReplaceClipboardMode::TextAndImages`.
 /// - Legacy `"autoCopyRemoteText": false` preserves `AutoReplaceClipboardMode::Off`.
 /// - Brand-new or Phase 1 configs without either key default to `TextAndImages`.
-pub fn load_settings(path: &Path) -> AppSettings {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return AppSettings {
-            locale: detect_system_locale(),
-            ..AppSettings::default()
-        };
+pub fn load_settings_checked(path: &Path) -> SettingsLoadOutcome {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return SettingsLoadOutcome {
+                settings: AppSettings {
+                    locale: detect_system_locale(),
+                    ..AppSettings::default()
+                }
+                .sanitized(),
+                needs_initial_save: true,
+                corrupt_backup_path: None,
+                error: None,
+            };
+        }
+        Err(err) => {
+            let msg = format!("failed to read {}: {err}", path.display());
+            eprintln!("[palex] warning: {msg}; using defaults without overwriting file");
+            return SettingsLoadOutcome {
+                settings: AppSettings {
+                    locale: detect_system_locale(),
+                    ..AppSettings::default()
+                }
+                .sanitized(),
+                needs_initial_save: false,
+                corrupt_backup_path: None,
+                error: Some(msg),
+            };
+        }
     };
-    let raw_value = serde_json::from_str::<serde_json::Value>(&raw).ok();
-    let mut parsed = serde_json::from_str::<AppSettings>(&raw).unwrap_or_else(|_| AppSettings {
-        locale: detect_system_locale(),
-        ..AppSettings::default()
-    });
 
-    if let Some(obj) = raw_value.as_ref().and_then(|v| v.as_object())
+    let raw_value = match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            let backup_res = backup_corrupt_settings(path);
+            let backup_path = match &backup_res {
+                Ok(p) => {
+                    eprintln!(
+                        "[palex] warning: corrupt settings file {} ({err}); backed up to {} and loaded defaults",
+                        path.display(),
+                        p.display()
+                    );
+                    Some(p.clone())
+                }
+                Err(backup_err) => {
+                    eprintln!(
+                        "[palex] warning: corrupt settings file {} ({err}); backup failed ({backup_err}); loaded defaults without overwriting",
+                        path.display()
+                    );
+                    None
+                }
+            };
+            return SettingsLoadOutcome {
+                settings: AppSettings {
+                    locale: detect_system_locale(),
+                    ..AppSettings::default()
+                }
+                .sanitized(),
+                needs_initial_save: false,
+                corrupt_backup_path: backup_path,
+                error: Some(format!("invalid JSON in {}: {err}", path.display())),
+            };
+        }
+    };
+
+    let mut parsed = match serde_json::from_value::<AppSettings>(raw_value.clone()) {
+        Ok(s) => s,
+        Err(err) => {
+            let backup_res = backup_corrupt_settings(path);
+            let backup_path = match &backup_res {
+                Ok(p) => {
+                    eprintln!(
+                        "[palex] warning: incompatible settings schema in {} ({err}); backed up to {} and loaded defaults",
+                        path.display(),
+                        p.display()
+                    );
+                    Some(p.clone())
+                }
+                Err(backup_err) => {
+                    eprintln!(
+                        "[palex] warning: incompatible settings schema in {} ({err}); backup failed ({backup_err}); loaded defaults without overwriting",
+                        path.display()
+                    );
+                    None
+                }
+            };
+            return SettingsLoadOutcome {
+                settings: AppSettings {
+                    locale: detect_system_locale(),
+                    ..AppSettings::default()
+                }
+                .sanitized(),
+                needs_initial_save: false,
+                corrupt_backup_path: backup_path,
+                error: Some(format!("invalid settings schema in {}: {err}", path.display())),
+            };
+        }
+    };
+
+    let missing_device_id = raw_value
+        .get("deviceId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true);
+
+    if let Some(obj) = raw_value.as_object()
         && !obj.contains_key("autoReplaceMode")
         && let Some(legacy_auto_copy) = obj.get("autoCopyRemoteText").and_then(|v| v.as_bool())
     {
@@ -1047,7 +1181,17 @@ pub fn load_settings(path: &Path) -> AppSettings {
         };
     }
 
-    parsed.sanitized()
+    SettingsLoadOutcome {
+        settings: parsed.sanitized(),
+        needs_initial_save: missing_device_id,
+        corrupt_backup_path: None,
+        error: None,
+    }
+}
+
+/// Loads settings from `path`, delegating to [`load_settings_checked`].
+pub fn load_settings(path: &Path) -> AppSettings {
+    load_settings_checked(path).settings
 }
 
 /// Persists non-secret settings atomically via a temporary sibling file and rename.
@@ -1810,6 +1954,51 @@ mod tests {
         assert_eq!(
             load_settings(&path).idle_memory_reclaim,
             IdleMemoryReclaimMode::After5m
+        );
+    }
+
+    #[test]
+    fn corrupt_settings_json_is_backed_up_and_not_silently_overwritten() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.json");
+        let corrupt_payload = "{ \"theme\": \"dark\", broken_json_here ";
+        fs::write(&path, corrupt_payload).expect("write corrupt settings");
+
+        let outcome = load_settings_checked(&path);
+        assert!(!outcome.needs_initial_save);
+        assert!(outcome.error.is_some());
+        let backup_path = outcome
+            .corrupt_backup_path
+            .expect("corrupt settings must produce a backup path");
+        assert!(backup_path.exists());
+        assert!(
+            backup_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("settings.json.corrupt."))
+        );
+        assert_eq!(
+            fs::read_to_string(&backup_path).expect("read backup"),
+            corrupt_payload
+        );
+        assert!(
+            !path.exists(),
+            "original corrupt settings.json should be moved aside, not silently overwritten"
+        );
+        assert_eq!(outcome.settings.hotkey, DEFAULT_HOTKEY);
+
+        // Schema-incompatible valid JSON (e.g. wrong type for maxClipboardItems) is also backed up.
+        let bad_schema = r#"{ "maxClipboardItems": "not-a-number" }"#;
+        fs::write(&path, bad_schema).expect("write bad schema");
+        let schema_outcome = load_settings_checked(&path);
+        assert!(!schema_outcome.needs_initial_save);
+        assert!(schema_outcome.error.is_some());
+        let schema_backup = schema_outcome
+            .corrupt_backup_path
+            .expect("schema-corrupt settings must produce a backup");
+        assert_eq!(
+            fs::read_to_string(&schema_backup).expect("read schema backup"),
+            bad_schema
         );
     }
 }

@@ -374,6 +374,7 @@ impl SearchProvider for FileSearchProvider {
                 };
                 Ok(HostEffect::LaunchExternalTerminal {
                     command: None,
+                    argv: None,
                     cwd: Some(cwd),
                     message: format!("Opened terminal at {display_name}"),
                 })

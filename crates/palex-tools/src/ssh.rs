@@ -19,6 +19,35 @@ use serde_json::json;
 /// Canonical provider ID for [`SshHostsProvider`].
 pub const SSH_HOSTS_PROVIDER_ID: &str = "builtin.ssh";
 
+/// Maximum accepted length for a single OpenSSH `Host` alias.
+const MAX_SSH_ALIAS_LEN: usize = 253;
+
+/// Validates that `alias` is a safe OpenSSH host alias free of shell metacharacters,
+/// option flags (leading `-`), whitespace, control characters, quotes, and glob patterns.
+pub fn is_valid_ssh_host_alias(alias: &str) -> bool {
+    let bytes = alias.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_SSH_ALIAS_LEN {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() && bytes[0] != b'_' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates `alias` and returns a structured [`PluginError::InvalidInput`] on rejection.
+pub fn validate_ssh_host_alias(alias: &str) -> Result<&str, PluginError> {
+    let trimmed = alias.trim();
+    if trimmed != alias || !is_valid_ssh_host_alias(trimmed) {
+        return Err(PluginError::InvalidInput(format!(
+            "invalid SSH host alias '{alias}': must start with ASCII letter/digit/underscore and contain only [A-Za-z0-9._-]"
+        )));
+    }
+    Ok(trimmed)
+}
+
 /// Single parsed non-wildcard `Host` entry from `~/.ssh/config`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,11 +106,7 @@ pub fn parse_ssh_config(content: &str) -> Vec<SshHostEntry> {
             active_indices.clear();
             for alias_raw in split_ssh_tokens(value) {
                 let alias = unquote(alias_raw).trim();
-                if alias.is_empty()
-                    || alias.contains('*')
-                    || alias.contains('?')
-                    || alias.starts_with('!')
-                {
+                if !is_valid_ssh_host_alias(alias) {
                     continue;
                 }
                 if let Some(existing_pos) = entries.iter().position(|e| e.alias == alias) {
@@ -391,29 +416,28 @@ impl SearchProvider for SshHostsProvider {
         ctx: &ExecuteContext,
         host: &dyn HostContext,
     ) -> Result<HostEffect, PluginError> {
-        let alias = ctx
+        let raw_alias = ctx
             .payload
             .get("alias")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let command = ctx
+            .ok_or_else(|| PluginError::InvalidInput("missing SSH host alias".to_string()))?;
+        let alias = validate_ssh_host_alias(raw_alias)?;
+        let expected_command = format!("ssh {alias}");
+
+        if let Some(supplied_command) = ctx
             .payload
             .get("command")
             .and_then(serde_json::Value::as_str)
-            .map(ToString::to_string)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                if alias.is_empty() {
-                    None
-                } else {
-                    Some(format!("ssh {alias}"))
-                }
-            })
-            .ok_or_else(|| PluginError::InvalidInput("missing SSH host command".to_string()))?;
+            && supplied_command != expected_command
+        {
+            return Err(PluginError::InvalidInput(
+                "SSH command payload does not match validated host alias".to_string(),
+            ));
+        }
 
         if ctx.action_id == "copy" {
             return Ok(HostEffect::CopyText {
-                text: command,
+                text: expected_command,
                 record_history: true,
                 message: format!("Copied ssh command for {alias}"),
             });
@@ -424,7 +448,8 @@ impl SearchProvider for SshHostsProvider {
         }
 
         Ok(HostEffect::LaunchExternalTerminal {
-            command: Some(command),
+            command: Some(expected_command),
+            argv: Some(vec!["ssh".to_string(), alias.to_string()]),
             cwd: None,
             message: format!("Connecting to {alias}"),
         })
@@ -483,5 +508,176 @@ Match host prod-*
         assert_eq!(hosts[2].user.as_deref(), Some("admin"));
         assert_eq!(hosts[2].port, None);
         assert_eq!(hosts[2].display_target(), "admin@192.168.1.50");
+    }
+
+    #[test]
+    fn rejects_shell_metacharacters_and_option_injection_in_ssh_aliases() {
+        for valid in ["prod-api", "web_01.internal", "10.20.30.40", "_bastion", "a"] {
+            assert!(
+                is_valid_ssh_host_alias(valid),
+                "expected valid alias '{valid}'"
+            );
+            assert!(validate_ssh_host_alias(valid).is_ok());
+        }
+
+        let malicious = [
+            "",
+            "   ",
+            "-oProxyCommand=id",
+            "-p",
+            "host;id",
+            "host&calc",
+            "host&&whoami",
+            "host|cat",
+            "host$(whoami)",
+            "host`id`",
+            "host'quote",
+            "host\"quote",
+            "host\\slash",
+            "host\nid",
+            "host\rid",
+            "host name",
+            "host\tname",
+            "host*",
+            "host?",
+            "!excluded",
+            "host>out",
+            "host<in",
+            "user@host",
+            "host$HOME",
+        ];
+        for bad in malicious {
+            assert!(
+                !is_valid_ssh_host_alias(bad),
+                "expected malicious alias '{bad:?}' to be rejected"
+            );
+            assert!(validate_ssh_host_alias(bad).is_err());
+        }
+
+        let poisoned_cfg = r#"
+Host good-host
+    HostName 10.0.0.1
+
+Host evil;id evil$(whoami) evil`id` -oProxyCommand=touch /tmp/pwn "quoted;rm" bad|pipe bad&bg
+    HostName 10.0.0.2
+"#;
+        let parsed = parse_ssh_config(poisoned_cfg);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].alias, "good-host");
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_malicious_aliases_and_tampered_command_payloads() {
+        use std::sync::Arc;
+        use palex_plugin_api::{KvCache, SearchPatchEvent};
+
+        struct DummyHost {
+            kv: Arc<KvCache>,
+            http: reqwest::Client,
+        }
+
+        #[async_trait]
+        impl HostContext for DummyHost {
+            fn kv_cache(&self) -> Arc<KvCache> {
+                Arc::clone(&self.kv)
+            }
+            fn get_secret(&self, _p: &str, _k: &str) -> Result<Option<String>, PluginError> {
+                Ok(None)
+            }
+            fn has_secret(&self, _p: &str, _k: &str) -> bool {
+                false
+            }
+            fn http_client(&self) -> &reqwest::Client {
+                &self.http
+            }
+            fn latest_clipboard_text(&self) -> Option<String> {
+                None
+            }
+            fn copy_text(&self, _t: &str, _r: bool) -> Result<(), PluginError> {
+                Ok(())
+            }
+            fn record_frecency(&self, _id: &str) {}
+            fn frecency_boost(&self, _id: &str) -> u32 {
+                0
+            }
+            fn emit_search_patch(&self, _patch: SearchPatchEvent) {}
+        }
+
+        let host = DummyHost {
+            kv: Arc::new(KvCache::open_in_memory().expect("kv")),
+            http: reqwest::Client::new(),
+        };
+        let provider = SshHostsProvider::with_config_path(true, None);
+
+        // Tampered payload.command with valid alias MUST be rejected.
+        let tampered = provider
+            .execute(
+                &ExecuteContext {
+                    action_id: "connect".to_string(),
+                    payload: json!({
+                        "alias": "prod-api",
+                        "command": "ssh prod-api; touch /tmp/pwned"
+                    }),
+                    confirmed: false,
+                },
+                &host,
+            )
+            .await;
+        assert!(matches!(tampered, Err(PluginError::InvalidInput(_))));
+
+        // Command without alias MUST be rejected.
+        let missing_alias = provider
+            .execute(
+                &ExecuteContext {
+                    action_id: "connect".to_string(),
+                    payload: json!({
+                        "command": "sh -c id"
+                    }),
+                    confirmed: false,
+                },
+                &host,
+            )
+            .await;
+        assert!(matches!(missing_alias, Err(PluginError::InvalidInput(_))));
+
+        // Injection payload in alias MUST be rejected for both connect and copy.
+        for bad in ["prod;id", "-oProxyCommand=id", "box$(whoami)", "a`id`", "a\nb"] {
+            let err = provider
+                .execute(
+                    &ExecuteContext {
+                        action_id: "connect".to_string(),
+                        payload: json!({ "alias": bad }),
+                        confirmed: false,
+                    },
+                    &host,
+                )
+                .await;
+            assert!(
+                matches!(err, Err(PluginError::InvalidInput(_))),
+                "expected injection alias '{bad:?}' to fail execute"
+            );
+        }
+
+        // Valid alias produces argv-backed LaunchExternalTerminal.
+        let ok = provider
+            .execute(
+                &ExecuteContext {
+                    action_id: "connect".to_string(),
+                    payload: json!({ "alias": "prod-api" }),
+                    confirmed: false,
+                },
+                &host,
+            )
+            .await
+            .expect("valid ssh execute");
+        assert_eq!(
+            ok,
+            HostEffect::LaunchExternalTerminal {
+                command: Some("ssh prod-api".to_string()),
+                argv: Some(vec!["ssh".to_string(), "prod-api".to_string()]),
+                cwd: None,
+                message: "Connecting to prod-api".to_string(),
+            }
+        );
     }
 }

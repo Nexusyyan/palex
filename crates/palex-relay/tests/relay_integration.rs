@@ -978,3 +978,65 @@ async fn blob_quota_lru_eviction_and_background_ttl_sweeper() {
 
     relay.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn streaming_upload_times_out_on_stalled_connection_and_cleans_up_temp_file() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut config = RelayConfig::for_testing(dir.path().to_path_buf(), TEST_TOKEN);
+    config.upload_idle_timeout = Duration::from_millis(150);
+    config.upload_total_timeout = Duration::from_secs(2);
+    let relay = start_server(config).await.expect("start relay");
+    let addr = relay.addr();
+
+    let digest = sha256_hex(b"never-completed-payload");
+    let mut stream = TcpStream::connect(addr).await.expect("connect tcp");
+    // Send valid headers promising 1024 bytes, write only 5 bytes, then stall.
+    let partial_req = format!(
+        "PUT /v1/blobs/{digest} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Authorization: Bearer {TEST_TOKEN}\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Content-Length: 1024\r\n\
+         Connection: close\r\n\
+         \r\n\
+         hello"
+    );
+    stream
+        .write_all(partial_req.as_bytes())
+        .await
+        .expect("write partial upload");
+    stream.flush().await.expect("flush partial upload");
+
+    let mut resp_buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut resp_buf))
+        .await
+        .expect("server must close with 408 before test timeout")
+        .expect("read timeout response");
+
+    let raw = String::from_utf8_lossy(&resp_buf);
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed HTTP response: {raw:?}"));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("status code");
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT.as_u16());
+    let err: ErrorBody = serde_json::from_str(body).expect("408 json body");
+    assert_eq!(err.code, "upload_timeout");
+
+    // Verify no partial `.tmp-*` file remains on disk after timeout.
+    let stray_tmps: Vec<_> = std::fs::read_dir(dir.path().join("blobs"))
+        .expect("read blobs dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+        .collect();
+    assert!(
+        stray_tmps.is_empty(),
+        "found stray temp files after upload timeout: {stray_tmps:?}"
+    );
+
+    relay.shutdown().await.expect("shutdown");
+}

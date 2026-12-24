@@ -19,7 +19,8 @@ use tokio::task::JoinHandle;
 
 pub use crate::config::{
     DEFAULT_BIND_ADDR, DEFAULT_DATA_DIR, DEFAULT_HELLO_TIMEOUT_SECS, DEFAULT_MAX_BLOB_MB,
-    DEFAULT_SWEEP_INTERVAL_SECS, DEFAULT_TTL_DAYS, PLACEHOLDER_TOKEN, RelayConfig,
+    DEFAULT_SWEEP_INTERVAL_SECS, DEFAULT_TTL_DAYS, DEFAULT_UPLOAD_IDLE_TIMEOUT_SECS,
+    DEFAULT_UPLOAD_TOTAL_TIMEOUT_SECS, PLACEHOLDER_TOKEN, RelayConfig,
 };
 pub use crate::error::{ErrorBody, RelayError};
 pub use crate::http::{BlobUploadResponse, HealthResponse};

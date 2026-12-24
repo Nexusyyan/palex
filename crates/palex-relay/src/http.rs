@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
@@ -164,9 +165,32 @@ async fn put_content_with_limit(
     let mut hasher = Sha256::new();
     let mut total_bytes: u64 = 0;
     let mut stream = body.into_data_stream();
+    let idle_timeout = state.config.upload_idle_timeout;
+    let total_deadline = tokio::time::Instant::now() + state.config.upload_total_timeout;
 
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|_| {
+    loop {
+        let now = tokio::time::Instant::now();
+        let remaining_total = total_deadline.saturating_duration_since(now);
+        if remaining_total.is_zero() {
+            return Err(ApiError::request_timeout(
+                "upload exceeded maximum total duration",
+            ));
+        }
+        let step_budget: Duration = idle_timeout.min(remaining_total);
+        let next_chunk = match tokio::time::timeout(step_budget, stream.next()).await {
+            Ok(Some(chunk_res)) => chunk_res,
+            Ok(None) => break,
+            Err(_) => {
+                let msg = if remaining_total <= idle_timeout {
+                    "upload exceeded maximum total duration"
+                } else {
+                    "upload stream timed out waiting for data"
+                };
+                return Err(ApiError::request_timeout(msg));
+            }
+        };
+
+        let chunk = next_chunk.map_err(|_| {
             ApiError::bad_request("invalid_body", "failed to read upload request body")
         })?;
         let next_total = total_bytes.checked_add(chunk.len() as u64).ok_or_else(|| {

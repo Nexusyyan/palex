@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 pub use app_provider::{
     AppEntry, MAX_APP_SCAN_DEPTH, MAX_WINDOWS_SCAN_DEPTH, default_app_directories,
     discover_installed_apps, is_windows_uninstaller_name, launch_application,
-    launch_external_terminal, open_path_or_url, parse_macos_app_bundle, reveal_in_file_manager,
-    scan_app_directories, scan_macos_app_bundles, scan_windows_app_entries,
+    launch_external_terminal, launch_external_terminal_argv, open_path_or_url,
+    parse_macos_app_bundle, reveal_in_file_manager, scan_app_directories, scan_macos_app_bundles,
+    scan_windows_app_entries,
 };
 pub use calculator::{CalcResult, evaluate_expression, format_number};
 pub use command_provider::{
