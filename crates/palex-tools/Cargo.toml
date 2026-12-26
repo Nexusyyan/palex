@@ -9,7 +9,7 @@ repository.workspace = true
 [dependencies]
 async-trait.workspace = true
 base64 = "0.22"
-getrandom = "0.3"
+getrandom = "0.4"
 palex-core = { path = "../palex-core" }
 palex-plugin-api = { path = "../palex-plugin-api" }
 reqwest.workspace = true
