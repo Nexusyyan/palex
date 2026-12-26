@@ -610,6 +610,11 @@ pub fn open_or_focus_settings(app: &AppHandle, section: Option<&str>) -> Result<
     let valid_section = sanitize_settings_section(section);
 
     if let Some(window) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+            let _ = app.show();
+        }
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
@@ -651,6 +656,12 @@ pub fn open_or_focus_settings(app: &AppHandle, section: Option<&str>) -> Result<
         }})();"
     );
 
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+        let _ = app.show();
+    }
+
     let window = WebviewWindowBuilder::new(app, SETTINGS_WINDOW_LABEL, WebviewUrl::App(url.into()))
         .title("Palex Settings")
         .inner_size(920.0, 640.0)
@@ -665,6 +676,16 @@ pub fn open_or_focus_settings(app: &AppHandle, section: Option<&str>) -> Result<
         .initialization_script(&init_script)
         .build()
         .map_err(|err| format!("failed to open settings window: {err}"))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_for_close = app.clone();
+        window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                let _ = app_for_close.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
+        });
+    }
 
     let _ = window.set_focus();
     Ok(())

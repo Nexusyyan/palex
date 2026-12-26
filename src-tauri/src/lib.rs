@@ -174,6 +174,13 @@ pub fn run_with_profile(cli_profile: Option<PathBuf>, send_paths: Vec<PathBuf>) 
                 .build(),
         )
         .setup(move |app| {
+            // Keep Palex as a menu-bar-first launcher on macOS without cluttering the Dock;
+            // the Dock icon appears only while the secondary Settings window is open.
+            #[cfg(target_os = "macos")]
+            {
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
+
             let (data_dir, cache_dir, log_dir, is_isolated_profile) =
                 resolve_data_and_cache_dirs(app, setup_cli_profile.as_deref())?;
 
