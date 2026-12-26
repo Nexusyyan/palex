@@ -20,6 +20,16 @@ on:
         required: false
         type: boolean
         default: false
+      skip_macos:
+        description: 'Skip hosted macOS build (Plan B hybrid: build & upload macOS locally)'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Publish GitHub Release as Draft (forced true when skip_macos=true)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -310,6 +320,7 @@ jobs:
   build-macos:
     name: Build macOS arm64 Desktop & Relay
     needs: [meta]
+    if: ${{ inputs.skip_macos != true }}
     runs-on: macos-latest
 
     steps:
@@ -579,7 +590,7 @@ jobs:
   publish-release:
     name: Generate Checksums & Publish GitHub Release
     needs: [meta, build-windows, build-macos, build-linux-relay]
-    if: ${{ inputs.dry_run != true }}
+    if: ${{ always() && !cancelled() && inputs.dry_run != true && needs.meta.result == 'success' && needs.build-windows.result == 'success' && needs.build-linux-relay.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
     runs-on: ubuntu-latest
 
     steps:
@@ -598,6 +609,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.meta.outputs.tag }}
           GH_REPO: ${{ github.repository }}
+          SKIP_MACOS: ${{ inputs.skip_macos == true }}
         run: |
           set -euo pipefail
           tag="${RELEASE_TAG}"
@@ -609,14 +621,23 @@ jobs:
           relay_win_exe="palex-relay-${tag}-x86_64-windows.exe"
           relay_linux_tgz="palex-relay-${tag}-x86_64-linux.tar.gz"
 
-          files=(
-            "${macos_zip}"
-            "${win_portable_zip}"
-            "${win_standalone_exe}"
-            "${relay_macos_tgz}"
-            "${relay_win_exe}"
-            "${relay_linux_tgz}"
-          )
+          if [ "${SKIP_MACOS}" = "true" ]; then
+            files=(
+              "${win_portable_zip}"
+              "${win_standalone_exe}"
+              "${relay_win_exe}"
+              "${relay_linux_tgz}"
+            )
+          else
+            files=(
+              "${macos_zip}"
+              "${win_portable_zip}"
+              "${win_standalone_exe}"
+              "${relay_macos_tgz}"
+              "${relay_win_exe}"
+              "${relay_linux_tgz}"
+            )
+          fi
 
           for f in "${files[@]}"; do
             test -f "release-artifacts/${f}" || {
@@ -631,7 +652,13 @@ jobs:
           )
 
           get_hash() {
-            awk -v name="$1" '$2 == name { print tolower($1) }' release-artifacts/SHA256SUMS.txt
+            local h
+            h="$(awk -v name="$1" '$2 == name { print tolower($1) }' release-artifacts/SHA256SUMS.txt)"
+            if [ -n "${h}" ]; then
+              printf '%s' "${h}"
+            else
+              printf '__SHA256_%s__' "$1"
+            fi
           }
 
           cat > release-downloads.md <<EOF
@@ -742,10 +769,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          IS_DRAFT: ${{ inputs.draft == true || inputs.skip_macos == true }}
         run: |
           set -euo pipefail
           tag="${RELEASE_TAG}"
-          assets=(
+          candidates=(
             "release-artifacts/palex-${tag}-aarch64-macos.zip"
             "release-artifacts/palex-${tag}-x86_64-windows-portable.zip"
             "release-artifacts/palex-${tag}-x86_64-windows.exe"
@@ -754,13 +782,19 @@ jobs:
             "release-artifacts/palex-relay-${tag}-x86_64-linux.tar.gz"
             "release-artifacts/SHA256SUMS.txt"
           )
+          assets=()
+          for f in "${candidates[@]}"; do
+            if [ -f "${f}" ]; then
+              assets+=("${f}")
+            fi
+          done
 
           if gh release view "${tag}" >/dev/null 2>&1; then
             echo "Release ${tag} already exists; updating assets and notes..."
             gh release upload "${tag}" "${assets[@]}" --clobber
             gh release edit "${tag}" --title "${APP_DISPLAY_NAME} ${tag}" --notes-file release-notes.md
           else
-            echo "Creating GitHub Release ${tag}..."
+            echo "Creating GitHub Release ${tag} (draft=${IS_DRAFT})..."
             cmd_args=(
               release create "${tag}"
               "${assets[@]}"
@@ -768,6 +802,9 @@ jobs:
               --notes-file release-notes.md
               --target "${GITHUB_SHA}"
             )
+            if [[ "${IS_DRAFT}" == "true" ]]; then
+              cmd_args+=(--draft)
+            fi
             if [[ "${tag}" == *-* ]]; then
               cmd_args+=(--prerelease)
             fi
