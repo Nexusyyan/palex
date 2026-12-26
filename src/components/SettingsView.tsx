@@ -17,6 +17,7 @@ import type {
   AppSettings,
   AutoClearSearchMode,
   AutoReplaceClipboardMode,
+  HomeScreenMode,
   IdleMemoryReclaimMode,
   LocaleCode,
   OriginPlatform,
@@ -904,6 +905,48 @@ export function SettingsView({
                       <span className="palex-hotkey-badge">
                         {formatDisplayHotkey(settings.hotkey, isMacPlatform())}
                       </span>
+                    </div>
+                  </div>
+
+                  <div className="palex-card-row">
+                    <div className="palex-field-info">
+                      <span className="palex-field-title">
+                        {t("settings.generalFields.homeScreenTitle")}
+                      </span>
+                      <span className="palex-field-desc">
+                        {t("settings.generalFields.homeScreenDesc")}
+                      </span>
+                    </div>
+                    <div className="palex-field-control">
+                      <SegmentedControl<HomeScreenMode>
+                        ariaLabel={t("settings.generalFields.homeScreenTitle")}
+                        compact
+                        value={settings.homeScreenMode ?? "frequent_first"}
+                        onChange={(nextMode) => {
+                          if (nextMode === (settings.homeScreenMode ?? "frequent_first")) return;
+                          void onUpdateSettings(
+                            {
+                              ...settings,
+                              homeScreenMode: nextMode,
+                            },
+                            t("toast.settingsSaved"),
+                          );
+                        }}
+                        options={[
+                          {
+                            value: "frequent_first",
+                            label: t("settings.generalFields.homeScreenOptions.frequentFirst"),
+                          },
+                          {
+                            value: "apps_only",
+                            label: t("settings.generalFields.homeScreenOptions.appsOnly"),
+                          },
+                          {
+                            value: "clipboard_first",
+                            label: t("settings.generalFields.homeScreenOptions.clipboardFirst"),
+                          },
+                        ]}
+                      />
                     </div>
                   </div>
 

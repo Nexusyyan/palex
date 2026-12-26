@@ -30,7 +30,9 @@ use crate::provider_hub::{
     ExtensionSummaryDto, FileSearchTestDto, ProviderHub, ProviderSearchBatch,
     SaveProviderSecretResponse,
 };
-use crate::settings::{AppSettings, AutoClearSearchMode, SyncMode, ThemeMode, save_settings};
+use crate::settings::{
+    AppSettings, AutoClearSearchMode, HomeScreenMode, SyncMode, ThemeMode, save_settings,
+};
 use crate::sync_manager::{
     DesktopEventSink, LanPeerDto, NoopEventSink, SaveLanSecretResponse, SaveSyncTokenResponse,
     SyncConnectionTestDto, SyncManager, SyncStatusDto,
@@ -310,6 +312,18 @@ pub fn strip_clip_prefix(id: &str) -> &str {
 /// Minimum interval between opportunistic app-directory `mtime` checks while typing.
 const APP_STALENESS_CHECK_COOLDOWN: Duration = Duration::from_secs(3);
 
+/// Lazy refresh interval for macOS OS-level application usage metadata (`mdls`) on palette open.
+const OS_USAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+/// Number of top frequently used applications pinned above clipboard items in `FrequentFirst` mode.
+const HOME_FREQUENT_APP_SLOTS: usize = 5;
+
+/// Number of top pinned clipboard entries surfaced right below frequent apps in `FrequentFirst` mode.
+const HOME_PINNED_CLIP_SLOTS: usize = 3;
+
+/// Number of recent unpinned clipboard entries surfaced below pinned clips in `FrequentFirst` mode.
+const HOME_RECENT_CLIP_SLOTS: usize = 6;
+
 /// Thread-safe desktop application state shared across Tauri commands, tray actions, watcher, and sync.
 pub struct DesktopState {
     launcher: Arc<Mutex<LauncherEngine>>,
@@ -331,6 +345,7 @@ pub struct DesktopState {
     palette_sync_dirty: AtomicBool,
     app_refresh_in_flight: AtomicBool,
     last_app_staleness_check: Mutex<Option<Instant>>,
+    last_app_index_refreshed: Mutex<Option<Instant>>,
     watcher: Mutex<Option<ClipboardWatcher>>,
 }
 
@@ -466,6 +481,7 @@ impl DesktopState {
             palette_sync_dirty: AtomicBool::new(false),
             app_refresh_in_flight: AtomicBool::new(false),
             last_app_staleness_check: Mutex::new(None),
+            last_app_index_refreshed: Mutex::new(None),
             watcher: Mutex::new(None),
         }
     }
@@ -844,11 +860,15 @@ impl DesktopState {
             .lock()
             .map_err(|_| "launcher state lock poisoned".to_string())?;
         let indexed_app_count = engine.apply_prepared_apps(prepared);
+        if let Ok(mut guard) = self.last_app_index_refreshed.lock() {
+            *guard = Some(Instant::now());
+        }
         Ok(RefreshAppIndexResponse { indexed_app_count })
     }
 
     /// Lazily checks whether any configured application directory changed `mtime` since the
-    /// last index scan, spawning a single non-blocking background refresh when stale.
+    /// last index scan (or on macOS whether OS usage metadata is older than 30 minutes on open),
+    /// spawning a single non-blocking background refresh when stale.
     ///
     /// Runs zero background timers or idle wakeups: called only when summoning the palette
     /// (`force_check = true`) or opportunistically during `All`/`Apps` searches (`force_check = false`,
@@ -868,12 +888,23 @@ impl DesktopState {
             *guard = Some(now);
         }
 
-        let is_stale = self
+        let (is_dir_stale, has_app_dirs) = self
             .launcher
             .lock()
-            .map(|engine| engine.app_index_is_stale())
-            .unwrap_or(false);
-        if !is_stale {
+            .map(|engine| (engine.app_index_is_stale(), !engine.scan_snapshot().0.is_empty()))
+            .unwrap_or((false, false));
+
+        let is_os_usage_stale = cfg!(target_os = "macos")
+            && force_check
+            && has_app_dirs
+            && self
+                .last_app_index_refreshed
+                .lock()
+                .ok()
+                .and_then(|guard| *guard)
+                .is_some_and(|prev| now.saturating_duration_since(prev) >= OS_USAGE_REFRESH_INTERVAL);
+
+        if !is_dir_stale && !is_os_usage_stale {
             return false;
         }
 
@@ -984,6 +1015,14 @@ impl DesktopState {
         let trimmed = query.trim();
         let is_empty_query = trimmed.is_empty();
         let exclusive_scope = provider_batch.exclusive_scope;
+        let home_screen_mode = self
+            .settings
+            .read()
+            .map(|s| s.home_screen_mode)
+            .unwrap_or_default();
+        let is_empty_all_home = !exclusive_scope && is_empty_query && tab == PaletteTab::All;
+        let skip_clipboard_for_apps_only =
+            is_empty_all_home && home_screen_mode == HomeScreenMode::AppsOnly;
 
         let (indexed_app_count, launcher_entries) = {
             let engine = self
@@ -1067,16 +1106,101 @@ impl DesktopState {
 
         let mut results = Vec::new();
 
-        for entry in launcher_entries {
-            if entry.category == ResultCategory::Calculator
-                && let Ok(mut calc_guard) = self.last_calculator_value.lock()
-            {
-                *calc_guard = entry.calculator_value.clone();
+        if is_empty_all_home {
+            let mut freq_app_rank = 0usize;
+            let mut unused_app_rank = 0usize;
+            let mut freq_cmd_rank = 0usize;
+            let mut unused_cmd_rank = 0usize;
+
+            for entry in launcher_entries {
+                if home_screen_mode == HomeScreenMode::AppsOnly
+                    && entry.category != ResultCategory::App
+                {
+                    continue;
+                }
+                let score = match home_screen_mode {
+                    HomeScreenMode::AppsOnly => {
+                        let rank = freq_app_rank;
+                        freq_app_rank += 1;
+                        1_000_000_u32.saturating_sub(u32::try_from(rank).unwrap_or(u32::MAX))
+                    }
+                    HomeScreenMode::FrequentFirst => match entry.category {
+                        ResultCategory::App if entry.score > 0 => {
+                            let rank = freq_app_rank;
+                            freq_app_rank += 1;
+                            if rank < HOME_FREQUENT_APP_SLOTS {
+                                900_000_u32.saturating_sub((rank as u32) * 1_000)
+                            } else {
+                                480_000_u32.saturating_sub(
+                                    ((rank - HOME_FREQUENT_APP_SLOTS) as u32) * 100,
+                                )
+                            }
+                        }
+                        ResultCategory::App => {
+                            let rank = unused_app_rank;
+                            unused_app_rank += 1;
+                            400_000_u32.saturating_sub(u32::try_from(rank).unwrap_or(u32::MAX))
+                        }
+                        ResultCategory::Command if entry.score > 0 => {
+                            let rank = freq_cmd_rank;
+                            freq_cmd_rank += 1;
+                            520_000_u32.saturating_sub((rank as u32) * 1_000)
+                        }
+                        ResultCategory::Command => {
+                            let rank = unused_cmd_rank;
+                            unused_cmd_rank += 1;
+                            420_000_u32.saturating_sub((rank as u32) * 100)
+                        }
+                        ResultCategory::Calculator | ResultCategory::Clipboard => entry.score,
+                    },
+                    HomeScreenMode::ClipboardFirst => match entry.category {
+                        ResultCategory::App if entry.score > 0 => {
+                            let rank = freq_app_rank;
+                            freq_app_rank += 1;
+                            500_000_u32.saturating_sub((rank as u32) * 100)
+                        }
+                        ResultCategory::App => {
+                            let rank = unused_app_rank;
+                            unused_app_rank += 1;
+                            420_000_u32.saturating_sub(u32::try_from(rank).unwrap_or(u32::MAX))
+                        }
+                        ResultCategory::Command if entry.score > 0 => {
+                            let rank = freq_cmd_rank;
+                            freq_cmd_rank += 1;
+                            460_000_u32.saturating_sub((rank as u32) * 100)
+                        }
+                        ResultCategory::Command => {
+                            let rank = unused_cmd_rank;
+                            unused_cmd_rank += 1;
+                            400_000_u32.saturating_sub((rank as u32) * 100)
+                        }
+                        ResultCategory::Calculator | ResultCategory::Clipboard => entry.score,
+                    },
+                };
+                results.push(map_launcher_entry_with_score(entry, trimmed, score));
             }
-            results.push(map_launcher_entry(entry, trimmed, tab, is_empty_query));
+        } else if !exclusive_scope && is_empty_query && tab == PaletteTab::Apps {
+            // Preserve LauncherEngine's exact blended frequency + recency + alphabetical order.
+            for (rank, entry) in launcher_entries.into_iter().enumerate() {
+                let score = 1_000_000_u32.saturating_sub(u32::try_from(rank).unwrap_or(u32::MAX));
+                results.push(map_launcher_entry_with_score(entry, trimmed, score));
+            }
+        } else {
+            for entry in launcher_entries {
+                if entry.category == ResultCategory::Calculator
+                    && let Ok(mut calc_guard) = self.last_calculator_value.lock()
+                {
+                    *calc_guard = entry.calculator_value.clone();
+                }
+                let score = entry.score;
+                results.push(map_launcher_entry_with_score(entry, trimmed, score));
+            }
         }
 
-        if !exclusive_scope && matches!(tab, PaletteTab::All | PaletteTab::Clipboard | PaletteTab::Pinned) {
+        if !exclusive_scope
+            && !skip_clipboard_for_apps_only
+            && matches!(tab, PaletteTab::All | PaletteTab::Clipboard | PaletteTab::Pinned)
+        {
             let available_clips = if tab == PaletteTab::Pinned {
                 pinned_count
             } else {
@@ -1108,21 +1232,28 @@ impl DesktopState {
                     if is_empty_query {
                         let score = match tab {
                             PaletteTab::All => {
+                                let (pinned_cap, unpinned_cap) = match home_screen_mode {
+                                    HomeScreenMode::FrequentFirst => {
+                                        (HOME_PINNED_CLIP_SLOTS, HOME_RECENT_CLIP_SLOTS)
+                                    }
+                                    HomeScreenMode::ClipboardFirst => (6, 8),
+                                    HomeScreenMode::AppsOnly => (0, 0),
+                                };
                                 if clip.pinned {
                                     let rank = pinned_seen;
                                     pinned_seen += 1;
-                                    if rank < 6 {
-                                        600_u32.saturating_sub(rank as u32 * 4)
+                                    if rank < pinned_cap {
+                                        700_000_u32.saturating_sub((rank as u32) * 1_000)
                                     } else {
-                                        320_u32.saturating_sub(rank as u32)
+                                        320_000_u32.saturating_sub((rank as u32) * 10)
                                     }
                                 } else {
                                     let rank = unpinned_seen;
                                     unpinned_seen += 1;
-                                    if rank < 8 {
-                                        540_u32.saturating_sub(rank as u32 * 4)
+                                    if rank < unpinned_cap {
+                                        600_000_u32.saturating_sub((rank as u32) * 1_000)
                                     } else {
-                                        300_u32.saturating_sub(rank as u32)
+                                        300_000_u32.saturating_sub((rank as u32) * 10)
                                     }
                                 }
                             }
@@ -1453,7 +1584,7 @@ impl DesktopState {
                         hide_palette: true,
                         open_settings: false,
                         open_settings_section: None,
-                        emit_clipboard_updated: false,
+                        emit_clipboard_updated: true,
                         emit_settings_updated: None,
                         request_quit: false,
                     })
@@ -1469,17 +1600,27 @@ impl DesktopState {
     }
 
     fn execute_builtin_command(&self, command_id: &str) -> Result<ExecuteOutcome, String> {
+        let record_command_frecency = |id: &str| {
+            if let Ok(mut engine) = self.launcher.lock() {
+                let _ = engine.record_launch(id);
+            }
+        };
+
         match command_id {
-            CMD_SETTINGS => Ok(ExecuteOutcome {
-                response: ExecutePaletteItemResponse::simple("open_settings", "open_settings"),
-                hide_palette: true,
-                open_settings: true,
-                open_settings_section: None,
-                emit_clipboard_updated: false,
-                emit_settings_updated: None,
-                request_quit: false,
-            }),
+            CMD_SETTINGS => {
+                record_command_frecency(CMD_SETTINGS);
+                Ok(ExecuteOutcome {
+                    response: ExecutePaletteItemResponse::simple("open_settings", "open_settings"),
+                    hide_palette: true,
+                    open_settings: true,
+                    open_settings_section: None,
+                    emit_clipboard_updated: true,
+                    emit_settings_updated: None,
+                    request_quit: false,
+                })
+            }
             CMD_REFRESH_APPS => {
+                record_command_frecency(CMD_REFRESH_APPS);
                 let res = self.refresh_app_index()?;
                 Ok(ExecuteOutcome {
                     response: ExecutePaletteItemResponse::simple(
@@ -1495,6 +1636,7 @@ impl DesktopState {
                 })
             }
             CMD_CLEAR_CLIPBOARD => {
+                record_command_frecency(CMD_CLEAR_CLIPBOARD);
                 let res = self.clear_unpinned_clips()?;
                 Ok(ExecuteOutcome {
                     response: ExecutePaletteItemResponse::simple(
@@ -1510,6 +1652,7 @@ impl DesktopState {
                 })
             }
             CMD_TOGGLE_THEME => {
+                record_command_frecency(CMD_TOGGLE_THEME);
                 let mut next = self.get_settings()?;
                 next.theme = match next.theme {
                     ThemeMode::Dark => ThemeMode::Light,
@@ -1524,12 +1667,13 @@ impl DesktopState {
                     hide_palette: false,
                     open_settings: false,
                     open_settings_section: None,
-                    emit_clipboard_updated: false,
+                    emit_clipboard_updated: true,
                     emit_settings_updated: Some(saved),
                     request_quit: false,
                 })
             }
             CMD_SEND_FILES => {
+                record_command_frecency(CMD_SEND_FILES);
                 let mut response =
                     ExecutePaletteItemResponse::simple("open_file_transfer", "send_files");
                 response.keep_open = true;
@@ -1538,20 +1682,23 @@ impl DesktopState {
                     hide_palette: false,
                     open_settings: false,
                     open_settings_section: None,
-                    emit_clipboard_updated: false,
+                    emit_clipboard_updated: true,
                     emit_settings_updated: None,
                     request_quit: false,
                 })
             }
-            CMD_CHECK_UPDATES => Ok(ExecuteOutcome {
-                response: ExecutePaletteItemResponse::simple("check_updates", "general"),
-                hide_palette: true,
-                open_settings: true,
-                open_settings_section: Some("general".to_string()),
-                emit_clipboard_updated: false,
-                emit_settings_updated: None,
-                request_quit: false,
-            }),
+            CMD_CHECK_UPDATES => {
+                record_command_frecency(CMD_CHECK_UPDATES);
+                Ok(ExecuteOutcome {
+                    response: ExecutePaletteItemResponse::simple("check_updates", "general"),
+                    hide_palette: true,
+                    open_settings: true,
+                    open_settings_section: Some("general".to_string()),
+                    emit_clipboard_updated: true,
+                    emit_settings_updated: None,
+                    request_quit: false,
+                })
+            }
             CMD_QUIT => Ok(ExecuteOutcome {
                 response: ExecutePaletteItemResponse::simple("quit", "quit"),
                 hide_palette: true,
@@ -1893,11 +2040,10 @@ impl DesktopState {
     }
 }
 
-fn map_launcher_entry(
+fn map_launcher_entry_with_score(
     entry: ScoredPaletteEntry,
     trimmed_query: &str,
-    tab: PaletteTab,
-    is_empty_query: bool,
+    score: u32,
 ) -> PaletteResultItem {
     let category = match entry.category {
         ResultCategory::App => PaletteCategory::App,
@@ -1910,16 +2056,6 @@ fn map_launcher_entry(
         format!("{CALC_ID_PREFIX}{trimmed_query}")
     } else {
         entry.id
-    };
-
-    let score = if is_empty_query && tab == PaletteTab::All {
-        match entry.category {
-            ResultCategory::App => 460_u32.saturating_add(entry.score),
-            ResultCategory::Command => 440_u32.saturating_add(entry.score),
-            ResultCategory::Calculator | ResultCategory::Clipboard => entry.score,
-        }
-    } else {
-        entry.score
     };
 
     let highlight_card = entry.category == ResultCategory::Calculator;
@@ -2963,5 +3099,165 @@ mod tests {
             }
             assert!(found, "UsageDesk must appear automatically after lazy refresh");
         }
+    }
+
+    #[test]
+    fn home_screen_modes_order_frequent_first_apps_only_and_clipboard_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clip_dir = tmp.path().join("clipboard");
+        let backend = Arc::new(MemoryClipboardBackend::new());
+        let config = ClipboardConfig::new(&clip_dir, "test-mac");
+        let clipboard =
+            Arc::new(ClipboardService::new(config, backend.clone()).expect("clipboard service"));
+
+        let mut engine =
+            LauncherEngine::with_app_dirs(Vec::new(), None, FrecencyStore::new_in_memory());
+        let app_specs = [
+            ("app:one", "AppOne"),
+            ("app:two", "AppTwo"),
+            ("app:three", "AppThree"),
+            ("app:four", "AppFour"),
+            ("app:five", "AppFive"),
+            ("app:six", "AppSix"),
+            ("app:unused", "AppUnused"),
+        ];
+        engine.set_apps(
+            app_specs
+                .iter()
+                .map(|(id, name)| AppEntry {
+                    id: (*id).to_string(),
+                    name: (*name).to_string(),
+                    bundle_id: Some((*id).trim_start_matches("app:").to_string()),
+                    path: PathBuf::from(format!("/Applications/{name}.app")),
+                    icon_source: None,
+                    keywords: Vec::new(),
+                })
+                .collect(),
+        );
+
+        let state = DesktopState::new(
+            engine,
+            clipboard,
+            AppSettings::default(),
+            tmp.path().join("settings.json"),
+        );
+
+        let now_ms = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(1_798_000_000_000);
+
+        backend.push_text("Pinned note", Vec::new(), Some("Notes".to_string()), None);
+        let pinned_clip = match state.clipboard().poll_once_at(now_ms - 10_000).expect("poll 1") {
+            palex_clipboard::CaptureOutcome::Captured(item) => *item,
+            other => panic!("expected Captured, got {other:?}"),
+        };
+        state.toggle_pin_clip(&pinned_clip.id).expect("pin clip");
+
+        backend.push_text("Recent clip", Vec::new(), Some("Safari".to_string()), None);
+        state.clipboard().poll_once_at(now_ms).expect("poll 2");
+
+        // 1. Cold start under default FrequentFirst: zero used apps -> clips stay on top (no alphabetical app takeover).
+        let cold_home = state
+            .search_palette("", PaletteTab::All, 20)
+            .expect("cold home");
+        assert_eq!(cold_home.items[0].category, PaletteCategory::Clipboard);
+        assert_eq!(cold_home.items[0].title, "Pinned note");
+        assert_eq!(cold_home.items[1].title, "Recent clip");
+
+        // 2. Record 6 frequently used apps (AppOne most frequent -> AppSix 6th) and verify top-5 quota.
+        {
+            let mut guard = state.launcher.lock().expect("lock");
+            for (count, id) in [
+                (12usize, "app:one"),
+                (10, "app:two"),
+                (8, "app:three"),
+                (6, "app:four"),
+                (4, "app:five"),
+                (2, "app:six"),
+            ] {
+                for _ in 0..count {
+                    guard.record_launch(id).expect("record");
+                }
+            }
+        }
+
+        let freq_home = state
+            .search_palette("", PaletteTab::All, 20)
+            .expect("frequent_first home");
+        let top_titles: Vec<&str> = freq_home.items.iter().take(7).map(|i| i.title.as_str()).collect();
+        assert_eq!(
+            top_titles,
+            vec![
+                "AppOne",
+                "AppTwo",
+                "AppThree",
+                "AppFour",
+                "AppFive",
+                "Pinned note",
+                "Recent clip",
+            ],
+            "FrequentFirst must surface top 5 frequent apps followed immediately by pinned and recent clips"
+        );
+        assert!(
+            freq_home.items.iter().skip(7).any(|i| i.title == "AppSix"),
+            "6th frequent app remains below the initial clipboard block"
+        );
+
+        // 3. AppsOnly mode: empty All tab shows apps only in frequency order; keyword search still finds clips.
+        let mut settings = state.get_settings().expect("get settings");
+        settings.home_screen_mode = HomeScreenMode::AppsOnly;
+        state.update_settings(settings.clone()).expect("set apps_only");
+
+        let apps_only_home = state
+            .search_palette("", PaletteTab::All, 20)
+            .expect("apps_only home");
+        assert!(
+            apps_only_home
+                .items
+                .iter()
+                .all(|i| i.category == PaletteCategory::App),
+            "AppsOnly empty home must not mix clipboard or commands"
+        );
+        assert_eq!(
+            apps_only_home
+                .items
+                .iter()
+                .map(|i| i.title.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "AppOne",
+                "AppTwo",
+                "AppThree",
+                "AppFour",
+                "AppFive",
+                "AppSix",
+                "AppUnused",
+            ]
+        );
+        let apps_only_search = state
+            .search_palette("Pinned note", PaletteTab::All, 10)
+            .expect("search in apps_only");
+        assert!(
+            apps_only_search
+                .items
+                .iter()
+                .any(|i| i.category == PaletteCategory::Clipboard && i.title == "Pinned note"),
+            "non-empty search in AppsOnly mode must still return clipboard matches"
+        );
+
+        // 4. ClipboardFirst mode: clips always precede frequent apps.
+        settings.home_screen_mode = HomeScreenMode::ClipboardFirst;
+        state
+            .update_settings(settings)
+            .expect("set clipboard_first");
+
+        let clip_first_home = state
+            .search_palette("", PaletteTab::All, 20)
+            .expect("clipboard_first home");
+        assert_eq!(clip_first_home.items[0].title, "Pinned note");
+        assert_eq!(clip_first_home.items[1].title, "Recent clip");
+        assert_eq!(clip_first_home.items[2].title, "AppOne");
+        assert_eq!(clip_first_home.items[3].title, "AppTwo");
     }
 }

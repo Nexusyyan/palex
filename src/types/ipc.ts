@@ -33,6 +33,11 @@ export type ResolvedTheme = "light" | "dark";
 
 export type LocaleCode = "en" | "zh-CN";
 
+export type HomeScreenMode =
+  | "frequent_first"
+  | "apps_only"
+  | "clipboard_first";
+
 export type AutoClearSearchMode =
   | "immediately"
   | "after_30s"
@@ -403,6 +408,7 @@ export interface AppSettings {
   theme: ThemeMode;
   locale: LocaleCode;
   hotkey: string;
+  homeScreenMode?: HomeScreenMode;
   autoClearSearch: AutoClearSearchMode;
   idleMemoryReclaim: IdleMemoryReclaimMode;
   maxClipboardItems: number;

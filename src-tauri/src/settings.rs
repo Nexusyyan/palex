@@ -98,6 +98,19 @@ impl LocaleCode {
     }
 }
 
+/// Ordering strategy for the empty-query `All` home screen matching `src/types/ipc.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeScreenMode {
+    /// Show top frequently used applications first, followed by pinned and recent clipboard items.
+    #[default]
+    FrequentFirst,
+    /// Show applications only on the empty home screen, sorted by launch frequency.
+    AppsOnly,
+    /// Show pinned and recent clipboard entries before applications (classic layout).
+    ClipboardFirst,
+}
+
 /// Delay policy for clearing previous search input when reopening the Command Palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AutoClearSearchMode {
@@ -662,6 +675,8 @@ pub struct AppSettings {
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
     #[serde(default)]
+    pub home_screen_mode: HomeScreenMode,
+    #[serde(default)]
     pub auto_clear_search: AutoClearSearchMode,
     #[serde(default)]
     pub idle_memory_reclaim: IdleMemoryReclaimMode,
@@ -739,6 +754,7 @@ struct PersistedAppSettings<'a> {
     theme: ThemeMode,
     locale: LocaleCode,
     hotkey: &'a str,
+    home_screen_mode: HomeScreenMode,
     auto_clear_search: AutoClearSearchMode,
     idle_memory_reclaim: IdleMemoryReclaimMode,
     max_clipboard_items: usize,
@@ -883,6 +899,7 @@ impl Default for AppSettings {
             theme: ThemeMode::Light,
             locale: LocaleCode::En,
             hotkey: default_hotkey(),
+            home_screen_mode: HomeScreenMode::FrequentFirst,
             auto_clear_search: AutoClearSearchMode::Immediately,
             idle_memory_reclaim: IdleMemoryReclaimMode::After15m,
             max_clipboard_items: default_max_clipboard_items(),
@@ -1210,6 +1227,7 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> 
         theme: settings.theme,
         locale: settings.locale,
         hotkey: &settings.hotkey,
+        home_screen_mode: settings.home_screen_mode,
         auto_clear_search: settings.auto_clear_search,
         idle_memory_reclaim: settings.idle_memory_reclaim,
         max_clipboard_items: settings.max_clipboard_items,
@@ -1830,6 +1848,42 @@ mod tests {
         assert_eq!(
             load_settings(&path).auto_clear_search,
             AutoClearSearchMode::After1m
+        );
+    }
+
+    #[test]
+    fn home_screen_mode_wire_format_and_legacy_fallback() {
+        let cases = [
+            (HomeScreenMode::FrequentFirst, "\"frequent_first\""),
+            (HomeScreenMode::AppsOnly, "\"apps_only\""),
+            (HomeScreenMode::ClipboardFirst, "\"clipboard_first\""),
+        ];
+        for (mode, expected_json) in cases {
+            let encoded = serde_json::to_string(&mode).expect("serialize mode");
+            assert_eq!(encoded, expected_json);
+            let decoded: HomeScreenMode = serde_json::from_str(&encoded).expect("deserialize mode");
+            assert_eq!(decoded, mode);
+        }
+
+        // Legacy settings.json without homeScreenMode defaults cleanly to FrequentFirst.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.json");
+        fs::write(&path, r#"{"theme":"light"}"#).expect("write legacy");
+        assert_eq!(
+            load_settings(&path).home_screen_mode,
+            HomeScreenMode::FrequentFirst
+        );
+
+        let updated = AppSettings {
+            home_screen_mode: HomeScreenMode::AppsOnly,
+            ..AppSettings::default()
+        };
+        save_settings(&path, &updated).expect("save home_screen_mode");
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("\"homeScreenMode\": \"apps_only\""));
+        assert_eq!(
+            load_settings(&path).home_screen_mode,
+            HomeScreenMode::AppsOnly
         );
     }
 

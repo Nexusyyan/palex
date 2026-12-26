@@ -224,6 +224,7 @@ pub fn redact_settings_summary(settings: &AppSettings) -> Value {
         "theme": settings.theme,
         "locale": settings.locale,
         "hotkey": settings.hotkey,
+        "homeScreenMode": settings.home_screen_mode,
         "autoClearSearch": settings.auto_clear_search,
         "idleMemoryReclaim": settings.idle_memory_reclaim,
         "maxClipboardItems": settings.max_clipboard_items,

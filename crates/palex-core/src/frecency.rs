@@ -9,11 +9,62 @@ use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
 
-/// Maximum additive ranking boost awarded by frecency scoring.
+/// Maximum additive ranking boost awarded by frecency scoring during keyword search.
 pub const MAX_FRECENCY_BOOST: u32 = 250;
 
-/// Half-life for recency decay in milliseconds (7 days).
+/// Half-life for search-boost recency decay in milliseconds (7 days).
 const HALF_LIFE_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+
+/// Gentler half-life for home-screen open-frequency decay in milliseconds (14 days).
+const HOME_HALF_LIFE_MS: f64 = 14.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+
+/// Shared permanent decay floor on the home screen (50%) so long-running daily apps
+/// (e.g. WeChat / QQ) never drop below half their accumulated weight.
+const HOME_DECAY_FLOOR: f64 = 0.50;
+
+/// Dimensionless share of explicit Palex launch history in blended home-screen ranking (65%).
+/// OS-level usage metadata receives the complement (`1.0 - HOME_PALEX_WEIGHT = 35%`).
+const HOME_PALEX_WEIGHT: f64 = 0.65;
+
+/// Laplace-style smoothing prior (equivalent to 5 launches) preventing a single cold-start
+/// launch from saturating normalized `[0, 1]` scale to `1.0`.
+const HOME_PRIOR_COUNT: f64 = 5.0;
+
+/// Fixed-point integer precision for `[0, 1]` normalized home-screen scores (`0..=100_000`).
+const HOME_SCORE_PRECISION: f64 = 100_000.0;
+
+/// OS-level application launch metadata (for example macOS Spotlight `kMDItemUseCount`
+/// and `kMDItemLastUsedDate`) blended with explicit Palex launches on the empty home screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OsAppUsage {
+    pub use_count: u32,
+    pub last_used_ms: Option<i64>,
+}
+
+/// Per-query normalization denominators shared across all home-screen candidates so both
+/// Palex launch counts and OS usage counts map onto a scale-invariant `[0, 1]` range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HomeSignalScales {
+    pub palex_denom: f64,
+    pub os_denom: f64,
+}
+
+impl HomeSignalScales {
+    /// Builds smoothed `[0, 1]` denominators from the observed maximum raw Palex and OS signals.
+    pub fn from_maxima(max_palex: f64, max_os: f64) -> Self {
+        let prior = (1.0 + HOME_PRIOR_COUNT).ln();
+        Self {
+            palex_denom: max_palex.max(prior),
+            os_denom: max_os.max(prior),
+        }
+    }
+}
+
+impl Default for HomeSignalScales {
+    fn default() -> Self {
+        Self::from_maxima(0.0, 0.0)
+    }
+}
 
 /// Single tracked usage record for an application or command ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +178,73 @@ impl FrecencyStore {
         weighted.clamp(1, MAX_FRECENCY_BOOST)
     }
 
+    /// Computes the raw time-decayed log-frequency signal for an item's explicit Palex launches.
+    pub fn raw_palex_home_signal_at(&self, id: &str, now_ms: i64) -> f64 {
+        self.entries
+            .get(id)
+            .filter(|entry| entry.use_count > 0)
+            .map(|entry| {
+                let decay = home_gentle_decay(now_ms, Some(entry.last_used_ms));
+                (1.0 + f64::from(entry.use_count)).ln() * decay
+            })
+            .unwrap_or(0.0)
+    }
+
+    /// Computes the raw time-decayed log-frequency signal for optional OS-level app usage metadata.
+    pub fn raw_os_home_signal_at(os_usage: Option<OsAppUsage>, now_ms: i64) -> f64 {
+        os_usage
+            .filter(|usage| usage.use_count > 0)
+            .map(|usage| {
+                let decay = home_gentle_decay(now_ms, usage.last_used_ms);
+                (1.0 + f64::from(usage.use_count)).ln() * decay
+            })
+            .unwrap_or(0.0)
+    }
+
+    /// Computes a scale-invariant, dimensionless `[0, 100_000]` home-screen frequency score
+    /// combining normalized Palex launch history (`65%`) and optional normalized OS usage (`35%`).
+    pub fn home_rank_score(
+        &self,
+        id: &str,
+        os_usage: Option<OsAppUsage>,
+        scales: HomeSignalScales,
+    ) -> u32 {
+        self.home_rank_score_at(id, os_usage, scales, current_epoch_ms())
+    }
+
+    /// Deterministic variant of [`Self::home_rank_score`] accepting an explicit UTC epoch ms.
+    ///
+    /// Both Palex and OS signals share the identical `ln(1 + count) * decay` form, normalized
+    /// into `[0, 1]` by `scales` so absolute OS count growth across years never drowns explicit
+    /// Palex habits and heavy daily apps never hit a low cap.
+    pub fn home_rank_score_at(
+        &self,
+        id: &str,
+        os_usage: Option<OsAppUsage>,
+        scales: HomeSignalScales,
+        now_ms: i64,
+    ) -> u32 {
+        let palex_raw = self.raw_palex_home_signal_at(id, now_ms);
+        let os_raw = Self::raw_os_home_signal_at(os_usage, now_ms);
+        if palex_raw <= 0.0 && os_raw <= 0.0 {
+            return 0;
+        }
+
+        let palex_norm = (palex_raw / scales.palex_denom.max(f64::EPSILON)).clamp(0.0, 1.0);
+        let os_norm = (os_raw / scales.os_denom.max(f64::EPSILON)).clamp(0.0, 1.0);
+        let os_weight = 1.0 - HOME_PALEX_WEIGHT;
+        let blended = HOME_PALEX_WEIGHT * palex_norm + os_weight * os_norm;
+        let scaled = (blended * HOME_SCORE_PRECISION).round();
+        (scaled as u32).clamp(1, HOME_SCORE_PRECISION as u32)
+    }
+
+    /// Returns the most recent usage timestamp across Palex launches and optional OS metadata.
+    pub fn effective_last_used_ms(&self, id: &str, os_usage: Option<OsAppUsage>) -> i64 {
+        let palex_ts = self.entries.get(id).map_or(0, |e| e.last_used_ms);
+        let os_ts = os_usage.and_then(|u| u.last_used_ms).unwrap_or(0);
+        palex_ts.max(os_ts)
+    }
+
     /// Returns the raw entry for an item ID, if tracked.
     pub fn get(&self, id: &str) -> Option<&FrecencyEntry> {
         self.entries.get(id)
@@ -171,6 +289,17 @@ impl FrecencyStore {
             }
         }
         removed
+    }
+}
+
+fn home_gentle_decay(now_ms: i64, last_used_ms: Option<i64>) -> f64 {
+    match last_used_ms {
+        Some(ts) => {
+            let age_ms = now_ms.saturating_sub(ts).max(0) as f64;
+            HOME_DECAY_FLOOR
+                + (1.0 - HOME_DECAY_FLOOR) * 0.5_f64.powf(age_ms / HOME_HALF_LIFE_MS)
+        }
+        None => HOME_DECAY_FLOOR,
     }
 }
 
@@ -234,5 +363,82 @@ mod tests {
         assert_eq!(reloaded.len(), 2);
         assert!(reloaded.get("app:two").is_some());
         assert!(reloaded.get("app:three").is_none());
+    }
+
+    #[test]
+    fn home_rank_score_is_scale_invariant_non_saturating_and_blends_os_usage() {
+        let mut store = FrecencyStore::new_in_memory();
+        let now: i64 = 1_798_000_000_000;
+        let one_day: i64 = 24 * 60 * 60 * 1000;
+
+        // 1. Heavy daily apps (200 vs 70 launches) remain strictly separated unlike search boost (250 cap).
+        for _ in 0..200 {
+            store.record_use_at("app:heavy", now);
+        }
+        for _ in 0..70 {
+            store.record_use_at("app:medium", now);
+        }
+        let heavy_scales = HomeSignalScales::from_maxima(
+            store.raw_palex_home_signal_at("app:heavy", now),
+            0.0,
+        );
+        assert_eq!(store.score_boost_at("app:heavy", now), MAX_FRECENCY_BOOST);
+        assert_eq!(store.score_boost_at("app:medium", now), MAX_FRECENCY_BOOST);
+        assert!(
+            store.home_rank_score_at("app:heavy", None, heavy_scales, now)
+                > store.home_rank_score_at("app:medium", None, heavy_scales, now)
+        );
+
+        // 2. Gentle 14d half-life + 0.50 floor keeps 12-launch resident apps (5.6d old) above 6-launch today apps.
+        for _ in 0..12 {
+            store.record_use_at("app:wechat", now - (56 * one_day / 10));
+        }
+        for _ in 0..6 {
+            store.record_use_at("app:usagedesk", now);
+        }
+        let wechat_palex_only = store.home_rank_score_at("app:wechat", None, heavy_scales, now);
+        let usagedesk_score = store.home_rank_score_at("app:usagedesk", None, heavy_scales, now);
+        assert!(
+            wechat_palex_only > usagedesk_score,
+            "12-launch resident app ({wechat_palex_only}) should stay above 6-launch app ({usagedesk_score})"
+        );
+
+        // 3. Scale invariance: multiplying all OS counts by 25x (new Mac vs 5-year-old Mac) keeps
+        // top Palex habit strictly above OS-only top app.
+        for _ in 0..35 {
+            store.record_use_at("app:uuremote", now - one_day);
+        }
+        let max_p = store.raw_palex_home_signal_at("app:uuremote", now);
+        for os_multiplier in [1u32, 25u32] {
+            let chrome_os = OsAppUsage {
+                use_count: 846 * os_multiplier,
+                last_used_ms: Some(now),
+            };
+            let uuremote_os = OsAppUsage {
+                use_count: 82 * os_multiplier,
+                last_used_ms: Some(now - one_day),
+            };
+            let max_o = FrecencyStore::raw_os_home_signal_at(Some(chrome_os), now);
+            let scales = HomeSignalScales::from_maxima(max_p, max_o);
+
+            let uuremote_total =
+                store.home_rank_score_at("app:uuremote", Some(uuremote_os), scales, now);
+            let chrome_os_only =
+                store.home_rank_score_at("app:chrome", Some(chrome_os), scales, now);
+            let usage_score = store.home_rank_score_at("app:usagedesk", None, scales, now);
+
+            assert!(
+                uuremote_total > chrome_os_only,
+                "mult={os_multiplier}: uuremote ({uuremote_total}) should beat OS-only chrome ({chrome_os_only})"
+            );
+            assert!(
+                chrome_os_only > 0 && usage_score > 0,
+                "mult={os_multiplier}: both signals should produce positive scores"
+            );
+            assert_eq!(
+                store.home_rank_score_at("app:never_used", None, scales, now),
+                0
+            );
+        }
     }
 }

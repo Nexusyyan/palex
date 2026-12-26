@@ -1,16 +1,18 @@
 //! Cross-platform application discovery and non-blocking application launcher.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::CoreError;
+use crate::frecency::OsAppUsage;
 
 /// Maximum directory recursion depth when scanning macOS application roots.
 pub const MAX_APP_SCAN_DEPTH: usize = 2;
@@ -875,6 +877,124 @@ fn scan_fallback_app_entries(dirs: &[PathBuf]) -> Vec<AppEntry> {
             .then_with(|| a.path.cmp(&b.path))
     });
     apps
+}
+
+/// Parses XML or binary plist output from `mdls -plist - -name kMDItemUseCount -name kMDItemLastUsedDate`
+/// into an ordered list of [`OsAppUsage`] entries matching the queried paths.
+pub fn parse_mdls_plist_usage(bytes: &[u8]) -> Vec<OsAppUsage> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let Ok(plist::Value::Array(items)) = plist::Value::from_reader(Cursor::new(bytes)) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .map(|value| {
+            let plist::Value::Dictionary(dict) = value else {
+                return OsAppUsage::default();
+            };
+            let use_count = dict
+                .get("kMDItemUseCount")
+                .and_then(|v| v.as_unsigned_integer().or_else(|| {
+                    v.as_signed_integer()
+                        .and_then(|n| u64::try_from(n).ok())
+                }))
+                .map(|n| n.min(u64::from(u32::MAX)) as u32)
+                .unwrap_or(0);
+            let last_used_ms = dict
+                .get("kMDItemLastUsedDate")
+                .and_then(|v| v.as_date())
+                .and_then(|date| {
+                    let st: SystemTime = date.into();
+                    st.duration_since(UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+                });
+            OsAppUsage {
+                use_count,
+                last_used_ms,
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn is_standard_macos_app_location(path: &Path) -> bool {
+    if path.starts_with("/Applications")
+        || path.starts_with("/System/Applications")
+        || path.starts_with("/System/Library/CoreServices")
+    {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let user_apps = PathBuf::from(home).join("Applications");
+        if path.starts_with(&user_apps) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collects OS-level application usage metadata in a single background batch call on macOS
+/// (reading Spotlight `kMDItemUseCount` and `kMDItemLastUsedDate` via `mdls -plist -` for apps
+/// under standard macOS application roots). Returns an empty map on other platforms, when
+/// `PALEX_DISABLE_OS_USAGE` is set, or on any I/O failure.
+pub fn collect_os_app_usage(apps: &[AppEntry]) -> HashMap<PathBuf, OsAppUsage> {
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::var_os("PALEX_DISABLE_OS_USAGE").is_some() {
+            return HashMap::new();
+        }
+        let eligible: Vec<&Path> = apps
+            .iter()
+            .map(|a| a.path.as_path())
+            .filter(|p| is_standard_macos_app_location(p) && p.exists())
+            .collect();
+        if eligible.is_empty() {
+            return HashMap::new();
+        }
+
+        let mut cmd = Command::new("mdls");
+        cmd.args([
+            "-plist",
+            "-",
+            "-name",
+            "kMDItemUseCount",
+            "-name",
+            "kMDItemLastUsedDate",
+        ]);
+        for path in &eligible {
+            cmd.arg(path);
+        }
+        cmd.stdin(Stdio::null()).stderr(Stdio::null());
+
+        let Ok(output) = cmd.output() else {
+            return HashMap::new();
+        };
+        if !output.status.success() {
+            return HashMap::new();
+        }
+
+        let parsed = parse_mdls_plist_usage(&output.stdout);
+        if parsed.len() != eligible.len() {
+            return HashMap::new();
+        }
+
+        let mut map = HashMap::with_capacity(eligible.len());
+        for (path, usage) in eligible.into_iter().zip(parsed) {
+            if usage.use_count > 0 || usage.last_used_ms.is_some() {
+                map.insert(path.to_path_buf(), usage);
+            }
+        }
+        map
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = apps;
+        HashMap::new()
+    }
 }
 
 /// Launches an application bundle or shortcut asynchronously without blocking the caller.
@@ -1987,6 +2107,38 @@ mod tests {
         let direct = scan_macos_app_bundles(&[settings]);
         assert_eq!(direct.len(), 1);
         assert_eq!(direct[0].name, "System Settings");
+    }
+
+    #[test]
+    fn parses_mdls_plist_usage_counts_and_timestamps_safely() {
+        let sample_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <dict>
+    <key>kMDItemLastUsedDate</key>
+    <date>2026-12-26T16:25:44Z</date>
+    <key>kMDItemUseCount</key>
+    <integer>845</integer>
+  </dict>
+  <dict>
+    <key>kMDItemUseCount</key>
+    <integer>0</integer>
+  </dict>
+  <dict/>
+</array>
+</plist>"#;
+
+        let parsed = parse_mdls_plist_usage(sample_xml);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].use_count, 845);
+        assert!(parsed[0].last_used_ms.is_some_and(|ms| ms > 1_700_000_000_000));
+        assert_eq!(parsed[1].use_count, 0);
+        assert_eq!(parsed[1].last_used_ms, None);
+        assert_eq!(parsed[2], OsAppUsage::default());
+
+        assert!(parse_mdls_plist_usage(b"not a plist").is_empty());
+        assert!(parse_mdls_plist_usage(b"").is_empty());
     }
 
     #[test]

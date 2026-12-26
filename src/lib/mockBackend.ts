@@ -20,6 +20,7 @@ import type {
   FileSearchTestDto,
   FileTransferDto,
   FileTransferSettings,
+  HomeScreenMode,
   IdleMemoryReclaimMode,
   LanPeerDto,
   LocaleCode,
@@ -1543,6 +1544,14 @@ function clampAutoReplaceMaxImageMb(value: unknown): number {
   return DEFAULT_AUTO_REPLACE_MAX_IMAGE_MB;
 }
 
+function isHomeScreenMode(value: unknown): value is HomeScreenMode {
+  return (
+    value === "frequent_first" ||
+    value === "apps_only" ||
+    value === "clipboard_first"
+  );
+}
+
 function isAutoClearSearchMode(value: unknown): value is AutoClearSearchMode {
   return (
     value === "immediately" ||
@@ -1567,6 +1576,7 @@ function createDefaultSettings(): AppSettings {
     theme: "light",
     locale: detectInitialLocale(),
     hotkey: "CmdOrCtrl+Shift+Space",
+    homeScreenMode: "frequent_first",
     autoClearSearch: "immediately",
     idleMemoryReclaim: "after_15m",
     maxClipboardItems: 500,
@@ -1645,6 +1655,9 @@ function loadPersistedSettings(): AppSettings {
           typeof parsed.hotkey === "string" && parsed.hotkey.trim()
             ? parsed.hotkey
             : defaults.hotkey,
+        homeScreenMode: isHomeScreenMode(parsed.homeScreenMode)
+          ? parsed.homeScreenMode
+          : defaults.homeScreenMode,
         autoClearSearch: isAutoClearSearchMode(parsed.autoClearSearch)
           ? parsed.autoClearSearch
           : defaults.autoClearSearch,
@@ -2067,6 +2080,7 @@ function resolveInitialPreviewUpdateStatus(): UpdateStatusDto {
 class MockPalexBackend {
   private clips: ClipboardEntryDto[] = createInitialClips(Date.now());
   private fullTextBlobs = new Map<string, string>();
+  private appUsageCounts = new Map<string, { count: number; lastUsedMs: number }>();
   private settings: AppSettings = loadPersistedSettings();
   private syncToken: string | null =
     typeof window !== "undefined" &&
@@ -2132,6 +2146,7 @@ class MockPalexBackend {
       ? overrides.clips.map((c) => ({ ...c }))
       : createInitialClips(Date.now());
     this.fullTextBlobs.clear();
+    this.appUsageCounts.clear();
     if (overrides?.fullTexts) {
       for (const [id, fullText] of Object.entries(overrides.fullTexts)) {
         this.fullTextBlobs.set(id, fullText);
@@ -3552,20 +3567,68 @@ class MockPalexBackend {
       }
     }
 
+    const homeMode: HomeScreenMode = isHomeScreenMode(this.settings.homeScreenMode)
+      ? this.settings.homeScreenMode
+      : "frequent_first";
+    const isEmptyAllHome = !query && tab === "all";
+    const skipClipsForAppsOnly = isEmptyAllHome && homeMode === "apps_only";
+
     if (tab === "all" || tab === "apps") {
-      for (let idx = 0; idx < MOCK_APPS.length; idx += 1) {
-        const app = MOCK_APPS[idx];
-        if (!query) {
+      if (!query) {
+        const rankedApps = MOCK_APPS.map((app, idx) => {
+          const usage = this.appUsageCounts.get(app.id);
+          return {
+            app,
+            idx,
+            count: usage?.count ?? 0,
+            lastUsedMs: usage?.lastUsedMs ?? 0,
+          };
+        }).sort((a, b) => {
+          if (b.count !== a.count) return b.count - a.count;
+          if (b.lastUsedMs !== a.lastUsedMs) return b.lastUsedMs - a.lastUsedMs;
+          return a.app.title.localeCompare(b.app.title);
+        });
+
+        let freqRank = 0;
+        let unusedRank = 0;
+        for (let rank = 0; rank < rankedApps.length; rank += 1) {
+          const { app, count } = rankedApps[rank];
+          let score: number;
+          if (tab === "apps" || homeMode === "apps_only") {
+            score = 1_000_000 - rank;
+          } else if (homeMode === "frequent_first") {
+            if (count > 0) {
+              score =
+                freqRank < 5
+                  ? 900_000 - freqRank * 1_000
+                  : 480_000 - (freqRank - 5) * 100;
+              freqRank += 1;
+            } else {
+              score = 400_000 - unusedRank;
+              unusedRank += 1;
+            }
+          } else {
+            if (count > 0) {
+              score = 500_000 - freqRank * 100;
+              freqRank += 1;
+            } else {
+              score = 420_000 - unusedRank;
+              unusedRank += 1;
+            }
+          }
           results.push({
             id: app.id,
             title: app.title,
             subtitle: app.subtitle,
             category: "app",
-            score: 500 - idx * 8,
+            score,
             matchIndices: [],
             appPath: app.appPath,
           });
-        } else {
+        }
+      } else {
+        for (let idx = 0; idx < MOCK_APPS.length; idx += 1) {
+          const app = MOCK_APPS[idx];
           const titleMatch = fuzzyScoreText(query, app.title);
           const keywordMatch = app.keywords
             .map((k) => fuzzyScoreText(query, k))
@@ -3591,16 +3654,18 @@ class MockPalexBackend {
       }
     }
 
-    if (tab === "all") {
+    if (tab === "all" && !skipClipsForAppsOnly) {
       for (let idx = 0; idx < MOCK_COMMANDS.length; idx += 1) {
         const cmd = MOCK_COMMANDS[idx];
         if (!query) {
+          const score =
+            homeMode === "clipboard_first" ? 400_000 - idx * 100 : 420_000 - idx * 100;
           results.push({
             id: cmd.id,
             title: cmd.title,
             subtitle: cmd.subtitle,
             category: "command",
-            score: 420 - idx * 6,
+            score,
             matchIndices: [],
             commandId: cmd.commandId,
           });
@@ -3670,12 +3735,14 @@ class MockPalexBackend {
       }
     }
 
-    if (tab === "all" || tab === "clipboard" || tab === "pinned") {
+    if (!skipClipsForAppsOnly && (tab === "all" || tab === "clipboard" || tab === "pinned")) {
       const sortedClips = [...this.clips].sort((a, b) => {
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
         return b.createdAtMs - a.createdAtMs;
       });
 
+      let pinnedSeen = 0;
+      let unpinnedSeen = 0;
       for (let idx = 0; idx < sortedClips.length; idx += 1) {
         const clip = sortedClips[idx];
         if (tab === "pinned" && !clip.pinned) {
@@ -3686,10 +3753,26 @@ class MockPalexBackend {
           : clip.originDeviceId;
 
         if (!query) {
-          const score =
-            tab === "all"
-              ? 560 + (clip.pinned ? 45 : 0) - idx * 10
-              : 1_000_000 - idx;
+          let score: number;
+          if (tab === "all") {
+            const pinnedCap = homeMode === "clipboard_first" ? 6 : 3;
+            const unpinnedCap = homeMode === "clipboard_first" ? 8 : 6;
+            if (clip.pinned) {
+              score =
+                pinnedSeen < pinnedCap
+                  ? 700_000 - pinnedSeen * 1_000
+                  : 320_000 - pinnedSeen * 10;
+              pinnedSeen += 1;
+            } else {
+              score =
+                unpinnedSeen < unpinnedCap
+                  ? 600_000 - unpinnedSeen * 1_000
+                  : 300_000 - unpinnedSeen * 10;
+              unpinnedSeen += 1;
+            }
+          } else {
+            score = 1_000_000 - idx;
+          }
           results.push({
             id: clip.id,
             title: clip.previewText,
@@ -4064,6 +4147,14 @@ class MockPalexBackend {
       if (params.mode === "copy_plain" && app) {
         await this.tryWriteBrowserClipboard(app.appPath);
         return { action: "copied_path", message: app.appPath };
+      }
+      if (app) {
+        const prev = this.appUsageCounts.get(app.id);
+        this.appUsageCounts.set(app.id, {
+          count: (prev?.count ?? 0) + 1,
+          lastUsedMs: Date.now(),
+        });
+        this.emitClipboardUpdated();
       }
       return {
         action: "launched_app",
@@ -4682,6 +4773,9 @@ class MockPalexBackend {
     );
     this.settings = {
       ...params.settings,
+      homeScreenMode: isHomeScreenMode(params.settings.homeScreenMode)
+        ? params.settings.homeScreenMode
+        : "frequent_first",
       autoClearSearch: isAutoClearSearchMode(params.settings.autoClearSearch)
         ? params.settings.autoClearSearch
         : "immediately",

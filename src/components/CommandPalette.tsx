@@ -48,6 +48,7 @@ import type {
   ExtensionsSettings,
   FileDropHoverEvent,
   FileTransferDto,
+  HomeScreenMode,
   MergeClipsPreviewDto,
   MergeSeparatorPreset,
   PaletteResultItem,
@@ -193,6 +194,7 @@ interface CommandPaletteProps {
   resolvedTheme: ResolvedTheme;
   syncStatus: SyncStatusDto;
   extensions?: ExtensionsSettings;
+  homeScreenMode?: HomeScreenMode;
   autoClearSearch?: AutoClearSearchMode;
   onSyncRefreshNeeded?: () => void;
   onToggleTheme: () => void;
@@ -343,6 +345,7 @@ export function CommandPalette({
   resolvedTheme,
   syncStatus,
   extensions,
+  homeScreenMode = "frequent_first",
   autoClearSearch = "immediately",
   onSyncRefreshNeeded,
   onToggleTheme,
@@ -797,7 +800,7 @@ export function CommandPalette({
     return () => {
       active = false;
     };
-  }, [query, lockedScope?.id, tab, refreshTick, syncClipMetaForSelected, t]);
+  }, [query, lockedScope?.id, tab, homeScreenMode, refreshTick, syncClipMetaForSelected, t]);
 
   const loadMoreItems = useCallback(async () => {
     if (loadingMoreRef.current || !hasMoreRef.current || !paginationAllowedRef.current) {
@@ -2815,7 +2818,11 @@ export function CommandPalette({
               );
             })}
           </div>
-          {(tab === "all" || tab === "clipboard" || tab === "pinned" || isMergeActive) && (
+          {((tab === "all" &&
+            !(query.trim().length === 0 && homeScreenMode === "apps_only")) ||
+            tab === "clipboard" ||
+            tab === "pinned" ||
+            isMergeActive) && (
             <button
               type="button"
               aria-pressed={isMergeActive}

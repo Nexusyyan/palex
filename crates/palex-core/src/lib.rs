@@ -14,11 +14,11 @@ pub mod pinyin_index;
 use serde::{Deserialize, Serialize};
 
 pub use app_provider::{
-    AppEntry, MAX_APP_SCAN_DEPTH, MAX_WINDOWS_SCAN_DEPTH, default_app_directories,
-    discover_installed_apps, is_windows_uninstaller_name, launch_application,
-    launch_external_terminal, launch_external_terminal_argv, open_path_or_url,
-    parse_macos_app_bundle, reveal_in_file_manager, scan_app_directories, scan_macos_app_bundles,
-    scan_windows_app_entries,
+    AppEntry, MAX_APP_SCAN_DEPTH, MAX_WINDOWS_SCAN_DEPTH, collect_os_app_usage,
+    default_app_directories, discover_installed_apps, is_windows_uninstaller_name,
+    launch_application, launch_external_terminal, launch_external_terminal_argv, open_path_or_url,
+    parse_macos_app_bundle, parse_mdls_plist_usage, reveal_in_file_manager, scan_app_directories,
+    scan_macos_app_bundles, scan_windows_app_entries,
 };
 pub use calculator::{CalcResult, evaluate_expression, format_number};
 pub use command_provider::{
@@ -27,7 +27,9 @@ pub use command_provider::{
 };
 pub use engine::{LauncherEngine, ScoredPaletteEntry, SearchFilter};
 pub use error::CoreError;
-pub use frecency::{FrecencyEntry, FrecencyStore, MAX_FRECENCY_BOOST};
+pub use frecency::{
+    FrecencyEntry, FrecencyStore, HomeSignalScales, MAX_FRECENCY_BOOST, OsAppUsage,
+};
 pub use fuzzy::{MAX_FUZZY_SCORE, MAX_TYPO_SCORE, fuzzy_score_text, fuzzy_score_text_tolerant};
 pub use pinyin_index::build_pinyin_aliases;
 pub use icon_cache::{

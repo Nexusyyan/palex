@@ -777,4 +777,52 @@ describe("Palex Phase 1 UI", () => {
     });
     expect(screen.queryByText("Replace Latest Clip on Reconnect")).not.toBeInTheDocument();
   });
+
+  it("promotes launched apps to top under Frequent First and switches Home Screen Ordering in Settings", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // 1. Launch Visual Studio Code from Apps tab and verify it rises to slot #1 on All home screen.
+    await user.click(await screen.findByRole("tab", { name: /Apps/i }));
+    const vscodeOption = await screen.findByRole("option", { name: /Visual Studio Code/i });
+    await user.click(vscodeOption);
+
+    await user.click(screen.getByRole("tab", { name: /^All$/i }));
+    await waitFor(() => {
+      const options = screen.getAllByRole("option");
+      expect(options[0]).toHaveTextContent("Visual Studio Code");
+    });
+
+    // 2. Open Settings -> General and switch Home Screen Ordering to Apps Only.
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(await screen.findByText("Home Screen Ordering")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Apps Only" }));
+    await waitFor(() => {
+      expect(mockBackend.getSettings().homeScreenMode).toBe("apps_only");
+    });
+
+    await user.click(screen.getByRole("button", { name: /Back to Palette/i }));
+    await waitFor(() => {
+      const options = screen.getAllByRole("option");
+      expect(options.length).toBeGreaterThan(0);
+      expect(options[0]).toHaveTextContent("Visual Studio Code");
+      expect(screen.queryByLabelText("Clipboard Preview")).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: /multi-select/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    // 3. Switch to Clipboard First and confirm pinned clipboard returns to slot #1.
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: "Clipboard First" }));
+    await waitFor(() => {
+      expect(mockBackend.getSettings().homeScreenMode).toBe("clipboard_first");
+    });
+
+    await user.click(screen.getByRole("button", { name: /Back to Palette/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Clipboard Preview")).toBeInTheDocument();
+    });
+  });
 });

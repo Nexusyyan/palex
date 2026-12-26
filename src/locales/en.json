@@ -389,6 +389,13 @@
     "generalFields": {
       "hotkeyTitle": "Global Command Shortcut",
       "hotkeyDesc": "Press this shortcut from any workspace to summon the command palette.",
+      "homeScreenTitle": "Home Screen Ordering",
+      "homeScreenDesc": "Choose what appears first when opening Palex with an empty search box.",
+      "homeScreenOptions": {
+        "frequentFirst": "Frequent First",
+        "appsOnly": "Apps Only",
+        "clipboardFirst": "Clipboard First"
+      },
       "autoClearTitle": "Auto-Clear Search on Reopen",
       "autoClearDesc": "Reset previous query, scope pill, and detail view when summoning the palette again.",
       "autoClearOptions": {

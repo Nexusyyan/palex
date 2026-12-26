@@ -109,6 +109,7 @@ function createFallbackSettings(): AppSettings {
     theme: resolveInitialThemeHint(),
     locale: resolveInitialLocaleHint(),
     hotkey: "Alt+Space",
+    homeScreenMode: "frequent_first",
     autoClearSearch: "immediately",
     idleMemoryReclaim: "after_15m",
     maxClipboardItems: 500,
@@ -595,6 +596,7 @@ export function App({ initialView }: { initialView?: AppViewMode }) {
           resolvedTheme={resolvedTheme}
           syncStatus={syncStatus}
           extensions={settings.extensions}
+          homeScreenMode={settings.homeScreenMode}
           autoClearSearch={settings.autoClearSearch}
           onSyncRefreshNeeded={refreshSyncStatus}
           onToggleTheme={handleToggleTheme}

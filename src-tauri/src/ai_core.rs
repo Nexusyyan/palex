@@ -32,7 +32,8 @@ use crate::logging::{
 };
 use crate::profile::{ResolvedProfile, resolve_profile};
 use crate::settings::{
-    AppSettings, LocaleCode, QuicklinkConfig, ThemeMode, load_settings_checked, save_settings,
+    AppSettings, HomeScreenMode, LocaleCode, QuicklinkConfig, ThemeMode, load_settings_checked,
+    save_settings,
 };
 use crate::single_instance::{is_primary_instance_running, resolve_instance_scope_for_profile};
 use crate::updater::{
@@ -261,6 +262,10 @@ pub struct SettingsUpdateArgs {
     #[arg(long)]
     #[serde(default)]
     pub hotkey: Option<String>,
+    /// Empty-query home screen mode: frequent_first, apps_only, or clipboard_first.
+    #[arg(long)]
+    #[serde(default)]
+    pub home_screen_mode: Option<String>,
     /// Toggle automatic startup update check.
     #[arg(long)]
     #[serde(default)]
@@ -1305,6 +1310,21 @@ impl PalexCore {
             settings.hotkey = hotkey_raw.to_string();
             changed_fields.push("hotkey");
         }
+        if let Some(mode_raw) = req.home_screen_mode.as_deref().map(str::trim) {
+            settings.home_screen_mode = match mode_raw.to_ascii_lowercase().as_str() {
+                "frequent_first" => HomeScreenMode::FrequentFirst,
+                "apps_only" => HomeScreenMode::AppsOnly,
+                "clipboard_first" => HomeScreenMode::ClipboardFirst,
+                other => {
+                    return Err(AppError::new(
+                        "INVALID_ARGUMENT",
+                        format!("invalid home_screen_mode '{other}'"),
+                        "Use one of: frequent_first, apps_only, clipboard_first.",
+                    ));
+                }
+            };
+            changed_fields.push("home_screen_mode");
+        }
         if let Some(auto_check) = req.auto_check_updates {
             settings.auto_check_updates = auto_check;
             changed_fields.push("auto_check_updates");
@@ -1336,7 +1356,7 @@ impl PalexCore {
             return Err(AppError::new(
                 "INVALID_ARGUMENT",
                 "no settings fields specified to update",
-                "Specify at least one field (theme, locale, hotkey, auto_check_updates, max_clipboard_items, clipboard_retention_days).",
+                "Specify at least one field (theme, locale, hotkey, home_screen_mode, auto_check_updates, max_clipboard_items, clipboard_retention_days).",
             ));
         }
 

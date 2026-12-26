@@ -389,6 +389,13 @@
     "generalFields": {
       "hotkeyTitle": "全局呼出快捷键",
       "hotkeyDesc": "在任意工作区按下此快捷键即可呼出命令面板。",
+      "homeScreenTitle": "首页默认排序",
+      "homeScreenDesc": "设置唤起 Palex（空搜索框）时首页优先展示的内容结构。",
+      "homeScreenOptions": {
+        "frequentFirst": "常用优先",
+        "appsOnly": "仅常用应用",
+        "clipboardFirst": "剪贴板优先"
+      },
       "autoClearTitle": "重新打开时自动清空搜索",
       "autoClearDesc": "隐藏面板后再次呼出时，自动清空上次搜索词、作用域与详情预览。",
       "autoClearOptions": {

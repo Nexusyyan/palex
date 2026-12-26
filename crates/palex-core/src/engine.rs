@@ -9,18 +9,22 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 
 use crate::app_provider::{
-    AppEntry, default_app_directories, is_generic_bundle_segment, launch_application,
-    scan_app_directories,
+    AppEntry, collect_os_app_usage, default_app_directories, is_generic_bundle_segment,
+    launch_application, scan_app_directories,
 };
 use crate::calculator::evaluate_expression;
 use crate::command_provider::{BuiltinCommand, builtin_commands};
-use crate::frecency::{FrecencyStore, current_epoch_ms};
+use crate::frecency::{FrecencyStore, HomeSignalScales, OsAppUsage, current_epoch_ms};
 use crate::fuzzy::{fuzzy_score_text, fuzzy_score_text_tolerant};
 use crate::icon_cache::IconCache;
 use crate::pinyin_index::build_pinyin_aliases;
 use crate::{CoreError, ResultCategory};
 
 const CALCULATOR_PINNED_SCORE: u32 = 10_000;
+
+/// Bundle identifier of Palex itself, excluded from empty-query home-screen frequency boosts
+/// so Palex never occupies slot #1 when users summon it to launch another application.
+const PALEX_SELF_BUNDLE_ID: &str = "io.github.nexusyyan.palex";
 
 /// Filter restricting which launcher provider categories are searched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -57,6 +61,7 @@ struct IndexedApp {
     pinyin_aliases: Vec<String>,
     bundle_tokens: Vec<String>,
     folder_keyword: Option<String>,
+    os_usage: Option<OsAppUsage>,
 }
 
 #[derive(Debug, Clone)]
@@ -141,9 +146,13 @@ impl LauncherEngine {
         // scan is still detected as stale on the next open.
         let fingerprint = compute_app_dirs_fingerprint(app_dirs);
         let discovered = scan_app_directories(app_dirs);
+        let os_usage_map = collect_os_app_usage(&discovered);
         let apps = discovered
             .into_iter()
-            .map(|entry| build_indexed_app(entry, icon_cache))
+            .map(|entry| {
+                let os_usage = os_usage_map.get(&entry.path).copied();
+                build_indexed_app(entry, icon_cache, os_usage)
+            })
             .collect();
         PreparedAppIndex { apps, fingerprint }
     }
@@ -180,8 +189,19 @@ impl LauncherEngine {
         let icon_cache = self.icon_cache.as_ref();
         self.apps = apps
             .into_iter()
-            .map(|entry| build_indexed_app(entry, icon_cache))
+            .map(|entry| build_indexed_app(entry, icon_cache, None))
             .collect();
+    }
+
+    /// Attaches or overrides OS-level usage metadata for an indexed application by entry ID
+    /// (intended for deterministic tests and diagnostics).
+    pub fn set_app_os_usage(&mut self, id: &str, usage: OsAppUsage) -> bool {
+        if let Some(app) = self.apps.iter_mut().find(|a| a.entry.id == id) {
+            app.os_usage = Some(usage);
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns the number of currently indexed applications.
@@ -268,25 +288,33 @@ impl LauncherEngine {
 
         let trimmed = query.trim();
         let is_empty_query = trimmed.is_empty();
-        let mut results = Vec::new();
+        let home_scales = if is_empty_query {
+            self.compute_home_signal_scales(now_ms)
+        } else {
+            HomeSignalScales::default()
+        };
+        let mut ranked: Vec<(ScoredPaletteEntry, i64)> = Vec::new();
 
         // 1. Inline calculator (only in All mode for non-empty math expressions).
         if !is_empty_query
             && filter == SearchFilter::All
             && let Some(calc) = evaluate_expression(trimmed)
         {
-            results.push(ScoredPaletteEntry {
-                id: "calc:result".to_string(),
-                title: calc.formatted.clone(),
-                subtitle: format!("{} = {}", calc.expression, calc.formatted),
-                category: ResultCategory::Calculator,
-                score: CALCULATOR_PINNED_SCORE,
-                match_indices: Vec::new(),
-                icon_path: None,
-                command_id: None,
-                app_path: None,
-                calculator_value: Some(calc.formatted),
-            });
+            ranked.push((
+                ScoredPaletteEntry {
+                    id: "calc:result".to_string(),
+                    title: calc.formatted.clone(),
+                    subtitle: format!("{} = {}", calc.expression, calc.formatted),
+                    category: ResultCategory::Calculator,
+                    score: CALCULATOR_PINNED_SCORE,
+                    match_indices: Vec::new(),
+                    icon_path: None,
+                    command_id: None,
+                    app_path: None,
+                    calculator_value: Some(calc.formatted),
+                },
+                0,
+            ));
         }
 
         // 2. Indexed applications.
@@ -294,36 +322,56 @@ impl LauncherEngine {
             for indexed in &self.apps {
                 let app = &indexed.entry;
                 let subtitle = app.path.display().to_string();
-                let boost = self.frecency.score_boost_at(&app.id, now_ms);
 
                 if is_empty_query {
-                    results.push(ScoredPaletteEntry {
-                        id: app.id.clone(),
-                        title: app.name.clone(),
-                        subtitle,
-                        category: ResultCategory::App,
-                        score: boost,
-                        match_indices: Vec::new(),
-                        icon_path: indexed.icon_path.clone(),
-                        command_id: None,
-                        app_path: Some(app.path.to_string_lossy().into_owned()),
-                        calculator_value: None,
-                    });
+                    let (score, last_used) = if is_self_palex_app(app) {
+                        (0, 0)
+                    } else {
+                        (
+                            self.frecency.home_rank_score_at(
+                                &app.id,
+                                indexed.os_usage,
+                                home_scales,
+                                now_ms,
+                            ),
+                            self.frecency
+                                .effective_last_used_ms(&app.id, indexed.os_usage),
+                        )
+                    };
+                    ranked.push((
+                        ScoredPaletteEntry {
+                            id: app.id.clone(),
+                            title: app.name.clone(),
+                            subtitle,
+                            category: ResultCategory::App,
+                            score,
+                            match_indices: Vec::new(),
+                            icon_path: indexed.icon_path.clone(),
+                            command_id: None,
+                            app_path: Some(app.path.to_string_lossy().into_owned()),
+                            calculator_value: None,
+                        },
+                        last_used,
+                    ));
                 } else if let Some((fuzzy_score, match_indices)) =
                     score_app_candidate(trimmed, indexed, &subtitle)
                 {
-                    results.push(ScoredPaletteEntry {
-                        id: app.id.clone(),
-                        title: app.name.clone(),
-                        subtitle,
-                        category: ResultCategory::App,
-                        score: fuzzy_score.saturating_add(boost),
-                        match_indices,
-                        icon_path: indexed.icon_path.clone(),
-                        command_id: None,
-                        app_path: Some(app.path.to_string_lossy().into_owned()),
-                        calculator_value: None,
-                    });
+                    let boost = self.frecency.score_boost_at(&app.id, now_ms);
+                    ranked.push((
+                        ScoredPaletteEntry {
+                            id: app.id.clone(),
+                            title: app.name.clone(),
+                            subtitle,
+                            category: ResultCategory::App,
+                            score: fuzzy_score.saturating_add(boost),
+                            match_indices,
+                            icon_path: indexed.icon_path.clone(),
+                            command_id: None,
+                            app_path: Some(app.path.to_string_lossy().into_owned()),
+                            calculator_value: None,
+                        },
+                        0,
+                    ));
                 }
             }
         }
@@ -332,47 +380,60 @@ impl LauncherEngine {
         if matches!(filter, SearchFilter::All | SearchFilter::Commands) {
             for indexed_cmd in &self.indexed_commands {
                 let cmd = &indexed_cmd.cmd;
-                let boost = self.frecency.score_boost_at(&cmd.id, now_ms);
 
                 if is_empty_query {
-                    results.push(ScoredPaletteEntry {
-                        id: cmd.id.clone(),
-                        title: cmd.title.clone(),
-                        subtitle: cmd.subtitle.clone(),
-                        category: ResultCategory::Command,
-                        score: boost,
-                        match_indices: Vec::new(),
-                        icon_path: None,
-                        command_id: Some(cmd.id.clone()),
-                        app_path: None,
-                        calculator_value: None,
-                    });
+                    let score =
+                        self.frecency
+                            .home_rank_score_at(&cmd.id, None, home_scales, now_ms);
+                    let last_used = self.frecency.effective_last_used_ms(&cmd.id, None);
+                    ranked.push((
+                        ScoredPaletteEntry {
+                            id: cmd.id.clone(),
+                            title: cmd.title.clone(),
+                            subtitle: cmd.subtitle.clone(),
+                            category: ResultCategory::Command,
+                            score,
+                            match_indices: Vec::new(),
+                            icon_path: None,
+                            command_id: Some(cmd.id.clone()),
+                            app_path: None,
+                            calculator_value: None,
+                        },
+                        last_used,
+                    ));
                 } else if let Some((fuzzy_score, match_indices)) =
                     score_command_candidate(trimmed, indexed_cmd)
                 {
-                    results.push(ScoredPaletteEntry {
-                        id: cmd.id.clone(),
-                        title: cmd.title.clone(),
-                        subtitle: cmd.subtitle.clone(),
-                        category: ResultCategory::Command,
-                        score: fuzzy_score.saturating_add(boost),
-                        match_indices,
-                        icon_path: None,
-                        command_id: Some(cmd.id.clone()),
-                        app_path: None,
-                        calculator_value: None,
-                    });
+                    let boost = self.frecency.score_boost_at(&cmd.id, now_ms);
+                    ranked.push((
+                        ScoredPaletteEntry {
+                            id: cmd.id.clone(),
+                            title: cmd.title.clone(),
+                            subtitle: cmd.subtitle.clone(),
+                            category: ResultCategory::Command,
+                            score: fuzzy_score.saturating_add(boost),
+                            match_indices,
+                            icon_path: None,
+                            command_id: Some(cmd.id.clone()),
+                            app_path: None,
+                            calculator_value: None,
+                        },
+                        0,
+                    ));
                 }
             }
         }
 
-        results.sort_by(|a, b| {
+        ranked.sort_by(|(a, a_ts), (b, b_ts)| {
             b.score
                 .cmp(&a.score)
                 .then_with(|| {
                     if is_empty_query {
-                        empty_query_category_rank(a.category)
-                            .cmp(&empty_query_category_rank(b.category))
+                        b_ts.cmp(a_ts)
+                            .then_with(|| {
+                                empty_query_category_rank(a.category)
+                                    .cmp(&empty_query_category_rank(b.category))
+                            })
                     } else {
                         std::cmp::Ordering::Equal
                     }
@@ -381,12 +442,54 @@ impl LauncherEngine {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        results.truncate(limit);
-        results
+        ranked.truncate(limit);
+        ranked.into_iter().map(|(entry, _)| entry).collect()
+    }
+
+    fn compute_home_signal_scales(&self, now_ms: i64) -> HomeSignalScales {
+        let mut max_palex = 0.0_f64;
+        let mut max_os = 0.0_f64;
+
+        for indexed in &self.apps {
+            if is_self_palex_app(&indexed.entry) {
+                continue;
+            }
+            let p = self
+                .frecency
+                .raw_palex_home_signal_at(&indexed.entry.id, now_ms);
+            if p > max_palex {
+                max_palex = p;
+            }
+            let o = FrecencyStore::raw_os_home_signal_at(indexed.os_usage, now_ms);
+            if o > max_os {
+                max_os = o;
+            }
+        }
+
+        for indexed_cmd in &self.indexed_commands {
+            let p = self
+                .frecency
+                .raw_palex_home_signal_at(&indexed_cmd.cmd.id, now_ms);
+            if p > max_palex {
+                max_palex = p;
+            }
+        }
+
+        HomeSignalScales::from_maxima(max_palex, max_os)
     }
 }
 
-fn build_indexed_app(entry: AppEntry, icon_cache: Option<&IconCache>) -> IndexedApp {
+fn is_self_palex_app(app: &AppEntry) -> bool {
+    app.bundle_id
+        .as_deref()
+        .is_some_and(|bid| bid.eq_ignore_ascii_case(PALEX_SELF_BUNDLE_ID))
+}
+
+fn build_indexed_app(
+    entry: AppEntry,
+    icon_cache: Option<&IconCache>,
+    os_usage: Option<OsAppUsage>,
+) -> IndexedApp {
     let icon_path = icon_cache
         .and_then(|cache| cache.resolve_app_icon_best_effort(&entry))
         .map(|p| p.to_string_lossy().into_owned());
@@ -439,6 +542,7 @@ fn build_indexed_app(entry: AppEntry, icon_cache: Option<&IconCache>) -> Indexed
         pinyin_aliases,
         bundle_tokens,
         folder_keyword,
+        os_usage,
     }
 }
 
@@ -907,5 +1011,105 @@ mod tests {
 
         engine.refresh_apps();
         assert!(!engine.app_index_is_stale(), "fresh again after refresh");
+    }
+
+    #[test]
+    fn empty_query_blends_palex_and_os_usage_and_excludes_self_palex_app() {
+        let mut engine =
+            LauncherEngine::with_app_dirs(Vec::new(), None, FrecencyStore::new_in_memory());
+        engine.set_apps(vec![
+            AppEntry {
+                id: "app:io.github.nexusyyan.palex".to_string(),
+                name: "Palex".to_string(),
+                bundle_id: Some("io.github.nexusyyan.palex".to_string()),
+                path: PathBuf::from("/Applications/Palex.app"),
+                icon_source: None,
+                keywords: Vec::new(),
+            },
+            AppEntry {
+                id: "app:com.google.Chrome".to_string(),
+                name: "Google Chrome".to_string(),
+                bundle_id: Some("com.google.Chrome".to_string()),
+                path: PathBuf::from("/Applications/Google Chrome.app"),
+                icon_source: None,
+                keywords: Vec::new(),
+            },
+            AppEntry {
+                id: "app:com.netease.uuremote".to_string(),
+                name: "UURemote".to_string(),
+                bundle_id: Some("com.netease.uuremote".to_string()),
+                path: PathBuf::from("/Applications/UURemote.app"),
+                icon_source: None,
+                keywords: Vec::new(),
+            },
+            AppEntry {
+                id: "app:io.example.usagedesk".to_string(),
+                name: "UsageDesk".to_string(),
+                bundle_id: Some("io.example.usagedesk".to_string()),
+                path: PathBuf::from("/Applications/UsageDesk.app"),
+                icon_source: None,
+                keywords: Vec::new(),
+            },
+            AppEntry {
+                id: "app:io.example.rare".to_string(),
+                name: "RareApp".to_string(),
+                bundle_id: Some("io.example.rare".to_string()),
+                path: PathBuf::from("/Applications/RareApp.app"),
+                icon_source: None,
+                keywords: Vec::new(),
+            },
+        ]);
+
+        let now: i64 = 1_798_000_000_000;
+        let one_day: i64 = 24 * 60 * 60 * 1000;
+
+        // Even with huge OS usage, Palex itself must score 0 on empty home query (still searchable by name).
+        assert!(engine.set_app_os_usage(
+            "app:io.github.nexusyyan.palex",
+            OsAppUsage {
+                use_count: 999,
+                last_used_ms: Some(now),
+            },
+        ));
+        assert!(engine.set_app_os_usage(
+            "app:com.google.Chrome",
+            OsAppUsage {
+                use_count: 846,
+                last_used_ms: Some(now),
+            },
+        ));
+        assert!(engine.set_app_os_usage(
+            "app:com.netease.uuremote",
+            OsAppUsage {
+                use_count: 82,
+                last_used_ms: Some(now - one_day),
+            },
+        ));
+        for _ in 0..35 {
+            engine
+                .record_launch_at("app:com.netease.uuremote", now - one_day)
+                .expect("record uuremote");
+        }
+        for _ in 0..6 {
+            engine
+                .record_launch_at("app:io.example.usagedesk", now)
+                .expect("record usagedesk");
+        }
+        engine
+            .record_launch_at("app:io.example.rare", now)
+            .expect("record rare");
+
+        let home_apps = engine.search_at("", SearchFilter::Apps, 10, now);
+        let titles: Vec<&str> = home_apps.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["UURemote", "UsageDesk", "Google Chrome", "RareApp", "Palex"]
+        );
+        assert!(home_apps[2].score > home_apps[3].score);
+        assert_eq!(home_apps[4].score, 0, "Palex self entry must stay unboosted on home");
+
+        // Explicit search for `palex` still finds Palex normally.
+        let search_palex = engine.search_at("palex", SearchFilter::Apps, 5, now);
+        assert_eq!(search_palex.first().map(|e| e.title.as_str()), Some("Palex"));
     }
 }
