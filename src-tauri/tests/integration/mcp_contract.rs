@@ -1,6 +1,5 @@
 //! MCP contract test: spawns the real `palex` binary in an isolated `--profile`
 //! and speaks newline-delimited JSON-RPC over stdio like an AI agent client.
-#![cfg(feature = "mcp")]
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
