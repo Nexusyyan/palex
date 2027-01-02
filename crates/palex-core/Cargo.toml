@@ -29,3 +29,7 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 tempfile = "3"
+
+[[bench]]
+name = "icon_cache_bench"
+harness = false

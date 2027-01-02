@@ -72,3 +72,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 palex-relay = { path = "../crates/palex-relay" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"
+
+[[bench]]
+name = "clipboard_search_bench"
+harness = false

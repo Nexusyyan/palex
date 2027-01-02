@@ -36,3 +36,56 @@ lto = "thin"
 codegen-units = 4
 strip = true
 panic = "abort"
+
+# Maximize throughput (SIMD/unrolling) on hot CPU/crypto/image/SQLite/fuzzy crates
+# while keeping cold crates compact under global opt-level = "s".
+[profile.release.package.palex-core]
+opt-level = 3
+
+[profile.release.package.palex-clipboard]
+opt-level = 3
+
+[profile.release.package.palex-sync]
+opt-level = 3
+
+[profile.release.package.palex-files]
+opt-level = 3
+
+[profile.release.package.palex-protocol]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.image-webp]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.tiff]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.chacha20]
+opt-level = 3
+
+[profile.release.package.poly1305]
+opt-level = 3
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.nucleo-matcher]
+opt-level = 3
+
+[profile.release.package.rusqlite]
+opt-level = 3
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
