@@ -8,7 +8,7 @@ import {
   saveProviderSecret,
   testFileSearchBackend,
 } from "../lib/ipc";
-import { normalizeExtensionsSettings } from "../lib/mockBackend";
+import { normalizeExtensionsSettings } from "../lib/settingsDefaults";
 import type {
   AppSettings,
   CurrencyRatesRefreshDto,

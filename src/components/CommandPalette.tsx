@@ -38,7 +38,7 @@ import {
   takePendingSendFiles,
   togglePinClip,
 } from "../lib/ipc";
-import { normalizeExtensionsSettings } from "../lib/mockBackend";
+import { normalizeExtensionsSettings } from "../lib/settingsDefaults";
 import { formatPrimaryShortcut, isMacPlatform } from "../lib/platform";
 import type {
   AutoClearSearchMode,
@@ -680,54 +680,28 @@ export function CommandPalette({
 
     const runSearch = async () => {
       try {
+        // Preserve deeper scroll windows on in-place refreshes (e.g. pin/delete at row #180)
+        // in ONE single IPC call instead of a serial page-by-page while loop.
+        const targetLimit =
+          !isNewSearch && itemsLengthRef.current > PALETTE_PAGE_SIZE
+            ? Math.min(itemsLengthRef.current, MAX_REFRESH_HYDRATE_ITEMS)
+            : PALETTE_PAGE_SIZE;
+
         const res = await searchPalette({
           query,
           tab,
-          limit: PALETTE_PAGE_SIZE,
+          limit: targetLimit,
           queryId: currentQueryId,
           scope: lockedScope?.id ?? null,
         });
         if (!active || currentQueryId !== queryIdRef.current) return;
 
-        let combinedItems = res.items;
-        let latestRes = res;
-        let pageHasMore =
+        const combinedItems = res.items;
+        const latestRes = res;
+        const pageHasMore =
           typeof res.hasMore === "boolean"
             ? res.hasMore
             : res.items.length < res.totalCount;
-
-        // Preserve deeper scroll windows on in-place refreshes (e.g. pin/delete at row #180).
-        if (!isNewSearch && itemsLengthRef.current > PALETTE_PAGE_SIZE && pageHasMore) {
-          const targetLoaded = Math.min(itemsLengthRef.current, MAX_REFRESH_HYDRATE_ITEMS);
-          const seenIds = new Set(combinedItems.map((entry) => entry.id));
-          let cursor = combinedItems.length;
-          while (cursor < targetLoaded && pageHasMore) {
-            const pageRes = await searchPalette({
-              query,
-              tab,
-              limit: PALETTE_PAGE_SIZE,
-              offset: cursor,
-              queryId: currentQueryId,
-              scope: lockedScope?.id ?? null,
-            });
-            if (!active || currentQueryId !== queryIdRef.current) return;
-            latestRes = pageRes;
-            if (pageRes.items.length === 0) {
-              pageHasMore = false;
-              break;
-            }
-            const nextBatch = pageRes.items.filter((entry) => !seenIds.has(entry.id));
-            for (const entry of nextBatch) {
-              seenIds.add(entry.id);
-            }
-            combinedItems = [...combinedItems, ...nextBatch];
-            cursor += pageRes.items.length;
-            pageHasMore =
-              typeof pageRes.hasMore === "boolean"
-                ? pageRes.hasMore
-                : cursor < pageRes.totalCount;
-          }
-        }
 
         if (
           !active ||

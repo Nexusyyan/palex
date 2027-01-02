@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useI18n } from "../lib/i18n";
 import { openTransferReceiveDir } from "../lib/ipc";
-import { normalizeFileTransferSettings } from "../lib/mockBackend";
+import { normalizeFileTransferSettings } from "../lib/settingsDefaults";
 import type { AppSettings, FileTransferSettings } from "../types/ipc";
 import { FolderIcon, SendIcon } from "./Icons";
 import { SegmentedControl } from "./SegmentedControl";

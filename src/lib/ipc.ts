@@ -43,7 +43,20 @@ import type {
   UpdateSettingsParams,
   UpdateStatusDto,
 } from "../types/ipc";
-import { mockBackend } from "./mockBackend";
+
+type MockBackendInstance = typeof import("./mockBackend")["mockBackend"];
+
+let cachedMockBackendPromise: Promise<MockBackendInstance> | null = null;
+
+async function getMockBackend(): Promise<MockBackendInstance> {
+  if (import.meta.env.DEV || import.meta.env.MODE === "test") {
+    if (!cachedMockBackendPromise) {
+      cachedMockBackendPromise = import("./mockBackend").then((mod) => mod.mockBackend);
+    }
+    return cachedMockBackendPromise;
+  }
+  throw new Error("Mock backend is stripped from production bundles");
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -89,7 +102,7 @@ export async function searchPalette(
     }
     return invoke<PaletteSearchResponse>("search_palette", payload);
   }
-  return mockBackend.searchPalette(params);
+  return (await getMockBackend()).searchPalette(params);
 }
 
 export async function executePaletteItem(
@@ -115,7 +128,7 @@ export async function executePaletteItem(
     }
     return invoke<ExecutePaletteItemResponse>("execute_palette_item", payload);
   }
-  return mockBackend.executePaletteItem(params);
+  return (await getMockBackend()).executePaletteItem(params);
 }
 
 export async function cancelStreamTask(
@@ -126,21 +139,21 @@ export async function cancelStreamTask(
       taskId: params.taskId,
     });
   }
-  return mockBackend.cancelStreamTask(params);
+  return (await getMockBackend()).cancelStreamTask(params);
 }
 
 export async function listExtensions(): Promise<ExtensionSummaryDto[]> {
   if (isTauriRuntime()) {
     return invoke<ExtensionSummaryDto[]>("list_extensions", {});
   }
-  return mockBackend.listExtensions();
+  return (await getMockBackend()).listExtensions();
 }
 
 export async function refreshExtensions(): Promise<ExtensionSummaryDto[]> {
   if (isTauriRuntime()) {
     return invoke<ExtensionSummaryDto[]>("refresh_extensions", {});
   }
-  return mockBackend.refreshExtensions();
+  return (await getMockBackend()).refreshExtensions();
 }
 
 export async function saveProviderSecret(
@@ -153,7 +166,7 @@ export async function saveProviderSecret(
       value: params.value,
     });
   }
-  return mockBackend.saveProviderSecret(params);
+  return (await getMockBackend()).saveProviderSecret(params);
 }
 
 export async function clearProviderSecret(
@@ -165,21 +178,21 @@ export async function clearProviderSecret(
       key: params.key,
     });
   }
-  return mockBackend.clearProviderSecret(params);
+  return (await getMockBackend()).clearProviderSecret(params);
 }
 
 export async function testFileSearchBackend(): Promise<FileSearchTestDto> {
   if (isTauriRuntime()) {
     return invoke<FileSearchTestDto>("test_file_search_backend", {});
   }
-  return mockBackend.testFileSearchBackend();
+  return (await getMockBackend()).testFileSearchBackend();
 }
 
 export async function refreshCurrencyRates(): Promise<CurrencyRatesRefreshDto> {
   if (isTauriRuntime()) {
     return invoke<CurrencyRatesRefreshDto>("refresh_currency_rates", {});
   }
-  return mockBackend.refreshCurrencyRates();
+  return (await getMockBackend()).refreshCurrencyRates();
 }
 
 export async function togglePinClip(
@@ -190,7 +203,7 @@ export async function togglePinClip(
       id: params.id,
     });
   }
-  return mockBackend.togglePinClip(params);
+  return (await getMockBackend()).togglePinClip(params);
 }
 
 export async function deleteClip(
@@ -201,14 +214,14 @@ export async function deleteClip(
       id: params.id,
     });
   }
-  return mockBackend.deleteClip(params);
+  return (await getMockBackend()).deleteClip(params);
 }
 
 export async function clearUnpinnedClips(): Promise<ClearUnpinnedClipsResponse> {
   if (isTauriRuntime()) {
     return invoke<ClearUnpinnedClipsResponse>("clear_unpinned_clips", {});
   }
-  return mockBackend.clearUnpinnedClips();
+  return (await getMockBackend()).clearUnpinnedClips();
 }
 
 export async function previewMergedClips(
@@ -220,7 +233,7 @@ export async function previewMergedClips(
       separator: params.separator,
     });
   }
-  return mockBackend.previewMergedClips(params);
+  return (await getMockBackend()).previewMergedClips(params);
 }
 
 export async function copyMergedClips(
@@ -232,21 +245,21 @@ export async function copyMergedClips(
       separator: params.separator,
     });
   }
-  return mockBackend.copyMergedClips(params);
+  return (await getMockBackend()).copyMergedClips(params);
 }
 
 export async function refreshAppIndex(): Promise<RefreshAppIndexResponse> {
   if (isTauriRuntime()) {
     return invoke<RefreshAppIndexResponse>("refresh_app_index", {});
   }
-  return mockBackend.refreshAppIndex();
+  return (await getMockBackend()).refreshAppIndex();
 }
 
 export async function getSettings(): Promise<AppSettings> {
   if (isTauriRuntime()) {
     return invoke<AppSettings>("get_settings", {});
   }
-  return mockBackend.getSettings();
+  return (await getMockBackend()).getSettings();
 }
 
 export async function updateSettings(
@@ -257,21 +270,21 @@ export async function updateSettings(
       settings: params.settings,
     });
   }
-  return mockBackend.updateSettings(params);
+  return (await getMockBackend()).updateSettings(params);
 }
 
 export async function getSyncStatus(): Promise<SyncStatusDto> {
   if (isTauriRuntime()) {
     return invoke<SyncStatusDto>("get_sync_status", {});
   }
-  return mockBackend.getSyncStatus();
+  return (await getMockBackend()).getSyncStatus();
 }
 
 export async function setAutoReplacePaused(paused: boolean): Promise<SyncStatusDto> {
   if (isTauriRuntime()) {
     return invoke<SyncStatusDto>("set_auto_replace_paused", { paused });
   }
-  return mockBackend.setAutoReplacePaused(paused);
+  return (await getMockBackend()).setAutoReplacePaused(paused);
 }
 
 export async function saveSyncToken(
@@ -282,14 +295,14 @@ export async function saveSyncToken(
       token: params.token,
     });
   }
-  return mockBackend.saveSyncToken(params);
+  return (await getMockBackend()).saveSyncToken(params);
 }
 
 export async function clearSyncToken(): Promise<SaveSyncTokenResponse> {
   if (isTauriRuntime()) {
     return invoke<SaveSyncTokenResponse>("clear_sync_token", {});
   }
-  return mockBackend.clearSyncToken();
+  return (await getMockBackend()).clearSyncToken();
 }
 
 export async function testSyncConnection(
@@ -301,7 +314,7 @@ export async function testSyncConnection(
       token: params.token ?? null,
     });
   }
-  return mockBackend.testSyncConnection(params);
+  return (await getMockBackend()).testSyncConnection(params);
 }
 
 export async function saveLanSecret(
@@ -314,21 +327,21 @@ export async function saveLanSecret(
       secret: payload.secret,
     });
   }
-  return mockBackend.saveLanSecret(payload);
+  return (await getMockBackend()).saveLanSecret(payload);
 }
 
 export async function clearLanSecret(): Promise<SaveLanSecretResponse> {
   if (isTauriRuntime()) {
     return invoke<SaveLanSecretResponse>("clear_lan_secret", {});
   }
-  return mockBackend.clearLanSecret();
+  return (await getMockBackend()).clearLanSecret();
 }
 
 export async function getLanPeers(): Promise<LanPeerDto[]> {
   if (isTauriRuntime()) {
     return invoke<LanPeerDto[]>("get_lan_peers", {});
   }
-  return mockBackend.getLanPeers();
+  return (await getMockBackend()).getLanPeers();
 }
 
 export async function pickFilesToSend(): Promise<string[]> {
@@ -336,7 +349,7 @@ export async function pickFilesToSend(): Promise<string[]> {
     const res = await invoke<string[] | undefined>("pick_files_to_send", {});
     return Array.isArray(res) ? res : [];
   }
-  return mockBackend.pickFilesToSend();
+  return (await getMockBackend()).pickFilesToSend();
 }
 
 export async function takePendingSendFiles(): Promise<string[]> {
@@ -344,7 +357,7 @@ export async function takePendingSendFiles(): Promise<string[]> {
     const res = await invoke<string[] | undefined>("take_pending_send_files", {});
     return Array.isArray(res) ? res : [];
   }
-  return mockBackend.takePendingSendFiles();
+  return (await getMockBackend()).takePendingSendFiles();
 }
 
 export async function sendFiles(
@@ -357,21 +370,21 @@ export async function sendFiles(
       targetDeviceId: targetDeviceId ?? null,
     });
   }
-  return mockBackend.sendFiles(paths, targetDeviceId ?? null);
+  return (await getMockBackend()).sendFiles(paths, targetDeviceId ?? null);
 }
 
 export async function pullTransferFile(transferId: string): Promise<FileTransferDto> {
   if (isTauriRuntime()) {
     return invoke<FileTransferDto>("pull_transfer_file", { transferId });
   }
-  return mockBackend.pullTransferFile(transferId);
+  return (await getMockBackend()).pullTransferFile(transferId);
 }
 
 export async function cancelFileTransfer(transferId: string): Promise<FileTransferDto> {
   if (isTauriRuntime()) {
     return invoke<FileTransferDto>("cancel_file_transfer", { transferId });
   }
-  return mockBackend.cancelFileTransfer(transferId);
+  return (await getMockBackend()).cancelFileTransfer(transferId);
 }
 
 export async function listFileTransfers(): Promise<FileTransferDto[]> {
@@ -379,7 +392,7 @@ export async function listFileTransfers(): Promise<FileTransferDto[]> {
     const res = await invoke<FileTransferDto[] | undefined>("list_file_transfers", {});
     return Array.isArray(res) ? res : [];
   }
-  return mockBackend.listFileTransfers();
+  return (await getMockBackend()).listFileTransfers();
 }
 
 export async function clearFinishedTransfers(): Promise<FileTransferDto[]> {
@@ -387,14 +400,14 @@ export async function clearFinishedTransfers(): Promise<FileTransferDto[]> {
     const res = await invoke<FileTransferDto[] | undefined>("clear_finished_transfers", {});
     return Array.isArray(res) ? res : [];
   }
-  return mockBackend.clearFinishedTransfers();
+  return (await getMockBackend()).clearFinishedTransfers();
 }
 
 export async function copyTransferFilesToClipboard(transferId: string): Promise<number> {
   if (isTauriRuntime()) {
     return invoke<number>("copy_transfer_files_to_clipboard", { transferId });
   }
-  return mockBackend.copyTransferFilesToClipboard(transferId);
+  return (await getMockBackend()).copyTransferFilesToClipboard(transferId);
 }
 
 export async function openTransferFile(
@@ -408,7 +421,7 @@ export async function openTransferFile(
     });
     return;
   }
-  mockBackend.openTransferFile(transferId, fileIndex ?? null);
+  (await getMockBackend()).openTransferFile(transferId, fileIndex ?? null);
 }
 
 export async function revealTransferFile(
@@ -422,35 +435,35 @@ export async function revealTransferFile(
     });
     return;
   }
-  mockBackend.revealTransferFile(transferId, fileIndex ?? null);
+  (await getMockBackend()).revealTransferFile(transferId, fileIndex ?? null);
 }
 
 export async function openTransferReceiveDir(): Promise<string> {
   if (isTauriRuntime()) {
     return invoke<string>("open_transfer_receive_dir", {});
   }
-  return mockBackend.openTransferReceiveDir();
+  return (await getMockBackend()).openTransferReceiveDir();
 }
 
 export async function getUpdateStatus(): Promise<UpdateStatusDto> {
   if (isTauriRuntime()) {
     return invoke<UpdateStatusDto>("get_update_status", {});
   }
-  return mockBackend.getUpdateStatus();
+  return (await getMockBackend()).getUpdateStatus();
 }
 
 export async function checkForUpdates(): Promise<UpdateStatusDto> {
   if (isTauriRuntime()) {
     return invoke<UpdateStatusDto>("check_for_updates", {});
   }
-  return mockBackend.checkForUpdates();
+  return (await getMockBackend()).checkForUpdates();
 }
 
 export async function installUpdate(): Promise<UpdateStatusDto> {
   if (isTauriRuntime()) {
     return invoke<UpdateStatusDto>("install_update", {});
   }
-  return mockBackend.installUpdate();
+  return (await getMockBackend()).installUpdate();
 }
 
 export async function cancelUpdateDownload(): Promise<boolean> {
@@ -458,7 +471,7 @@ export async function cancelUpdateDownload(): Promise<boolean> {
     const res = await invoke<boolean | undefined>("cancel_update_download", {});
     return Boolean(res);
   }
-  return mockBackend.cancelUpdateDownload();
+  return (await getMockBackend()).cancelUpdateDownload();
 }
 
 export async function takeUpdateApplyResult(): Promise<UpdateApplyResultDto | null> {
@@ -476,7 +489,7 @@ export async function takeUpdateApplyResult(): Promise<UpdateApplyResultDto | nu
       return null;
     }
   }
-  return mockBackend.takeUpdateApplyResult();
+  return (await getMockBackend()).takeUpdateApplyResult();
 }
 
 export async function openReleasePage(): Promise<void> {
@@ -484,7 +497,7 @@ export async function openReleasePage(): Promise<void> {
     await invoke<void>("open_release_page", {});
     return;
   }
-  mockBackend.openReleasePage();
+  (await getMockBackend()).openReleasePage();
 }
 
 export async function openSettingsWindow(section?: SettingsSectionId): Promise<void> {
@@ -551,14 +564,17 @@ export async function subscribePaletteOpened(
   handler: (event: PaletteOpenedEvent) => void,
 ): Promise<() => void> {
   if (isTauriRuntime()) {
-    const unlisten = await listen<PaletteOpenedEvent | null>("palex://palette-opened", (event) => {
-      const payload = event.payload;
-      if (payload && typeof payload === "object") {
-        handler(payload);
-      } else {
-        handler({});
-      }
-    });
+    const unlisten = await listen<PaletteOpenedEvent | null>(
+      "palex://palette-opened",
+      (event) => {
+        const payload = event.payload;
+        if (payload && typeof payload === "object") {
+          handler(payload);
+        } else {
+          handler({});
+        }
+      },
+    );
     return unlisten;
   }
   return () => {};
@@ -585,7 +601,7 @@ export async function subscribeClipboardUpdated(
     });
     return unlisten;
   }
-  return mockBackend.onClipboardUpdated(handler);
+  return (await getMockBackend()).onClipboardUpdated(handler);
 }
 
 export async function subscribeSettingsUpdated(
@@ -599,7 +615,7 @@ export async function subscribeSettingsUpdated(
     });
     return unlisten;
   }
-  return mockBackend.onSettingsUpdated(handler);
+  return (await getMockBackend()).onSettingsUpdated(handler);
 }
 
 export async function subscribeSyncStatus(
@@ -613,18 +629,21 @@ export async function subscribeSyncStatus(
     });
     return unlisten;
   }
-  return mockBackend.onSyncStatus(handler);
+  return (await getMockBackend()).onSyncStatus(handler);
 }
 
 export async function subscribeSettingsSection(
   handler: (section: SettingsSectionId) => void,
 ): Promise<() => void> {
   if (isTauriRuntime()) {
-    const unlisten = await listen<SettingsSectionId>("palex://settings-section", (event) => {
-      if (event.payload) {
-        handler(event.payload);
-      }
-    });
+    const unlisten = await listen<SettingsSectionId>(
+      "palex://settings-section",
+      (event) => {
+        if (event.payload) {
+          handler(event.payload);
+        }
+      },
+    );
     return unlisten;
   }
   return () => {};
@@ -641,7 +660,7 @@ export async function subscribeSearchPatch(
     });
     return unlisten;
   }
-  return mockBackend.onSearchPatch(handler);
+  return (await getMockBackend()).onSearchPatch(handler);
 }
 
 export async function subscribeTaskStream(
@@ -655,7 +674,7 @@ export async function subscribeTaskStream(
     });
     return unlisten;
   }
-  return mockBackend.onTaskStream(handler);
+  return (await getMockBackend()).onTaskStream(handler);
 }
 
 export async function subscribeUpdateStatus(
@@ -669,7 +688,7 @@ export async function subscribeUpdateStatus(
     });
     return unlisten;
   }
-  return mockBackend.onUpdateStatus(handler);
+  return (await getMockBackend()).onUpdateStatus(handler);
 }
 
 export async function subscribeTransferUpdated(
@@ -683,7 +702,7 @@ export async function subscribeTransferUpdated(
     });
     return unlisten;
   }
-  return mockBackend.onTransferUpdated(handler);
+  return (await getMockBackend()).onTransferUpdated(handler);
 }
 
 export async function subscribePendingSendFiles(
@@ -697,7 +716,7 @@ export async function subscribePendingSendFiles(
     });
     return unlisten;
   }
-  return mockBackend.onPendingSendFiles(handler);
+  return (await getMockBackend()).onPendingSendFiles(handler);
 }
 
 export async function subscribeFileDropHover(

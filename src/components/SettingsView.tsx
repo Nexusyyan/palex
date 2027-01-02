@@ -12,7 +12,7 @@ import {
   saveSyncToken,
   testSyncConnection,
 } from "../lib/ipc";
-import { DEFAULT_DENYLIST_APPS } from "../lib/mockBackend";
+import { DEFAULT_DENYLIST_APPS } from "../lib/settingsDefaults";
 import type {
   AppSettings,
   AutoClearSearchMode,

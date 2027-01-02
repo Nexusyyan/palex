@@ -28,7 +28,7 @@ import {
   createDefaultFileTransferSettings,
   DEFAULT_DENYLIST_APPS,
   detectInitialLocale,
-} from "./lib/mockBackend";
+} from "./lib/settingsDefaults";
 import {
   applyDocumentLocale,
   applyDocumentTheme,
