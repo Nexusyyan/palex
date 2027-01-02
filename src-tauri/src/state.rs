@@ -1,18 +1,21 @@
 //! Shared GUI-independent desktop application state wiring `palex-core` and `palex-clipboard`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use palex_clipboard::{
-    CaptureOutcome, ClipListOrder, ClipListQuery, ClipboardService, ClipboardWatcher,
-    MergedTextCopyOutcome, MergedTextPlan, StoredClipItem, is_text_entry_complete_fast,
+    CaptureOutcome, ClipListOrder, ClipListQuery, ClipSearchCandidate, ClipboardService,
+    ClipboardWatcher, MergedTextCopyOutcome, MergedTextPlan, StoredClipItem,
+    is_text_entry_complete_fast,
 };
 use palex_core::{
     CMD_CHECK_UPDATES, CMD_CLEAR_CLIPBOARD, CMD_QUIT, CMD_REFRESH_APPS, CMD_SEND_FILES,
-    CMD_SETTINGS, CMD_TOGGLE_THEME, LauncherEngine, ResultCategory, ScoredPaletteEntry,
-    SearchFilter, evaluate_expression, fuzzy_score_text, open_path_or_url, reveal_in_file_manager,
+    CMD_SETTINGS, CMD_TOGGLE_THEME, CompiledQuery, LauncherEngine, ResultCategory,
+    ScoredPaletteEntry, SearchFilter, evaluate_expression, open_path_or_url,
+    reveal_in_file_manager,
 };
 use palex_files::{ACTION_SEND_TO_DEVICE, FILE_PROVIDER_ID};
 use palex_plugin_api::{
@@ -953,11 +956,11 @@ impl DesktopState {
         limit: usize,
         offset: usize,
     ) -> Result<PaletteSearchResponse, String> {
-        let effective_limit = limit.clamp(1, 200);
+        let effective_limit = limit.clamp(1, 1_000);
         let provider_limit = if tab == PaletteTab::Commands {
             offset.saturating_add(effective_limit).min(500)
         } else {
-            effective_limit
+            effective_limit.min(200)
         };
         let provider_batch =
             self.provider_hub
@@ -989,17 +992,46 @@ impl DesktopState {
         query_id: Option<u64>,
         scope: Option<&str>,
     ) -> Result<PaletteSearchResponse, String> {
-        let effective_limit = limit.clamp(1, 200);
+        let effective_limit = limit.clamp(1, 1_000);
         let provider_limit = if tab == PaletteTab::Commands {
             offset.saturating_add(effective_limit).min(500)
         } else {
-            effective_limit
+            effective_limit.min(200)
         };
         let provider_batch = self
             .provider_hub
             .search_async(query, tab, provider_limit, query_id, scope)
             .await;
         self.assemble_search_response(query, tab, effective_limit, offset, provider_batch)
+    }
+
+    /// Offloads blocking SQLite FTS5 + fuzzy ranking work onto Tokio's blocking pool so
+    /// interactive palette IPC never stalls async Tokio worker threads.
+    pub async fn search_palette_paged_offloaded(
+        self: &Arc<Self>,
+        query: String,
+        tab: PaletteTab,
+        limit: usize,
+        offset: usize,
+        query_id: Option<u64>,
+        scope: Option<String>,
+    ) -> Result<PaletteSearchResponse, String> {
+        let effective_limit = limit.clamp(1, 1_000);
+        let provider_limit = if tab == PaletteTab::Commands {
+            offset.saturating_add(effective_limit).min(500)
+        } else {
+            effective_limit.min(200)
+        };
+        let provider_batch = self
+            .provider_hub
+            .search_async(&query, tab, provider_limit, query_id, scope.as_deref())
+            .await;
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            state.assemble_search_response(&query, tab, effective_limit, offset, provider_batch)
+        })
+        .await
+        .map_err(|err| format!("search task join failed: {err}"))?
     }
 
     fn assemble_search_response(
@@ -1010,8 +1042,6 @@ impl DesktopState {
         offset: usize,
         provider_batch: ProviderSearchBatch,
     ) -> Result<PaletteSearchResponse, String> {
-        const MAX_CLIPBOARD_SEARCH_SCAN: usize = 10_000;
-
         let trimmed = query.trim();
         let is_empty_query = trimmed.is_empty();
         let exclusive_scope = provider_batch.exclusive_scope;
@@ -1104,7 +1134,24 @@ impl DesktopState {
             });
         }
 
-        let mut results = Vec::new();
+        enum RankedItem {
+            Ready(Box<PaletteResultItem>),
+            DeferredClip {
+                clip_id: String,
+                score: u32,
+                match_indices: Vec<usize>,
+            },
+        }
+
+        struct SortSlot {
+            score: u32,
+            title_lower: String,
+            id: String,
+            item: RankedItem,
+        }
+
+        let mut ranked: Vec<SortSlot> = Vec::new();
+        let mut extra_clip_total: usize = 0;
 
         if is_empty_all_home {
             let mut freq_app_rank = 0usize;
@@ -1177,13 +1224,25 @@ impl DesktopState {
                         ResultCategory::Calculator | ResultCategory::Clipboard => entry.score,
                     },
                 };
-                results.push(map_launcher_entry_with_score(entry, trimmed, score));
+                let mapped = map_launcher_entry_with_score(entry, trimmed, score);
+                ranked.push(SortSlot {
+                    score: mapped.score,
+                    title_lower: mapped.title.to_lowercase(),
+                    id: mapped.id.clone(),
+                    item: RankedItem::Ready(Box::new(mapped)),
+                });
             }
         } else if !exclusive_scope && is_empty_query && tab == PaletteTab::Apps {
             // Preserve LauncherEngine's exact blended frequency + recency + alphabetical order.
             for (rank, entry) in launcher_entries.into_iter().enumerate() {
                 let score = 1_000_000_u32.saturating_sub(u32::try_from(rank).unwrap_or(u32::MAX));
-                results.push(map_launcher_entry_with_score(entry, trimmed, score));
+                let mapped = map_launcher_entry_with_score(entry, trimmed, score);
+                ranked.push(SortSlot {
+                    score: mapped.score,
+                    title_lower: mapped.title.to_lowercase(),
+                    id: mapped.id.clone(),
+                    item: RankedItem::Ready(Box::new(mapped)),
+                });
             }
         } else {
             for entry in launcher_entries {
@@ -1193,7 +1252,13 @@ impl DesktopState {
                     *calc_guard = entry.calculator_value.clone();
                 }
                 let score = entry.score;
-                results.push(map_launcher_entry_with_score(entry, trimmed, score));
+                let mapped = map_launcher_entry_with_score(entry, trimmed, score);
+                ranked.push(SortSlot {
+                    score: mapped.score,
+                    title_lower: mapped.title.to_lowercase(),
+                    id: mapped.id.clone(),
+                    item: RankedItem::Ready(Box::new(mapped)),
+                });
             }
         }
 
@@ -1207,29 +1272,25 @@ impl DesktopState {
                 clipboard_count
             };
             if available_clips > 0 {
-                let fetch_limit = if is_empty_query {
-                    available_clips.min(100)
-                } else {
-                    available_clips.min(MAX_CLIPBOARD_SEARCH_SCAN)
-                };
-                let list_query = ClipListQuery {
-                    pinned_only: tab == PaletteTab::Pinned,
-                    kind: None,
-                    query: None,
-                    limit: fetch_limit,
-                    offset: 0,
-                    order: ClipListOrder::PinnedFirst,
-                };
-                let clips = self
-                    .clipboard
-                    .list_items(&list_query)
-                    .map_err(|err| format!("failed to list clipboard items: {err}"))?;
+                if is_empty_query {
+                    let fetch_limit = available_clips.min(100);
+                    let list_query = ClipListQuery {
+                        pinned_only: tab == PaletteTab::Pinned,
+                        kind: None,
+                        query: None,
+                        limit: fetch_limit,
+                        offset: 0,
+                        order: ClipListOrder::PinnedFirst,
+                    };
+                    let clips = self
+                        .clipboard
+                        .list_items(&list_query)
+                        .map_err(|err| format!("failed to list clipboard items: {err}"))?;
 
-                let mut pinned_seen = 0usize;
-                let mut unpinned_seen = 0usize;
+                    let mut pinned_seen = 0usize;
+                    let mut unpinned_seen = 0usize;
 
-                for (idx, clip) in clips.into_iter().enumerate() {
-                    if is_empty_query {
+                    for (idx, clip) in clips.into_iter().enumerate() {
                         let score = match tab {
                             PaletteTab::All => {
                                 let (pinned_cap, unpinned_cap) = match home_screen_mode {
@@ -1262,23 +1323,168 @@ impl DesktopState {
                             }
                             PaletteTab::Apps | PaletteTab::Commands => 0,
                         };
-                        results.push(map_clip_entry(
+                        let mapped =
+                            map_clip_entry(clip, score, Vec::new(), self.clipboard.as_ref());
+                        ranked.push(SortSlot {
+                            score: mapped.score,
+                            title_lower: mapped.title.to_lowercase(),
+                            id: mapped.id.clone(),
+                            item: RankedItem::Ready(Box::new(mapped)),
+                        });
+                    }
+                } else {
+                    // Indexed SQLite FTS5 search across the ENTIRE history (no 10k cutoff).
+                    // Compile `Pattern::new` ONCE per query and hydrate full rows + stat()
+                    // strictly AFTER ranking and slicing down to `effective_limit`.
+                    let candidate_cap = offset
+                        .saturating_add(effective_limit)
+                        .saturating_add(200)
+                        .max(1_000);
+                    let search_res = self
+                        .clipboard
+                        .search_candidates(trimmed, tab == PaletteTab::Pinned, candidate_cap)
+                        .map_err(|err| format!("failed to search clipboard items: {err}"))?;
+
+                    let compiled = CompiledQuery::new(trimmed);
+                    let indexed_fts_hit = !search_res.is_fuzzy_fallback;
+                    let mut matched_clips = 0usize;
+                    let mut body_only_candidates: Vec<ClipSearchCandidate> = Vec::new();
+
+                    for candidate in search_res.candidates {
+                        if let Some((score, match_indices)) =
+                            score_clip_candidate_meta(&compiled, &candidate)
+                        {
+                            matched_clips += 1;
+                            let adjusted_score = if tab == PaletteTab::All {
+                                // Keep clipboard snippets discoverable in `All` without allowing
+                                // path/log snippets (e.g. `~/Desktop/...`) to bury matching apps.
+                                ((score * 72) / 100).max(1)
+                            } else {
+                                score
+                            };
+                            let prefixed_id = format!("{CLIP_ID_PREFIX}{}", candidate.id);
+                            ranked.push(SortSlot {
+                                score: adjusted_score,
+                                title_lower: candidate.preview_text.to_lowercase(),
+                                id: prefixed_id,
+                                item: RankedItem::DeferredClip {
+                                    clip_id: candidate.id,
+                                    score: adjusted_score,
+                                    match_indices,
+                                },
+                            });
+                        } else if indexed_fts_hit {
+                            // Hit matched deeper in `inline_text` (beyond `preview_text`) or spanned columns.
+                            body_only_candidates.push(candidate);
+                        }
+                    }
+
+                    // Only touch `inline_text` for the narrow subset of FTS5 hits that did NOT
+                    // already match `preview_text` / metadata, avoiding FTS5 `snippet()` re-tokenization.
+                    if !body_only_candidates.is_empty() {
+                        let body_ids: Vec<&str> = body_only_candidates
+                            .iter()
+                            .map(|c| c.id.as_str())
+                            .collect();
+                        let body_texts: HashMap<String, String> = self
+                            .clipboard
+                            .get_inline_texts_by_ids(&body_ids)
+                            .map_err(|err| format!("failed to load matched clip bodies: {err}"))?
+                            .into_iter()
+                            .collect();
+
+                        for candidate in body_only_candidates {
+                            let body_score = body_texts
+                                .get(&candidate.id)
+                                .and_then(|text| compiled.score_text_only(text))
+                                .map(|s| (s * 85) / 100)
+                                .unwrap_or(180);
+                            let pin_bonus = if candidate.pinned { 18 } else { 0 };
+                            let score = body_score.saturating_add(pin_bonus);
+                            matched_clips += 1;
+                            let adjusted_score = if tab == PaletteTab::All {
+                                ((score * 72) / 100).max(1)
+                            } else {
+                                score
+                            };
+                            let prefixed_id = format!("{CLIP_ID_PREFIX}{}", candidate.id);
+                            ranked.push(SortSlot {
+                                score: adjusted_score,
+                                title_lower: candidate.preview_text.to_lowercase(),
+                                id: prefixed_id,
+                                item: RankedItem::DeferredClip {
+                                    clip_id: candidate.id,
+                                    score: adjusted_score,
+                                    match_indices: Vec::new(),
+                                },
+                            });
+                        }
+                    }
+
+                    if let Some(exact_total) = search_res.exact_match_count {
+                        extra_clip_total = exact_total.saturating_sub(matched_clips);
+                    }
+                }
+            }
+        }
+
+        for provider_item in provider_batch.items {
+            let mapped = map_provider_item(provider_item);
+            ranked.push(SortSlot {
+                score: mapped.score,
+                title_lower: mapped.title.to_lowercase(),
+                id: mapped.id.clone(),
+                item: RankedItem::Ready(Box::new(mapped)),
+            });
+        }
+
+        ranked.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.title_lower.cmp(&b.title_lower))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let total_count = ranked.len().saturating_add(extra_clip_total);
+        let page_slots: Vec<SortSlot> = ranked
+            .into_iter()
+            .skip(offset)
+            .take(effective_limit)
+            .collect();
+
+        // Batch-hydrate ONLY the deferred clipboard winners that survived pagination!
+        let deferred_ids: Vec<&str> = page_slots
+            .iter()
+            .filter_map(|slot| match &slot.item {
+                RankedItem::DeferredClip { clip_id, .. } => Some(clip_id.as_str()),
+                RankedItem::Ready(_) => None,
+            })
+            .collect();
+
+        let mut hydrated_map: HashMap<String, StoredClipItem> = if deferred_ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.clipboard
+                .get_items_by_ids(&deferred_ids)
+                .map_err(|err| format!("failed to hydrate clipboard search hits: {err}"))?
+                .into_iter()
+                .map(|item| (item.id.clone(), item))
+                .collect()
+        };
+
+        let mut page_items = Vec::with_capacity(page_slots.len());
+        for slot in page_slots {
+            match slot.item {
+                RankedItem::Ready(item) => page_items.push(*item),
+                RankedItem::DeferredClip {
+                    clip_id,
+                    score,
+                    match_indices,
+                } => {
+                    if let Some(clip) = hydrated_map.remove(&clip_id) {
+                        page_items.push(map_clip_entry(
                             clip,
                             score,
-                            Vec::new(),
-                            self.clipboard.as_ref(),
-                        ));
-                    } else if let Some((score, match_indices)) = score_clip_entry(trimmed, &clip) {
-                        let adjusted_score = if tab == PaletteTab::All {
-                            // Keep clipboard snippets discoverable in `All` without allowing
-                            // path/log snippets (e.g. `~/Desktop/...`) to bury matching apps.
-                            ((score * 72) / 100).max(1)
-                        } else {
-                            score
-                        };
-                        results.push(map_clip_entry(
-                            clip,
-                            adjusted_score,
                             match_indices,
                             self.clipboard.as_ref(),
                         ));
@@ -1287,23 +1493,6 @@ impl DesktopState {
             }
         }
 
-        for provider_item in provider_batch.items {
-            results.push(map_provider_item(provider_item));
-        }
-
-        results.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-
-        let total_count = results.len();
-        let page_items: Vec<PaletteResultItem> = results
-            .into_iter()
-            .skip(offset)
-            .take(effective_limit)
-            .collect();
         let has_more = offset.saturating_add(page_items.len()) < total_count;
 
         Ok(PaletteSearchResponse {
@@ -2204,24 +2393,22 @@ fn platform_label(platform: DevicePlatform) -> &'static str {
     }
 }
 
-fn score_clip_entry(query: &str, clip: &StoredClipItem) -> Option<(u32, Vec<usize>)> {
-    let preview_match = fuzzy_score_text(query, &clip.preview_text);
+fn score_clip_candidate_meta(
+    compiled: &CompiledQuery,
+    clip: &ClipSearchCandidate,
+) -> Option<(u32, Vec<usize>)> {
+    let preview_match = compiled.score_text(&clip.preview_text);
 
     let mut best_secondary: u32 = 0;
-    if let Some(ref text) = clip.inline_text
-        && let Some((score, _)) = fuzzy_score_text(query, text)
-    {
-        best_secondary = best_secondary.max((score * 85) / 100);
-    }
     if let Some(ref source_app) = clip.source_app
-        && let Some((score, _)) = fuzzy_score_text(query, source_app)
+        && let Some(score) = compiled.score_text_only(source_app)
     {
         best_secondary = best_secondary.max((score * 75) / 100);
     }
-    if let Some((score, _)) = fuzzy_score_text(query, platform_label(clip.origin_platform)) {
+    if let Some(score) = compiled.score_text_only(platform_label(clip.origin_platform)) {
         best_secondary = best_secondary.max((score * 65) / 100);
     }
-    if let Some((score, _)) = fuzzy_score_text(query, &clip.origin_device_id) {
+    if let Some(score) = compiled.score_text_only(&clip.origin_device_id) {
         best_secondary = best_secondary.max((score * 60) / 100);
     }
 
@@ -3259,5 +3446,75 @@ mod tests {
         assert_eq!(clip_first_home.items[1].title, "Recent clip");
         assert_eq!(clip_first_home.items[2].title, "AppOne");
         assert_eq!(clip_first_home.items[3].title, "AppTwo");
+    }
+
+    #[test]
+    fn fts5_clipboard_search_finds_entries_beyond_10k_without_truncation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clip_dir = tmp.path().join("clipboard");
+        let db_path = clip_dir.join("clipboard.db");
+        {
+            let _store = palex_clipboard::ClipboardStore::open(&db_path).expect("init db");
+        }
+        {
+            let mut conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+            let tx = conn.transaction().expect("tx");
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO clipboard_items (
+                            id, kind, mime, sha256, byte_size, preview_text, inline_text,
+                            thumb_b64, blob_path, image_width, image_height,
+                            origin_device_id, origin_platform, source_app,
+                            created_at_ms, last_used_at_ms, pinned
+                        ) VALUES (
+                            ?1, 'text', 'text/plain', ?2, ?3, ?4, ?5,
+                            NULL, NULL, NULL, NULL,
+                            'mac-fts', 'macos', 'Terminal',
+                            ?6, ?6, 0
+                        )",
+                    )
+                    .expect("prepare");
+                let base_ts: i64 = 1_760_000_000_000;
+                for idx in 0..10_500usize {
+                    let ts = base_ts - (idx as i64) * 1000;
+                    let text = if idx == 10_250 {
+                        "ancient-beyond-10k-fts5-needle-token".to_string()
+                    } else {
+                        format!("routine-clipboard-entry-{idx:05}")
+                    };
+                    let sha = format!("{idx:064x}");
+                    stmt.execute(rusqlite::params![
+                        format!("id-{idx:05}"),
+                        sha,
+                        text.len() as i64,
+                        &text,
+                        &text,
+                        ts,
+                    ])
+                    .expect("insert");
+                }
+            }
+            tx.commit().expect("commit");
+        }
+
+        let backend = Arc::new(MemoryClipboardBackend::new());
+        let config = ClipboardConfig::new(&clip_dir, "mac-fts");
+        let clipboard = Arc::new(ClipboardService::new(config, backend).expect("service"));
+        let engine =
+            LauncherEngine::with_app_dirs(Vec::new(), None, FrecencyStore::new_in_memory());
+        let state = DesktopState::new(
+            engine,
+            clipboard,
+            AppSettings::default(),
+            tmp.path().join("settings.json"),
+        );
+
+        let res = state
+            .search_palette("ancient-beyond-10k-fts5-needle", PaletteTab::Clipboard, 20)
+            .expect("search beyond 10k");
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].id, "clip:id-10250");
+        assert_eq!(res.clipboard_count, 10_500);
     }
 }

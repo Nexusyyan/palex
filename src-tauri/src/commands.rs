@@ -731,7 +731,8 @@ pub async fn search_palette(
     let limit = limit.unwrap_or(50);
     let offset = offset.unwrap_or(0);
     state
-        .search_palette_paged_async(&query, tab, limit, offset, query_id, scope.as_deref())
+        .inner()
+        .search_palette_paged_offloaded(query, tab, limit, offset, query_id, scope)
         .await
 }
 

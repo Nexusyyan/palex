@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use palex_protocol::{
     ClipItem, ClipKind, DevicePlatform, EchoGuard, FileRefEntry, FileRefPayload,
@@ -14,21 +14,32 @@ use palex_protocol::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::blob_store::{
-    BlobStore, DEFAULT_THUMB_LRU_MAX_BYTES, GcReport, compute_image_pixel_digest, sha256_hex,
-};
+use crate::blob_store::{BlobStore, GcReport, compute_image_pixel_digest, sha256_hex};
 use crate::error::{ClipboardError, ClipboardResult};
 use crate::os_clipboard::{
     ClipboardBackend, ClipboardPayload, ClipboardWriteOrigin, current_platform, default_backend,
 };
 use crate::privacy::{PrivacyPolicy, is_remote_sync_marker};
 use crate::store::{
-    ClipListQuery, ClipboardStore, DEFAULT_PREVIEW_MAX_CHARS, FILE_REF_MIME, NewClipItem,
-    PruneOutcome, StoredClipItem, build_preview_text, format_file_ref_preview, truncate_utf8_bytes,
+    ClipListQuery, ClipSearchCandidates, ClipboardStore, DEFAULT_PREVIEW_MAX_CHARS, FILE_REF_MIME,
+    NewClipItem, PruneOutcome, StoredClipItem, build_preview_text, format_file_ref_preview,
+    truncate_utf8_bytes,
 };
 
 /// Default low-power clipboard poll interval (750ms => <= 1.33 idle wakeups/s < 1.5 budget).
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(750);
+
+/// Fast adaptive poll interval used while the user is actively interacting or right after a copy.
+pub const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Intermediate adaptive poll interval used briefly after activity cools down.
+pub const WARM_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Low-power adaptive poll interval used when idle (>= 15s without user input or copies).
+pub const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(1_500);
+
+/// Deep-idle adaptive poll interval used when idle (>= 60s without user input or copies).
+pub const DEEP_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(3_000);
 
 /// Default loop-suppression window (milliseconds) for [`EchoGuard`].
 pub const DEFAULT_ECHO_WINDOW_MS: i64 = 5_000;
@@ -140,7 +151,6 @@ pub struct ClipboardConfig {
     pub echo_window_ms: i64,
     pub max_unpinned_items: usize,
     pub retention_days: u32,
-    pub thumb_cache_max_bytes: usize,
     pub privacy: PrivacyPolicy,
 }
 
@@ -158,7 +168,6 @@ impl ClipboardConfig {
             echo_window_ms: DEFAULT_ECHO_WINDOW_MS,
             max_unpinned_items: DEFAULT_MAX_UNPINNED_ITEMS,
             retention_days: DEFAULT_RETENTION_DAYS,
-            thumb_cache_max_bytes: DEFAULT_THUMB_LRU_MAX_BYTES,
             privacy: PrivacyPolicy::new(),
         }
     }
@@ -224,11 +233,7 @@ impl ClipboardService {
         backend: Arc<dyn ClipboardBackend>,
     ) -> ClipboardResult<Self> {
         let store = ClipboardStore::open(&config.db_path)?;
-        let blob_store = BlobStore::with_limits(
-            &config.data_dir,
-            palex_protocol::MAX_BLOB_BYTES,
-            config.thumb_cache_max_bytes,
-        )?;
+        let blob_store = BlobStore::with_limits(&config.data_dir, palex_protocol::MAX_BLOB_BYTES)?;
 
         Ok(Self {
             store: Mutex::new(store),
@@ -1465,8 +1470,16 @@ impl ClipboardService {
     }
 
     /// Upserts a replicated remote protocol [`ClipItem`] into local SQLite storage without
-    /// downloading full image bytes, then applies retention pruning.
+    /// downloading full image bytes, materializes any inline remote thumbnail to disk for
+    /// zero-Base64 `asset://` display, then applies retention pruning.
     pub fn upsert_remote_item(&self, item: &ClipItem) -> ClipboardResult<StoredClipItem> {
+        if item.kind == ClipKind::Image
+            && let Some(ref raw_thumb) = item.thumb_webp_b64
+        {
+            let _ = self
+                .blob_store
+                .store_remote_thumbnail(&item.sha256, raw_thumb);
+        }
         let runtime = self
             .settings
             .read()
@@ -1591,6 +1604,39 @@ impl ClipboardService {
             .lock()
             .map_err(|_| ClipboardError::LockPoisoned)?;
         store.list(query)
+    }
+
+    /// Searches across ALL stored clipboard entries using the SQLite FTS5 trigram index
+    /// and returns lightweight candidate rows without loading thumbnails or full 64 KiB bodies.
+    pub fn search_candidates(
+        &self,
+        query: &str,
+        pinned_only: bool,
+        candidate_limit: usize,
+    ) -> ClipboardResult<ClipSearchCandidates> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        store.search_candidates(query, pinned_only, candidate_limit)
+    }
+
+    /// Batch-hydrates full stored clipboard items by ID (used after ranking and slicing).
+    pub fn get_items_by_ids(&self, ids: &[&str]) -> ClipboardResult<Vec<StoredClipItem>> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        store.get_by_ids(ids)
+    }
+
+    /// Batch-fetches `inline_text` only for FTS5 matches whose hit occurred beyond `preview_text`.
+    pub fn get_inline_texts_by_ids(&self, ids: &[&str]) -> ClipboardResult<Vec<(String, String)>> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ClipboardError::LockPoisoned)?;
+        store.get_inline_texts_by_ids(ids)
     }
 
     /// Fetches a single clipboard entry by ID.
@@ -1946,6 +1992,86 @@ impl ClipboardWatcher {
     }
 }
 
+/// Adaptive polling state machine that achieves `<100ms` average capture latency
+/// (`150ms` interval) during active user input or right after a copy, while backing off
+/// to `1500ms..3000ms` (`0.33-0.67` wakeups/s, well under the `1.5/s` idle power budget)
+/// when the system is idle.
+#[derive(Debug, Clone)]
+pub struct AdaptivePollSchedule {
+    base_interval: Duration,
+    last_activity_at: Instant,
+}
+
+impl AdaptivePollSchedule {
+    /// Creates an adaptive schedule anchored to `base_interval`.
+    ///
+    /// Fast test intervals (`< 100ms`) bypass backoff and remain fixed at `base_interval`.
+    pub fn new(base_interval: Duration, now: Instant) -> Self {
+        Self {
+            base_interval,
+            last_activity_at: now,
+        }
+    }
+
+    /// Records a clipboard change or explicit user activity burst.
+    pub fn note_activity(&mut self, now: Instant) {
+        self.last_activity_at = now;
+    }
+
+    /// Computes the next sleep duration given the current instant and optional OS HID idle time.
+    pub fn next_interval(&self, now: Instant, os_hid_idle_secs: Option<f64>) -> Duration {
+        // Keep short test intervals deterministic and fast.
+        if self.base_interval < Duration::from_millis(100) {
+            return self.base_interval;
+        }
+
+        let since_clip_secs = now
+            .saturating_duration_since(self.last_activity_at)
+            .as_secs_f64();
+        let effective_idle_secs = match os_hid_idle_secs {
+            Some(hid) if hid.is_finite() && hid >= 0.0 => since_clip_secs.min(hid),
+            _ => since_clip_secs,
+        };
+
+        if effective_idle_secs < 3.0 {
+            ACTIVE_POLL_INTERVAL.min(self.base_interval)
+        } else if effective_idle_secs < 15.0 {
+            WARM_POLL_INTERVAL.min(self.base_interval)
+        } else if effective_idle_secs < 60.0 {
+            IDLE_POLL_INTERVAL.max(self.base_interval)
+        } else {
+            DEEP_IDLE_POLL_INTERVAL.max(self.base_interval)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_os_hid_idle_secs() -> Option<f64> {
+    // kCGEventSourceStateCombinedSessionState = 0, kCGAnyInputEventType = ~0u32.
+    const CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
+    const CG_ANY_INPUT_EVENT_TYPE: u32 = u32::MAX;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
+    }
+
+    // SAFETY: Read-only CoreGraphics query for elapsed HID idle seconds; requires no
+    // Accessibility permission and returns a plain `f64`.
+    let secs = unsafe {
+        CGEventSourceSecondsSinceLastEventType(
+            CG_EVENT_SOURCE_STATE_COMBINED_SESSION,
+            CG_ANY_INPUT_EVENT_TYPE,
+        )
+    };
+    (secs.is_finite() && secs >= 0.0).then_some(secs)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_os_hid_idle_secs() -> Option<f64> {
+    None
+}
+
 fn run_polling_loop<F>(
     service: &ClipboardService,
     on_captured: &F,
@@ -1955,11 +2081,22 @@ fn run_polling_loop<F>(
 ) where
     F: Fn(StoredClipItem) + ?Sized,
 {
+    let mut schedule = AdaptivePollSchedule::new(interval, Instant::now());
+
     while !shutdown.load(Ordering::Acquire) {
-        if let Ok(CaptureOutcome::Captured(item)) = service.poll_once() {
-            on_captured(*item);
+        let now = Instant::now();
+        match service.poll_once() {
+            Ok(CaptureOutcome::Captured(item)) => {
+                schedule.note_activity(now);
+                on_captured(*item);
+            }
+            Ok(CaptureOutcome::SuppressedEcho { .. } | CaptureOutcome::IgnoredPrivacy { .. }) => {
+                schedule.note_activity(now);
+            }
+            Ok(CaptureOutcome::Unchanged | CaptureOutcome::Empty) | Err(_) => {}
         }
 
+        let sleep_dur = schedule.next_interval(Instant::now(), query_os_hid_idle_secs());
         let (lock, cvar) = wake_pair;
         let Ok(guard) = lock.lock() else {
             break;
@@ -1967,7 +2104,7 @@ fn run_polling_loop<F>(
         if *guard || shutdown.load(Ordering::Acquire) {
             break;
         }
-        let _ = cvar.wait_timeout(guard, interval);
+        let _ = cvar.wait_timeout(guard, sleep_dur);
     }
 }
 

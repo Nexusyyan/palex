@@ -980,11 +980,8 @@ pub fn read_windows_snapshot_with<D: Win32ClipboardDriver>(
 
 #[cfg(target_os = "macos")]
 mod macos_impl {
-    use std::io::Cursor;
-
     use std::path::PathBuf;
 
-    use image::ImageFormat;
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{
@@ -1162,8 +1159,9 @@ mod macos_impl {
                         });
                     }
                     if len > 0 {
+                        // Pass raw TIFF straight into BlobStore so capture decodes TIFF ONCE
+                        // into canonical PNG + thumbnail without a redundant PNG encode/decode pass.
                         let tiff_bytes = data.to_vec();
-                        let png_bytes = convert_tiff_to_png(&tiff_bytes)?;
                         return Ok(Some(ClipboardSnapshot {
                             change_token,
                             markers,
@@ -1171,8 +1169,8 @@ mod macos_impl {
                             source_bundle_id,
                             source_trust: ClipboardSourceTrust::Verified,
                             payload: Some(ClipboardPayload::Image {
-                                bytes: png_bytes,
-                                mime: "image/png".to_string(),
+                                bytes: tiff_bytes,
+                                mime: "image/tiff".to_string(),
                             }),
                         }));
                     }
@@ -1376,24 +1374,6 @@ mod macos_impl {
         let name = app.localizedName().map(|s| s.to_string());
         let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
         (name, bundle_id)
-    }
-
-    fn convert_tiff_to_png(tiff_bytes: &[u8]) -> ClipboardResult<Vec<u8>> {
-        if tiff_bytes.len() > MAX_RAW_TIFF_BYTES {
-            return Err(ClipboardError::BlobTooLarge {
-                actual: tiff_bytes.len() as u64,
-                limit: MAX_RAW_TIFF_BYTES as u64,
-            });
-        }
-        let decoded = image::load_from_memory_with_format(tiff_bytes, ImageFormat::Tiff)
-            .map_err(|err| ClipboardError::Image(format!("failed to decode macOS TIFF: {err}")))?;
-        let mut png_bytes = Vec::new();
-        decoded
-            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
-            .map_err(|err| {
-                ClipboardError::Image(format!("failed to encode macOS TIFF as PNG: {err}"))
-            })?;
-        Ok(png_bytes)
     }
 }
 

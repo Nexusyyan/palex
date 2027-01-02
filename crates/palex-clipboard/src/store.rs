@@ -234,6 +234,28 @@ impl Default for ClipListQuery {
     }
 }
 
+/// Lightweight candidate row returned during indexed clipboard search before
+/// hydrating full [`StoredClipItem`] records for the final display page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipSearchCandidate {
+    pub id: String,
+    pub preview_text: String,
+    pub source_app: Option<String>,
+    pub origin_device_id: String,
+    pub origin_platform: DevicePlatform,
+    pub pinned: bool,
+}
+
+/// Candidate set returned by [`ClipboardStore::search_candidates`].
+#[derive(Debug, Clone, Default)]
+pub struct ClipSearchCandidates {
+    pub candidates: Vec<ClipSearchCandidate>,
+    /// Exact count of indexed matches when `fts_truncated` is `true`, otherwise `candidates.len()`.
+    pub exact_match_count: Option<usize>,
+    /// `true` when candidates came from the recent-preview fuzzy fallback after an FTS5 miss.
+    pub is_fuzzy_fallback: bool,
+}
+
 /// Result of deleting a single clipboard entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteOutcome {
@@ -272,12 +294,13 @@ impl ClipboardStore {
         Self::init_connection(conn)
     }
 
-    fn init_connection(conn: Connection) -> ClipboardResult<Self> {
+    fn init_connection(mut conn: Connection) -> ClipboardResult<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;",
         )?;
 
         conn.execute_batch(
@@ -302,13 +325,92 @@ impl ClipboardStore {
             );
             CREATE INDEX IF NOT EXISTS idx_clipboard_order
                 ON clipboard_items (pinned DESC, last_used_at_ms DESC, created_at_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_clipboard_unpinned_order
+                ON clipboard_items (last_used_at_ms DESC, created_at_ms DESC, id DESC)
+                WHERE pinned = 0;
             CREATE INDEX IF NOT EXISTS idx_clipboard_last_used
                 ON clipboard_items (last_used_at_ms DESC);
             CREATE INDEX IF NOT EXISTS idx_clipboard_kind
                 ON clipboard_items (kind);",
         )?;
 
+        Self::ensure_fts5_index(&mut conn)?;
+
         Ok(Self { conn })
+    }
+
+    fn ensure_fts5_index(conn: &mut Connection) -> ClipboardResult<()> {
+        let user_version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        let fts_exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'clipboard_fts'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+
+        if user_version < 2 || !fts_exists {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_clipboard_items_ai;
+                 DROP TRIGGER IF EXISTS trg_clipboard_items_ad;
+                 DROP TRIGGER IF EXISTS trg_clipboard_items_au;
+                 DROP TABLE IF EXISTS clipboard_fts;
+                 CREATE VIRTUAL TABLE clipboard_fts USING fts5(
+                     preview_text,
+                     inline_text,
+                     source_app,
+                     origin_device_id,
+                     origin_platform,
+                     mime,
+                     content='clipboard_items',
+                     content_rowid='rowid',
+                     tokenize='trigram'
+                 );
+                 CREATE TRIGGER trg_clipboard_items_ai AFTER INSERT ON clipboard_items BEGIN
+                     INSERT INTO clipboard_fts(
+                         rowid, preview_text, inline_text, source_app,
+                         origin_device_id, origin_platform, mime
+                     ) VALUES (
+                         new.rowid, new.preview_text, new.inline_text, new.source_app,
+                         new.origin_device_id, new.origin_platform, new.mime
+                     );
+                 END;
+                 CREATE TRIGGER trg_clipboard_items_ad AFTER DELETE ON clipboard_items BEGIN
+                     INSERT INTO clipboard_fts(
+                         clipboard_fts, rowid, preview_text, inline_text, source_app,
+                         origin_device_id, origin_platform, mime
+                     ) VALUES (
+                         'delete', old.rowid, old.preview_text, old.inline_text, old.source_app,
+                         old.origin_device_id, old.origin_platform, old.mime
+                     );
+                 END;
+                 CREATE TRIGGER trg_clipboard_items_au AFTER UPDATE OF
+                     preview_text, inline_text, source_app, origin_device_id, origin_platform, mime
+                 ON clipboard_items BEGIN
+                     INSERT INTO clipboard_fts(
+                         clipboard_fts, rowid, preview_text, inline_text, source_app,
+                         origin_device_id, origin_platform, mime
+                     ) VALUES (
+                         'delete', old.rowid, old.preview_text, old.inline_text, old.source_app,
+                         old.origin_device_id, old.origin_platform, old.mime
+                     );
+                     INSERT INTO clipboard_fts(
+                         rowid, preview_text, inline_text, source_app,
+                         origin_device_id, origin_platform, mime
+                     ) VALUES (
+                         new.rowid, new.preview_text, new.inline_text, new.source_app,
+                         new.origin_device_id, new.origin_platform, new.mime
+                     );
+                 END;
+                 INSERT INTO clipboard_fts(clipboard_fts) VALUES('rebuild');
+                 PRAGMA user_version = 2;",
+            )?;
+            tx.commit()?;
+        }
+
+        Ok(())
     }
 
     /// Returns the active SQLite journal mode (for diagnostics and tests).
@@ -558,40 +660,52 @@ impl ClipboardStore {
 
     /// Lists clipboard items matching filter, substring search, ordering, and pagination.
     pub fn list(&self, filter: &ClipListQuery) -> ClipboardResult<Vec<StoredClipItem>> {
-        let mut sql = String::from(
-            "SELECT id, kind, mime, sha256, byte_size, preview_text, inline_text,
-                    thumb_b64, blob_path, image_width, image_height,
-                    origin_device_id, origin_platform, source_app,
-                    created_at_ms, last_used_at_ms, pinned
-             FROM clipboard_items",
-        );
-
         let mut conditions: Vec<&'static str> = Vec::new();
         let mut bound: Vec<rusqlite::types::Value> = Vec::new();
-
-        if filter.pinned_only {
-            conditions.push("pinned = 1");
-        }
-
-        if let Some(kind) = filter.kind {
-            conditions.push("kind = ?");
-            bound.push(rusqlite::types::Value::Text(kind_to_str(kind).to_string()));
-        }
+        let mut use_fts_join = false;
 
         if let Some(raw_query) = filter.query.as_deref() {
             let trimmed = raw_query.trim();
             if !trimmed.is_empty() {
-                let pattern = format!("%{}%", escape_like_pattern(&trimmed.to_lowercase()));
-                conditions.push(
-                    "(LOWER(preview_text) LIKE ? ESCAPE '\\' \
-                      OR LOWER(COALESCE(inline_text, '')) LIKE ? ESCAPE '\\' \
-                      OR LOWER(COALESCE(source_app, '')) LIKE ? ESCAPE '\\' \
-                      OR LOWER(mime) LIKE ? ESCAPE '\\')",
-                );
-                for _ in 0..4 {
-                    bound.push(rusqlite::types::Value::Text(pattern.clone()));
+                if let Some(fts_expr) = build_fts5_phrase_query(trimmed) {
+                    use_fts_join = true;
+                    conditions.push("clipboard_fts MATCH ?");
+                    bound.push(rusqlite::types::Value::Text(fts_expr));
+                } else {
+                    let pattern = format!("%{}%", escape_like_pattern(&trimmed.to_lowercase()));
+                    conditions.push(
+                        "(LOWER(c.preview_text) LIKE ? ESCAPE '\\' \
+                          OR LOWER(COALESCE(c.inline_text, '')) LIKE ? ESCAPE '\\' \
+                          OR LOWER(COALESCE(c.source_app, '')) LIKE ? ESCAPE '\\' \
+                          OR LOWER(c.mime) LIKE ? ESCAPE '\\')",
+                    );
+                    for _ in 0..4 {
+                        bound.push(rusqlite::types::Value::Text(pattern.clone()));
+                    }
                 }
             }
+        }
+
+        if filter.pinned_only {
+            conditions.push("c.pinned = 1");
+        }
+
+        if let Some(kind) = filter.kind {
+            conditions.push("c.kind = ?");
+            bound.push(rusqlite::types::Value::Text(kind_to_str(kind).to_string()));
+        }
+
+        let mut sql = String::from(
+            "SELECT c.id, c.kind, c.mime, c.sha256, c.byte_size, c.preview_text, c.inline_text,
+                    c.thumb_b64, c.blob_path, c.image_width, c.image_height,
+                    c.origin_device_id, c.origin_platform, c.source_app,
+                    c.created_at_ms, c.last_used_at_ms, c.pinned
+             FROM ",
+        );
+        if use_fts_join {
+            sql.push_str("clipboard_fts JOIN clipboard_items c ON c.rowid = clipboard_fts.rowid");
+        } else {
+            sql.push_str("clipboard_items c");
         }
 
         if !conditions.is_empty() {
@@ -601,10 +715,12 @@ impl ClipboardStore {
 
         match filter.order {
             ClipListOrder::PinnedFirst => {
-                sql.push_str(" ORDER BY pinned DESC, last_used_at_ms DESC, created_at_ms DESC, id DESC");
+                sql.push_str(
+                    " ORDER BY c.pinned DESC, c.last_used_at_ms DESC, c.created_at_ms DESC, c.id DESC",
+                );
             }
             ClipListOrder::Chronological => {
-                sql.push_str(" ORDER BY last_used_at_ms DESC, created_at_ms DESC, id DESC");
+                sql.push_str(" ORDER BY c.last_used_at_ms DESC, c.created_at_ms DESC, c.id DESC");
             }
         }
 
@@ -621,6 +737,257 @@ impl ClipboardStore {
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Searches across ALL stored clipboard rows (no 10k cutoff) via SQLite FTS5 trigram index
+    /// and returns lightweight candidate metadata (omitting `thumb_b64` and bounding large bodies)
+    /// for fast scoring before hydrating only the final page of winners.
+    pub fn search_candidates(
+        &self,
+        raw_query: &str,
+        pinned_only: bool,
+        candidate_limit: usize,
+    ) -> ClipboardResult<ClipSearchCandidates> {
+        const RECENT_FUZZY_FALLBACK_LIMIT: usize = 200;
+
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() || candidate_limit == 0 {
+            return Ok(ClipSearchCandidates::default());
+        }
+
+        let (fts_expr, has_short_token) = build_fts5_token_query(trimmed);
+
+        if let Some(expr) = fts_expr {
+            let mut sql = String::from(
+                "SELECT c.id, c.preview_text, c.source_app,
+                        c.origin_device_id, c.origin_platform, c.pinned
+                 FROM clipboard_fts
+                 JOIN clipboard_items c ON c.rowid = clipboard_fts.rowid
+                 WHERE clipboard_fts MATCH ?1",
+            );
+            if pinned_only {
+                sql.push_str(" AND c.pinned = 1");
+            }
+            sql.push_str(
+                " ORDER BY c.pinned DESC, c.last_used_at_ms DESC, c.created_at_ms DESC, c.id DESC
+                  LIMIT ?2",
+            );
+
+            let limit_i64 = i64::try_from(candidate_limit).unwrap_or(i64::MAX);
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![&expr, limit_i64], map_candidate_row)?;
+            let mut candidates = Vec::new();
+            for row in rows {
+                candidates.push(row?);
+            }
+
+            if !candidates.is_empty() {
+                let exact_match_count = if !has_short_token && candidates.len() >= candidate_limit {
+                    let count_sql = if pinned_only {
+                        "SELECT COUNT(*) FROM clipboard_fts
+                         JOIN clipboard_items c ON c.rowid = clipboard_fts.rowid
+                         WHERE clipboard_fts MATCH ?1 AND c.pinned = 1"
+                    } else {
+                        "SELECT COUNT(*) FROM clipboard_fts WHERE clipboard_fts MATCH ?1"
+                    };
+                    let total: i64 =
+                        self.conn
+                            .query_row(count_sql, params![&expr], |row| row.get(0))?;
+                    Some(usize::try_from(total).unwrap_or(candidates.len()))
+                } else {
+                    None
+                };
+
+                return Ok(ClipSearchCandidates {
+                    candidates,
+                    exact_match_count,
+                    is_fuzzy_fallback: false,
+                });
+            }
+
+            // FTS5 returned 0 exact/substring hits: allow fast subsequence fuzzy fallback
+            // on the most recent 200 previews only (no inline_text or thumb_b64 read).
+            if trimmed.chars().count() <= 32 {
+                let recent = self.list_recent_preview_candidates(
+                    pinned_only,
+                    RECENT_FUZZY_FALLBACK_LIMIT.min(candidate_limit),
+                )?;
+                return Ok(ClipSearchCandidates {
+                    candidates: recent,
+                    exact_match_count: None,
+                    is_fuzzy_fallback: true,
+                });
+            }
+
+            return Ok(ClipSearchCandidates::default());
+        }
+
+        // Short 1-2 char queries cannot match trigram FTS5 tokens; run a lightweight
+        // LIKE scan omitting `thumb_b64` and deferring large inline_text reads.
+        let tokens: Vec<String> = trimmed
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("%{}%", escape_like_pattern(&t.to_lowercase())))
+            .collect();
+        if tokens.is_empty() {
+            return Ok(ClipSearchCandidates::default());
+        }
+
+        let mut sql = String::from(
+            "SELECT id, preview_text, source_app, origin_device_id, origin_platform, pinned
+             FROM clipboard_items
+             WHERE ",
+        );
+        let mut conditions: Vec<&'static str> = Vec::new();
+        let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+
+        if pinned_only {
+            conditions.push("pinned = 1");
+        }
+        for pattern in &tokens {
+            conditions.push(
+                "(LOWER(preview_text) LIKE ? ESCAPE '\\' \
+                  OR LOWER(COALESCE(inline_text, '')) LIKE ? ESCAPE '\\' \
+                  OR LOWER(COALESCE(source_app, '')) LIKE ? ESCAPE '\\' \
+                  OR LOWER(origin_device_id) LIKE ? ESCAPE '\\' \
+                  OR LOWER(origin_platform) LIKE ? ESCAPE '\\')",
+            );
+            for _ in 0..5 {
+                bound.push(rusqlite::types::Value::Text(pattern.clone()));
+            }
+        }
+        sql.push_str(&conditions.join(" AND "));
+        sql.push_str(
+            " ORDER BY pinned DESC, last_used_at_ms DESC, created_at_ms DESC, id DESC
+              LIMIT ?",
+        );
+        bound.push(rusqlite::types::Value::Integer(
+            i64::try_from(candidate_limit).unwrap_or(i64::MAX),
+        ));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bound), map_candidate_row)?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
+        }
+
+        if candidates.is_empty() {
+            let recent = self.list_recent_preview_candidates(
+                pinned_only,
+                RECENT_FUZZY_FALLBACK_LIMIT.min(candidate_limit),
+            )?;
+            return Ok(ClipSearchCandidates {
+                candidates: recent,
+                exact_match_count: None,
+                is_fuzzy_fallback: true,
+            });
+        }
+
+        Ok(ClipSearchCandidates {
+            candidates,
+            exact_match_count: None,
+            is_fuzzy_fallback: false,
+        })
+    }
+
+    fn list_recent_preview_candidates(
+        &self,
+        pinned_only: bool,
+        limit: usize,
+    ) -> ClipboardResult<Vec<ClipSearchCandidate>> {
+        let sql = if pinned_only {
+            "SELECT id, preview_text, source_app, origin_device_id, origin_platform, pinned
+             FROM clipboard_items
+             WHERE pinned = 1
+             ORDER BY last_used_at_ms DESC, created_at_ms DESC, id DESC
+             LIMIT ?1"
+        } else {
+            "SELECT id, preview_text, source_app, origin_device_id, origin_platform, pinned
+             FROM clipboard_items
+             ORDER BY pinned DESC, last_used_at_ms DESC, created_at_ms DESC, id DESC
+             LIMIT ?1"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(
+            params![i64::try_from(limit).unwrap_or(i64::MAX)],
+            map_candidate_row,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Batch-fetches `inline_text` only for the narrow subset of FTS5 hits whose match
+    /// occurred beyond `preview_text`.
+    pub fn get_inline_texts_by_ids(&self, ids: &[&str]) -> ClipboardResult<Vec<(String, String)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        const CHUNK_SIZE: usize = 500;
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(CHUNK_SIZE) {
+            let mut sql = String::from(
+                "SELECT id, inline_text FROM clipboard_items WHERE inline_text IS NOT NULL AND id IN (",
+            );
+            for idx in 0..chunk.len() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_iter = chunk
+                .iter()
+                .map(|id| rusqlite::types::Value::Text((*id).to_string()));
+            let rows = stmt.query_map(params_from_iter(params_iter), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batch-hydrates full [`StoredClipItem`] records for the given IDs in chunks.
+    pub fn get_by_ids(&self, ids: &[&str]) -> ClipboardResult<Vec<StoredClipItem>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        const CHUNK_SIZE: usize = 500;
+        let mut out = Vec::with_capacity(ids.len());
+
+        for chunk in ids.chunks(CHUNK_SIZE) {
+            let mut sql = String::from(
+                "SELECT id, kind, mime, sha256, byte_size, preview_text, inline_text,
+                        thumb_b64, blob_path, image_width, image_height,
+                        origin_device_id, origin_platform, source_app,
+                        created_at_ms, last_used_at_ms, pinned
+                 FROM clipboard_items
+                 WHERE id IN (",
+            );
+            for idx in 0..chunk.len() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_iter = chunk
+                .iter()
+                .map(|id| rusqlite::types::Value::Text((*id).to_string()));
+            let rows = stmt.query_map(params_from_iter(params_iter), map_row)?;
+            for row in rows {
+                out.push(row?);
+            }
         }
         Ok(out)
     }
@@ -752,65 +1119,81 @@ impl ClipboardStore {
         now_ms: i64,
     ) -> ClipboardResult<PruneOutcome> {
         let tx = self.conn.transaction()?;
-        let mut to_delete_ids: Vec<String> = Vec::new();
+        let mut removed_count = 0usize;
         let mut candidate_paths: Vec<String> = Vec::new();
 
         if retention_days > 0 {
             let retention_ms = i64::from(retention_days).saturating_mul(86_400_000);
             let cutoff_ms = now_ms.saturating_sub(retention_ms);
-            let mut stmt = tx.prepare(
-                "SELECT id, blob_path FROM clipboard_items
-                 WHERE pinned = 0 AND last_used_at_ms < ?1",
-            )?;
-            let rows = stmt.query_map(params![cutoff_ms], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-            })?;
-            for row in rows {
-                let (id, blob_path) = row?;
-                to_delete_ids.push(id);
-                if let Some(path) = blob_path {
-                    candidate_paths.push(path);
-                }
-            }
-        }
-
-        let already_marked: HashSet<String> = to_delete_ids.iter().cloned().collect();
-        {
-            let mut stmt = tx.prepare(
-                "SELECT id, blob_path FROM clipboard_items
-                 WHERE pinned = 0
-                 ORDER BY last_used_at_ms DESC, created_at_ms DESC, id DESC",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-            })?;
-
-            let mut kept = 0usize;
-            for row in rows {
-                let (id, blob_path) = row?;
-                if already_marked.contains(&id) {
-                    continue;
-                }
-                if kept < max_unpinned {
-                    kept += 1;
-                } else {
-                    to_delete_ids.push(id);
+            let mut expired_ids: Vec<String> = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT id, blob_path FROM clipboard_items
+                     WHERE pinned = 0 AND last_used_at_ms < ?1",
+                )?;
+                let rows = stmt.query_map(params![cutoff_ms], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?;
+                for row in rows {
+                    let (id, blob_path) = row?;
+                    expired_ids.push(id);
                     if let Some(path) = blob_path {
                         candidate_paths.push(path);
                     }
                 }
             }
-        }
-
-        let mut removed_count = 0usize;
-        {
-            let mut del_stmt = tx.prepare("DELETE FROM clipboard_items WHERE id = ?1")?;
-            for id in &to_delete_ids {
-                removed_count += del_stmt.execute(params![id])?;
+            if !expired_ids.is_empty() {
+                let mut del_stmt = tx.prepare("DELETE FROM clipboard_items WHERE id = ?1")?;
+                for id in &expired_ids {
+                    removed_count += del_stmt.execute(params![id])?;
+                }
             }
         }
 
-        let orphaned_blob_paths = filter_unreferenced_paths(&tx, candidate_paths)?;
+        let unpinned_count: usize = {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM clipboard_items WHERE pinned = 0",
+                [],
+                |row| row.get(0),
+            )?;
+            usize::try_from(count).unwrap_or(0)
+        };
+        let excess_count = unpinned_count.saturating_sub(max_unpinned);
+
+        if excess_count > 0 {
+            let mut excess_ids: Vec<String> = Vec::with_capacity(excess_count);
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT id, blob_path FROM clipboard_items
+                     WHERE pinned = 0
+                     ORDER BY last_used_at_ms ASC, created_at_ms ASC, id ASC
+                     LIMIT ?1",
+                )?;
+                let limit_i64 = i64::try_from(excess_count).unwrap_or(i64::MAX);
+                let rows = stmt.query_map(params![limit_i64], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?;
+                for row in rows {
+                    let (id, blob_path) = row?;
+                    excess_ids.push(id);
+                    if let Some(path) = blob_path {
+                        candidate_paths.push(path);
+                    }
+                }
+            }
+            if !excess_ids.is_empty() {
+                let mut del_stmt = tx.prepare("DELETE FROM clipboard_items WHERE id = ?1")?;
+                for id in &excess_ids {
+                    removed_count += del_stmt.execute(params![id])?;
+                }
+            }
+        }
+
+        let orphaned_blob_paths = if candidate_paths.is_empty() {
+            Vec::new()
+        } else {
+            filter_unreferenced_paths(&tx, candidate_paths)?
+        };
         tx.commit()?;
 
         Ok(PruneOutcome {
@@ -945,6 +1328,47 @@ fn filter_unreferenced_paths(
         }
     }
     Ok(orphaned)
+}
+
+fn build_fts5_phrase_query(trimmed: &str) -> Option<String> {
+    if trimmed.chars().count() < 3 {
+        return None;
+    }
+    let escaped = trimmed.replace('"', "\"\"");
+    Some(format!("\"{escaped}\""))
+}
+
+fn build_fts5_token_query(trimmed: &str) -> (Option<String>, bool) {
+    let mut long_tokens = Vec::new();
+    let mut has_short_token = false;
+
+    for token in trimmed.split_whitespace() {
+        if token.chars().count() >= 3 {
+            let escaped = token.replace('"', "\"\"");
+            long_tokens.push(format!("\"{escaped}\""));
+        } else if !token.is_empty() {
+            has_short_token = true;
+        }
+    }
+
+    if long_tokens.is_empty() {
+        (None, has_short_token)
+    } else {
+        (Some(long_tokens.join(" AND ")), has_short_token)
+    }
+}
+
+fn map_candidate_row(row: &Row<'_>) -> rusqlite::Result<ClipSearchCandidate> {
+    let platform_str: String = row.get(4)?;
+    let pinned_int: i64 = row.get(5)?;
+    Ok(ClipSearchCandidate {
+        id: row.get(0)?,
+        preview_text: row.get(1)?,
+        source_app: row.get(2)?,
+        origin_device_id: row.get(3)?,
+        origin_platform: str_to_platform(&platform_str),
+        pinned: pinned_int != 0,
+    })
 }
 
 fn escape_like_pattern(input: &str) -> String {

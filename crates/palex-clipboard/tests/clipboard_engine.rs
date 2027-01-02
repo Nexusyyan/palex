@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use image::{ImageFormat, Rgba, RgbaImage};
 use palex_clipboard::{
-    BlobStore, CaptureOutcome, ClipListOrder, ClipListQuery, ClipboardConfig, ClipboardError,
-    ClipboardService, ClipboardStore, ClipboardWatcher, DEFAULT_DENYLIST_APPS,
-    DEFAULT_ECHO_WINDOW_MS, DEFAULT_POLL_INTERVAL, DEFAULT_THUMB_LRU_MAX_BYTES,
-    MAX_THUMB_ENCODED_BYTES, MemoryClipboardBackend, MergeClipIssueKind, NewClipItem,
-    PrivacyDecision, PrivacyPolicy, RemoteReplaceOutcome, StoredClipItem, THUMB_MAX_EDGE_PX,
-    ThumbnailLruCache, build_preview_text, is_concealed_marker, is_text_entry_complete_fast,
-    sha256_hex, truncate_utf8_bytes,
+    ACTIVE_POLL_INTERVAL, AdaptivePollSchedule, BlobStore, CaptureOutcome, ClipListOrder,
+    ClipListQuery, ClipboardConfig, ClipboardError, ClipboardService, ClipboardStore,
+    ClipboardWatcher, DEEP_IDLE_POLL_INTERVAL, DEFAULT_DENYLIST_APPS, DEFAULT_ECHO_WINDOW_MS,
+    DEFAULT_POLL_INTERVAL, IDLE_POLL_INTERVAL, MAX_THUMB_ENCODED_BYTES, MemoryClipboardBackend,
+    MergeClipIssueKind, NewClipItem, PrivacyDecision, PrivacyPolicy, RemoteReplaceOutcome,
+    StoredClipItem, THUMB_MAX_EDGE_PX, WARM_POLL_INTERVAL, build_preview_text,
+    is_concealed_marker, is_text_entry_complete_fast, sha256_hex, truncate_utf8_bytes,
 };
 use palex_protocol::{
     ClipItem, ClipKind, DevicePlatform, MACOS_CONCEALED_MARKERS, MAX_BLOB_BYTES,
@@ -261,7 +261,7 @@ fn blob_store_enforces_max_blob_size_cap() {
     assert_eq!(MAX_BLOB_BYTES, 20 * 1024 * 1024);
 
     // Use a tight custom limit to verify BlobTooLarge enforcement quickly without 20 MB test allocs.
-    let limited = BlobStore::with_limits(dir.path(), 256, 4096).expect("open limited store");
+    let limited = BlobStore::with_limits(dir.path(), 256).expect("open limited store");
     let png = encode_gradient_image(128, 128, ImageFormat::Png);
     assert!(png.len() > 256);
     let err = limited
@@ -271,63 +271,171 @@ fn blob_store_enforces_max_blob_size_cap() {
 }
 
 #[test]
-fn thumbnail_lru_enforces_16mb_byte_cap_and_evicts_least_recently_used() {
-    // Small exact-order LRU test.
-    let mut small = ThumbnailLruCache::new(100);
-    small.insert("k1", vec![1u8; 40], "image/webp");
-    small.insert("k2", vec![2u8; 40], "image/webp");
-    assert_eq!(small.current_bytes(), 80);
-
-    // Promote k1 so k2 becomes the least-recently-used key.
-    assert!(small.get("k1").is_some());
-    small.insert("k3", vec![3u8; 40], "image/webp");
-    assert!(small.current_bytes() <= 100);
-    assert!(small.contains("k1"));
-    assert!(!small.contains("k2"));
-    assert!(small.contains("k3"));
-
-    // Oversized single entry (> max_bytes) is rejected and never violates cap.
-    small.insert("huge", vec![9u8; 101], "image/webp");
-    assert!(!small.contains("huge"));
-    assert!(small.current_bytes() <= 100);
-
-    // Full 16 MB hard-cap stress test: insert 2,000 x 10 KB (~20 MB total).
-    let mut cache_16mb = ThumbnailLruCache::new(DEFAULT_THUMB_LRU_MAX_BYTES);
-    assert_eq!(cache_16mb.max_bytes(), 16 * 1024 * 1024);
-    let chunk_size = 10 * 1024;
-    for i in 0..2_000usize {
-        cache_16mb.insert(format!("sha-{i:04}"), vec![0xAB; chunk_size], "image/webp");
-        assert!(
-            cache_16mb.current_bytes() <= DEFAULT_THUMB_LRU_MAX_BYTES,
-            "cache exceeded 16 MB cap at item {i}: {}",
-            cache_16mb.current_bytes()
-        );
-    }
-    assert!(!cache_16mb.contains("sha-0000"), "oldest entry must be evicted");
-    assert!(cache_16mb.contains("sha-1999"), "newest entry must stay cached");
-    assert!(cache_16mb.len() <= DEFAULT_THUMB_LRU_MAX_BYTES / chunk_size);
-
-    // Verify BlobStore evicts thumbnails from RAM under a tight byte cap and reloads from disk on miss.
+fn disk_thumbnails_persist_and_remote_thumbnails_materialize_to_disk() {
     let dir = TempDir::new().expect("tempdir");
-    let tight_store = BlobStore::with_limits(dir.path(), MAX_BLOB_BYTES, 1_500).expect("open tight store");
-    let a1 = tight_store
-        .store_image_bytes(&encode_gradient_image(120, 90, ImageFormat::Png), Some("image/png"))
+    let store = BlobStore::open(dir.path()).expect("open store");
+    let a1 = store
+        .store_image_bytes(
+            &encode_gradient_image(120, 90, ImageFormat::Png),
+            Some("image/png"),
+        )
         .expect("img 1");
-    let a2 = tight_store
-        .store_image_bytes(&encode_gradient_image(140, 90, ImageFormat::Png), Some("image/png"))
+    let a2 = store
+        .store_image_bytes(
+            &encode_gradient_image(140, 90, ImageFormat::Png),
+            Some("image/png"),
+        )
         .expect("img 2");
-    let a3 = tight_store
-        .store_image_bytes(&encode_gradient_image(160, 90, ImageFormat::Png), Some("image/png"))
-        .expect("img 3");
-    assert!(tight_store.thumb_cache_bytes().expect("cache bytes") <= 1_500);
-    // Even after LRU eviction from memory, disk thumbnail fallback succeeds for all stored images.
-    for sha in [&a1.sha256, &a2.sha256, &a3.sha256] {
+
+    for sha in [&a1.sha256, &a2.sha256] {
+        assert!(store.resolve_thumbnail_path(sha).is_some());
         assert!(
-            tight_store.read_thumbnail(sha).expect("disk fallback").is_some(),
-            "thumbnail {sha} must reload from disk"
+            store.read_thumbnail(sha).expect("disk read").is_some(),
+            "thumbnail {sha} must load directly from disk"
         );
     }
-    assert!(tight_store.thumb_cache_bytes().expect("cache bytes") <= 1_500);
+
+    // Remote thumbnail base64 materializes atomically to disk under thumbs/<sha256>.webp.
+    let remote_sha = "f".repeat(64);
+    let webp_b64 = "UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+    let materialized = store
+        .store_remote_thumbnail(&remote_sha, webp_b64)
+        .expect("store remote thumb")
+        .expect("path created");
+    assert!(materialized.is_file());
+    assert_eq!(
+        materialized.extension().and_then(|e| e.to_str()),
+        Some("webp")
+    );
+    assert_eq!(store.resolve_thumbnail_path(&remote_sha), Some(materialized));
+}
+
+#[test]
+fn adaptive_poll_schedule_accelerates_when_active_and_backs_off_when_idle() {
+    let t0 = Instant::now();
+    let mut schedule = AdaptivePollSchedule::new(DEFAULT_POLL_INTERVAL, t0);
+
+    // Active user input (< 3s idle) -> fast 150ms polling (<100ms average capture latency).
+    assert_eq!(schedule.next_interval(t0, Some(0.2)), ACTIVE_POLL_INTERVAL);
+    // Warm window (3s..15s idle) -> 500ms.
+    assert_eq!(
+        schedule.next_interval(t0 + Duration::from_secs(5), Some(5.0)),
+        WARM_POLL_INTERVAL
+    );
+    // Idle window (15s..60s idle) -> 1500ms (< 0.7 wakeups/s).
+    assert_eq!(
+        schedule.next_interval(t0 + Duration::from_secs(20), Some(20.0)),
+        IDLE_POLL_INTERVAL
+    );
+    // Deep idle (>= 60s) -> 3000ms (0.33 wakeups/s).
+    assert_eq!(
+        schedule.next_interval(t0 + Duration::from_secs(90), Some(90.0)),
+        DEEP_IDLE_POLL_INTERVAL
+    );
+    // Fresh clipboard activity snaps immediately back to fast 150ms polling.
+    let t1 = t0 + Duration::from_secs(91);
+    schedule.note_activity(t1);
+    assert_eq!(schedule.next_interval(t1, Some(91.0)), ACTIVE_POLL_INTERVAL);
+
+    // Fast test intervals (< 100ms) remain fixed.
+    let fast = AdaptivePollSchedule::new(Duration::from_millis(15), t0);
+    assert_eq!(
+        fast.next_interval(t0 + Duration::from_secs(120), Some(120.0)),
+        Duration::from_millis(15)
+    );
+}
+
+#[test]
+fn fts5_migration_backfills_legacy_db_and_syncs_insert_update_delete() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("legacy_v0.db");
+
+    // Simulate a pre-FTS5 legacy database (user_version == 0, no clipboard_fts table).
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE clipboard_items (
+                id TEXT PRIMARY KEY NOT NULL,
+                kind TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                sha256 TEXT NOT NULL UNIQUE,
+                byte_size INTEGER NOT NULL,
+                preview_text TEXT NOT NULL,
+                inline_text TEXT,
+                thumb_b64 TEXT,
+                blob_path TEXT,
+                image_width INTEGER,
+                image_height INTEGER,
+                origin_device_id TEXT NOT NULL,
+                origin_platform TEXT NOT NULL,
+                source_app TEXT,
+                created_at_ms INTEGER NOT NULL,
+                last_used_at_ms INTEGER NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO clipboard_items VALUES (
+                'legacy-1', 'text', 'text/plain', '1111111111111111111111111111111111111111111111111111111111111111',
+                42, 'Legacy kubernetes deploy secret', 'Legacy kubernetes deploy secret payload',
+                NULL, NULL, NULL, NULL, 'mac-old', 'macos', 'Terminal', 1000, 1000, 0
+            );",
+        )
+        .expect("seed legacy v0 db");
+    }
+
+    // Opening via ClipboardStore triggers idempotent FTS5 creation + one-time backfill.
+    let store = ClipboardStore::open(&db_path).expect("migrate legacy db");
+    let found = store
+        .search_candidates("kubernetes", false, 50)
+        .expect("search migrated row");
+    assert_eq!(found.candidates.len(), 1);
+    assert_eq!(found.candidates[0].id, "legacy-1");
+    assert!(!found.is_fuzzy_fallback);
+
+    // Insert trigger indexes new items immediately.
+    let inserted = store
+        .insert_or_bump(NewClipItem {
+            id: Some("fresh-2".to_string()),
+            kind: ClipKind::Text,
+            mime: "text/plain".to_string(),
+            sha256: sha256_hex(b"fresh postgres replica"),
+            byte_size: 22,
+            preview_text: "fresh postgres replica".to_string(),
+            inline_text: Some("fresh postgres replica".to_string()),
+            thumb_b64: None,
+            blob_path: None,
+            image_width: None,
+            image_height: None,
+            origin_device_id: "mac-new".to_string(),
+            origin_platform: DevicePlatform::Macos,
+            source_app: Some("Ghostty".to_string()),
+            now_ms: 2000,
+            pinned: false,
+        })
+        .expect("insert fresh");
+    let found_fresh = store
+        .search_candidates("postgres", false, 50)
+        .expect("search inserted");
+    assert_eq!(found_fresh.candidates.len(), 1);
+    assert_eq!(found_fresh.candidates[0].id, inserted.id);
+
+    // Delete trigger removes deleted rows from FTS5 cleanly.
+    assert!(store.delete("legacy-1").expect("delete legacy").is_some());
+    let after_del = store
+        .search_candidates("kubernetes", false, 50)
+        .expect("search after delete");
+    assert!(
+        after_del.is_fuzzy_fallback || after_del.candidates.is_empty(),
+        "deleted item must no longer appear in FTS5 index"
+    );
+
+    // Re-opening is idempotent and preserves FTS5 hits.
+    drop(store);
+    let reopened = ClipboardStore::open(&db_path).expect("reopen migrated db");
+    let still_found = reopened
+        .search_candidates("postgres", false, 50)
+        .expect("search after reopen");
+    assert_eq!(still_found.candidates.len(), 1);
+    assert_eq!(still_found.candidates[0].id, "fresh-2");
 }
 
 #[test]
