@@ -23,6 +23,9 @@ struct FuzzyScratch {
     matcher: Matcher,
     char_buf: Vec<char>,
     indices_buf: Vec<u32>,
+    osa_prev2: Vec<usize>,
+    osa_prev1: Vec<usize>,
+    osa_curr: Vec<usize>,
 }
 
 impl FuzzyScratch {
@@ -33,12 +36,175 @@ impl FuzzyScratch {
             matcher: Matcher::new(config),
             char_buf: Vec::with_capacity(128),
             indices_buf: Vec::with_capacity(32),
+            osa_prev2: Vec::with_capacity(68),
+            osa_prev1: Vec::with_capacity(68),
+            osa_curr: Vec::with_capacity(68),
         }
     }
 }
 
 thread_local! {
     static SCRATCH: RefCell<FuzzyScratch> = RefCell::new(FuzzyScratch::new());
+}
+
+/// Precompiled fuzzy query that parses `nucleo_matcher::pattern::Pattern` ONCE
+/// and reuses thread-local matcher scratch buffers across thousands of candidates.
+pub struct CompiledQuery {
+    trimmed: String,
+    trimmed_lower: String,
+    trimmed_char_count: usize,
+    pattern: Pattern,
+    max_raw: u32,
+}
+
+impl CompiledQuery {
+    /// Compiles `query` once for repeated fuzzy scoring against candidate strings.
+    pub fn new(query: &str) -> Self {
+        let trimmed = query.trim().to_string();
+        let trimmed_lower = trimmed.to_lowercase();
+        let trimmed_char_count = trimmed.chars().count();
+        let pattern = if trimmed.is_empty() {
+            Pattern::default()
+        } else {
+            Pattern::new(
+                &trimmed,
+                CaseMatching::Ignore,
+                Normalization::Smart,
+                AtomKind::Fuzzy,
+            )
+        };
+        let max_raw: u32 = pattern
+            .atoms
+            .iter()
+            .map(|atom| {
+                18u32.saturating_add(26u32.saturating_mul(atom.needle_text().len() as u32))
+            })
+            .sum::<u32>()
+            .max(1);
+        Self {
+            trimmed,
+            trimmed_lower,
+            trimmed_char_count,
+            pattern,
+            max_raw,
+        }
+    }
+
+    /// Returns `true` when the trimmed query has no searchable content.
+    pub fn is_empty(&self) -> bool {
+        self.trimmed.is_empty() || self.pattern.atoms.is_empty()
+    }
+
+    /// Returns the trimmed query string.
+    pub fn trimmed(&self) -> &str {
+        &self.trimmed
+    }
+
+    /// Scores `target` and returns `(score, match_indices)` for UI highlight rendering.
+    pub fn score_text(&self, target: &str) -> Option<(u32, Vec<usize>)> {
+        if self.trimmed.is_empty() {
+            return Some((0, Vec::new()));
+        }
+        if target.is_empty() {
+            return None;
+        }
+        if self.pattern.atoms.is_empty() {
+            return Some((0, Vec::new()));
+        }
+
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let FuzzyScratch {
+                matcher,
+                char_buf,
+                indices_buf,
+                ..
+            } = &mut *scratch;
+
+            indices_buf.clear();
+            let haystack = Utf32Str::new(target, char_buf);
+            if haystack.len() > u32::MAX as usize {
+                return None;
+            }
+
+            let raw_score = self.pattern.indices(haystack, matcher, indices_buf)?;
+            indices_buf.sort_unstable();
+            indices_buf.dedup();
+
+            let normalized = normalize_score_u32(
+                raw_score,
+                self,
+                haystack.len(),
+                indices_buf,
+                target,
+            );
+            let match_indices: Vec<usize> = indices_buf.iter().map(|&idx| idx as usize).collect();
+            Some((normalized, match_indices))
+        })
+    }
+
+    /// Scores `target` without allocating a `Vec<usize>` for highlight indices.
+    pub fn score_text_only(&self, target: &str) -> Option<u32> {
+        if self.trimmed.is_empty() {
+            return Some(0);
+        }
+        if target.is_empty() {
+            return None;
+        }
+        if self.pattern.atoms.is_empty() {
+            return Some(0);
+        }
+
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let FuzzyScratch {
+                matcher,
+                char_buf,
+                indices_buf,
+                ..
+            } = &mut *scratch;
+
+            indices_buf.clear();
+            let haystack = Utf32Str::new(target, char_buf);
+            if haystack.len() > u32::MAX as usize {
+                return None;
+            }
+
+            let raw_score = self.pattern.indices(haystack, matcher, indices_buf)?;
+            indices_buf.sort_unstable();
+            indices_buf.dedup();
+
+            Some(normalize_score_u32(
+                raw_score,
+                self,
+                haystack.len(),
+                indices_buf,
+                target,
+            ))
+        })
+    }
+
+    /// Scores `target` with [`Self::score_text`], falling back to bounded typo matching.
+    pub fn score_text_tolerant(&self, target: &str) -> Option<(u32, Vec<usize>)> {
+        if let Some(hit) = self.score_text(target) {
+            return Some(hit);
+        }
+        if self.trimmed.is_empty() || target.is_empty() {
+            return None;
+        }
+        typo_fallback_score(&self.trimmed, target).map(|score| (score, Vec::new()))
+    }
+
+    /// Scores `target` with bounded typo tolerance without allocating highlight indices.
+    pub fn score_text_tolerant_only(&self, target: &str) -> Option<u32> {
+        if let Some(score) = self.score_text_only(target) {
+            return Some(score);
+        }
+        if self.trimmed.is_empty() || target.is_empty() {
+            return None;
+        }
+        typo_fallback_score(&self.trimmed, target)
+    }
 }
 
 /// Scores `target` against `query` using Unicode/CJK-aware fuzzy matching.
@@ -48,8 +214,8 @@ thread_local! {
 /// - `match_indices` contains sorted, deduplicated 0-based character indices in `target`
 ///   suitable for UI highlight rendering.
 ///
-/// Reuses thread-local matcher scratch memory so repeated invocations (such as ranking
-/// clipboard items in `src-tauri`) avoid per-call slab allocations.
+/// For repeated scoring against the same query, prefer [`CompiledQuery`] to avoid
+/// rebuilding the `nucleo` pattern on every candidate.
 pub fn fuzzy_score_text(query: &str, target: &str) -> Option<(u32, Vec<usize>)> {
     let trimmed_query = query.trim();
     if trimmed_query.is_empty() {
@@ -58,46 +224,7 @@ pub fn fuzzy_score_text(query: &str, target: &str) -> Option<(u32, Vec<usize>)> 
     if target.is_empty() {
         return None;
     }
-
-    let pattern = Pattern::new(
-        trimmed_query,
-        CaseMatching::Ignore,
-        Normalization::Smart,
-        AtomKind::Fuzzy,
-    );
-    if pattern.atoms.is_empty() {
-        return Some((0, Vec::new()));
-    }
-
-    SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let FuzzyScratch {
-            matcher,
-            char_buf,
-            indices_buf,
-        } = &mut *scratch;
-
-        indices_buf.clear();
-        let haystack = Utf32Str::new(target, char_buf);
-        if haystack.len() > u32::MAX as usize {
-            return None;
-        }
-
-        let raw_score = pattern.indices(haystack, matcher, indices_buf)?;
-        indices_buf.sort_unstable();
-        indices_buf.dedup();
-
-        let match_indices: Vec<usize> = indices_buf.iter().map(|&idx| idx as usize).collect();
-        let normalized = normalize_score(
-            raw_score,
-            &pattern,
-            haystack.len(),
-            &match_indices,
-            trimmed_query,
-            target,
-        );
-        Some((normalized, match_indices))
-    })
+    CompiledQuery::new(trimmed_query).score_text(target)
 }
 
 /// Scores `target` against `query` with [`fuzzy_score_text`], falling back to bounded
@@ -110,38 +237,29 @@ pub fn fuzzy_score_text(query: &str, target: &str) -> Option<(u32, Vec<usize>)> 
 /// - Strictly capped at [`MAX_TYPO_SCORE`] (`<= 620`) and returns empty highlight indices so
 ///   real subsequence/prefix hits always win and UI highlights never misalign.
 pub fn fuzzy_score_text_tolerant(query: &str, target: &str) -> Option<(u32, Vec<usize>)> {
-    if let Some(hit) = fuzzy_score_text(query, target) {
-        return Some(hit);
-    }
     let trimmed_query = query.trim();
-    if trimmed_query.is_empty() || target.is_empty() {
+    if trimmed_query.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    if target.is_empty() {
         return None;
     }
-    typo_fallback_score(trimmed_query, target).map(|score| (score, Vec::new()))
+    CompiledQuery::new(trimmed_query).score_text_tolerant(target)
 }
 
-fn normalize_score(
+fn normalize_score_u32(
     raw_score: u32,
-    pattern: &Pattern,
+    compiled: &CompiledQuery,
     haystack_len: usize,
-    match_indices: &[usize],
-    trimmed_query: &str,
+    match_indices: &[u32],
     target: &str,
 ) -> u32 {
-    // In nucleo-matcher, a perfect consecutive match starting at index 0 with prefer_prefix
-    // scores approximately 18 + 26 * atom_chars per atom.
-    let max_raw: u32 = pattern
-        .atoms
-        .iter()
-        .map(|atom| 18u32.saturating_add(26u32.saturating_mul(atom.needle_text().len() as u32)))
-        .sum::<u32>()
-        .max(1);
+    let mut base = ((f64::from(raw_score) / f64::from(compiled.max_raw)).clamp(0.0, 1.0) * 900.0)
+        .round() as u32;
 
-    let mut base =
-        ((f64::from(raw_score) / f64::from(max_raw)).clamp(0.0, 1.0) * 900.0).round() as u32;
-
-    if target.trim().eq_ignore_ascii_case(trimmed_query)
-        || target.trim().to_lowercase() == trimmed_query.to_lowercase()
+    let target_trimmed = target.trim();
+    if target_trimmed.eq_ignore_ascii_case(&compiled.trimmed)
+        || (!target_trimmed.is_ascii() && target_trimmed.to_lowercase() == compiled.trimmed_lower)
     {
         return base.saturating_add(100).clamp(1, MAX_FUZZY_SCORE);
     }
@@ -149,11 +267,11 @@ fn normalize_score(
     // Nucleo awards CamelCase boundaries only half the bonus of space/delimiter boundaries
     // (`BONUS_CAMEL123 = 5` vs `bonus_boundary_white = 10`), which unfairly buries compound
     // app titles such as `UsageDesk` or `LocalSend` behind spaced titles and file paths.
-    if pattern.atoms.len() == 1
-        && is_contiguous_match(match_indices, trimmed_query.chars().count())
-        && let Some(&start) = match_indices.first()
-        && start > 0
-        && let Some((prev, curr)) = char_pair_at(target, start)
+    if compiled.pattern.atoms.len() == 1
+        && is_contiguous_match_u32(match_indices, compiled.trimmed_char_count)
+        && let Some(&start_u32) = match_indices.first()
+        && start_u32 > 0
+        && let Some((prev, curr)) = char_pair_at(target, start_u32 as usize)
     {
         if is_camel_or_script_boundary(prev, curr) {
             base = base.max(CAMEL_BOUNDARY_BASE_FLOOR);
@@ -176,7 +294,7 @@ fn normalize_score(
         .clamp(1, MAX_FUZZY_SCORE - 5)
 }
 
-fn is_contiguous_match(indices: &[usize], expected_len: usize) -> bool {
+fn is_contiguous_match_u32(indices: &[u32], expected_len: usize) -> bool {
     if indices.is_empty() || indices.len() != expected_len {
         return false;
     }
@@ -434,40 +552,54 @@ fn osa_distance_bounded(a: &[char], b: &[char], max_dist: usize) -> Option<usize
         return (m <= max_dist).then_some(m);
     }
 
-    let mut prev2 = vec![0usize; n + 1];
-    let mut prev1: Vec<usize> = (0..=n).collect();
-    let mut curr = vec![0usize; n + 1];
+    SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let FuzzyScratch {
+            osa_prev2,
+            osa_prev1,
+            osa_curr,
+            ..
+        } = &mut *scratch;
 
-    for i in 1..=m {
-        curr[0] = i;
-        let mut row_min = curr[0];
-        for j in 1..=n {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut val = (prev1[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev1[j - 1] + cost);
-            if i > 1
-                && j > 1
-                && a[i - 1] == b[j - 2]
-                && a[i - 2] == b[j - 1]
-                && a[i - 1] != a[i - 2]
-            {
-                val = val.min(prev2[j - 2] + 1);
-            }
-            curr[j] = val;
-            if val < row_min {
-                row_min = val;
-            }
-        }
-        // Keep +1 slack so an upcoming transposition referencing `prev2` is never pruned early.
-        if row_min > max_dist + 1 {
-            return None;
-        }
-        std::mem::swap(&mut prev2, &mut prev1);
-        std::mem::swap(&mut prev1, &mut curr);
-    }
+        let width = n + 1;
+        osa_prev2.clear();
+        osa_prev2.resize(width, 0);
+        osa_prev1.clear();
+        osa_prev1.extend(0..=n);
+        osa_curr.clear();
+        osa_curr.resize(width, 0);
 
-    (prev1[n] <= max_dist).then_some(prev1[n])
+        for i in 1..=m {
+            osa_curr[0] = i;
+            let mut row_min = osa_curr[0];
+            for j in 1..=n {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                let mut val = (osa_prev1[j] + 1)
+                    .min(osa_curr[j - 1] + 1)
+                    .min(osa_prev1[j - 1] + cost);
+                if i > 1
+                    && j > 1
+                    && a[i - 1] == b[j - 2]
+                    && a[i - 2] == b[j - 1]
+                    && a[i - 1] != a[i - 2]
+                {
+                    val = val.min(osa_prev2[j - 2] + 1);
+                }
+                osa_curr[j] = val;
+                if val < row_min {
+                    row_min = val;
+                }
+            }
+            // Keep +1 slack so an upcoming transposition referencing `osa_prev2` is never pruned early.
+            if row_min > max_dist + 1 {
+                return None;
+            }
+            std::mem::swap(osa_prev2, osa_prev1);
+            std::mem::swap(osa_prev1, osa_curr);
+        }
+
+        (osa_prev1[n] <= max_dist).then_some(osa_prev1[n])
+    })
 }
 
 #[cfg(test)]

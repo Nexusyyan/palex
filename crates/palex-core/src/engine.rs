@@ -15,7 +15,7 @@ use crate::app_provider::{
 use crate::calculator::evaluate_expression;
 use crate::command_provider::{BuiltinCommand, builtin_commands};
 use crate::frecency::{FrecencyStore, HomeSignalScales, OsAppUsage, current_epoch_ms};
-use crate::fuzzy::{fuzzy_score_text, fuzzy_score_text_tolerant};
+use crate::fuzzy::CompiledQuery;
 use crate::icon_cache::IconCache;
 use crate::pinyin_index::build_pinyin_aliases;
 use crate::{CoreError, ResultCategory};
@@ -288,18 +288,20 @@ impl LauncherEngine {
 
         let trimmed = query.trim();
         let is_empty_query = trimmed.is_empty();
+        let compiled_query = (!is_empty_query).then(|| CompiledQuery::new(trimmed));
         let home_scales = if is_empty_query {
             self.compute_home_signal_scales(now_ms)
         } else {
             HomeSignalScales::default()
         };
-        let mut ranked: Vec<(ScoredPaletteEntry, i64)> = Vec::new();
+        let mut ranked: Vec<(ScoredPaletteEntry, i64, String)> = Vec::new();
 
         // 1. Inline calculator (only in All mode for non-empty math expressions).
         if !is_empty_query
             && filter == SearchFilter::All
             && let Some(calc) = evaluate_expression(trimmed)
         {
+            let title_lower = calc.formatted.to_lowercase();
             ranked.push((
                 ScoredPaletteEntry {
                     id: "calc:result".to_string(),
@@ -314,6 +316,7 @@ impl LauncherEngine {
                     calculator_value: Some(calc.formatted),
                 },
                 0,
+                title_lower,
             ));
         }
 
@@ -338,6 +341,7 @@ impl LauncherEngine {
                                 .effective_last_used_ms(&app.id, indexed.os_usage),
                         )
                     };
+                    let title_lower = app.name.to_lowercase();
                     ranked.push((
                         ScoredPaletteEntry {
                             id: app.id.clone(),
@@ -352,11 +356,14 @@ impl LauncherEngine {
                             calculator_value: None,
                         },
                         last_used,
+                        title_lower,
                     ));
-                } else if let Some((fuzzy_score, match_indices)) =
-                    score_app_candidate(trimmed, indexed, &subtitle)
+                } else if let Some(ref compiled) = compiled_query
+                    && let Some((fuzzy_score, match_indices)) =
+                        score_app_candidate(compiled, indexed, &subtitle)
                 {
                     let boost = self.frecency.score_boost_at(&app.id, now_ms);
+                    let title_lower = app.name.to_lowercase();
                     ranked.push((
                         ScoredPaletteEntry {
                             id: app.id.clone(),
@@ -371,6 +378,7 @@ impl LauncherEngine {
                             calculator_value: None,
                         },
                         0,
+                        title_lower,
                     ));
                 }
             }
@@ -386,6 +394,7 @@ impl LauncherEngine {
                         self.frecency
                             .home_rank_score_at(&cmd.id, None, home_scales, now_ms);
                     let last_used = self.frecency.effective_last_used_ms(&cmd.id, None);
+                    let title_lower = cmd.title.to_lowercase();
                     ranked.push((
                         ScoredPaletteEntry {
                             id: cmd.id.clone(),
@@ -400,11 +409,14 @@ impl LauncherEngine {
                             calculator_value: None,
                         },
                         last_used,
+                        title_lower,
                     ));
-                } else if let Some((fuzzy_score, match_indices)) =
-                    score_command_candidate(trimmed, indexed_cmd)
+                } else if let Some(ref compiled) = compiled_query
+                    && let Some((fuzzy_score, match_indices)) =
+                        score_command_candidate(compiled, indexed_cmd)
                 {
                     let boost = self.frecency.score_boost_at(&cmd.id, now_ms);
+                    let title_lower = cmd.title.to_lowercase();
                     ranked.push((
                         ScoredPaletteEntry {
                             id: cmd.id.clone(),
@@ -419,12 +431,13 @@ impl LauncherEngine {
                             calculator_value: None,
                         },
                         0,
+                        title_lower,
                     ));
                 }
             }
         }
 
-        ranked.sort_by(|(a, a_ts), (b, b_ts)| {
+        ranked.sort_by(|(a, a_ts, a_lower), (b, b_ts, b_lower)| {
             b.score
                 .cmp(&a.score)
                 .then_with(|| {
@@ -438,12 +451,12 @@ impl LauncherEngine {
                         std::cmp::Ordering::Equal
                     }
                 })
-                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                .then_with(|| a_lower.cmp(b_lower))
                 .then_with(|| a.id.cmp(&b.id))
         });
 
         ranked.truncate(limit);
-        ranked.into_iter().map(|(entry, _)| entry).collect()
+        ranked.into_iter().map(|(entry, _, _)| entry).collect()
     }
 
     fn compute_home_signal_scales(&self, now_ms: i64) -> HomeSignalScales {
@@ -641,27 +654,28 @@ fn empty_query_category_rank(category: ResultCategory) -> u8 {
 }
 
 fn score_app_candidate(
-    query: &str,
+    compiled: &CompiledQuery,
     indexed: &IndexedApp,
     subtitle: &str,
 ) -> Option<(u32, Vec<usize>)> {
     let app = &indexed.entry;
+    let query = compiled.trimmed();
 
     // Tier 1 (100%): Direct title match.
-    let title_match = fuzzy_score_text(query, &app.name);
+    let title_match = compiled.score_text(&app.name);
 
     // Tier 2 (95%): Human-facing aliases (localized Chinese names, bundle stem, non-generic tail,
     // Windows Start Menu folder keywords).
     let mut best_secondary: u32 = 0;
     for kw in &app.keywords {
-        if let Some((kw_score, _)) = fuzzy_score_text(query, kw) {
+        if let Some(kw_score) = compiled.score_text_only(kw) {
             best_secondary = best_secondary.max((kw_score * 95) / 100);
         }
     }
 
     // Tier 3 (90%): Precomputed Pinyin full & initials aliases.
     for py in &indexed.pinyin_aliases {
-        if let Some((py_score, _)) = fuzzy_score_text(query, py) {
+        if let Some(py_score) = compiled.score_text_only(py) {
             best_secondary = best_secondary.max((py_score * 90) / 100);
         }
     }
@@ -669,23 +683,23 @@ fn score_app_candidate(
     // Tier 4 (60%): Low-priority metadata fallback (non-generic bundle tokens, non-generic parent
     // folder, explicit dotted bundle IDs, or explicit path queries containing `/` or `\`).
     for token in &indexed.bundle_tokens {
-        if let Some((tok_score, _)) = fuzzy_score_text(query, token) {
+        if let Some(tok_score) = compiled.score_text_only(token) {
             best_secondary = best_secondary.max((tok_score * 60) / 100);
         }
     }
     if let Some(ref folder) = indexed.folder_keyword
-        && let Some((f_score, _)) = fuzzy_score_text(query, folder)
+        && let Some(f_score) = compiled.score_text_only(folder)
     {
         best_secondary = best_secondary.max((f_score * 60) / 100);
     }
     if query.contains('.')
         && let Some(ref bid) = app.bundle_id
-        && let Some((bid_score, _)) = fuzzy_score_text(query, bid)
+        && let Some(bid_score) = compiled.score_text_only(bid)
     {
         best_secondary = best_secondary.max((bid_score * 60) / 100);
     }
     if (query.contains('/') || query.contains('\\'))
-        && let Some((sub_score, _)) = fuzzy_score_text(query, subtitle)
+        && let Some(sub_score) = compiled.score_text_only(subtitle)
     {
         best_secondary = best_secondary.max((sub_score * 60) / 100);
     }
@@ -699,33 +713,36 @@ fn score_app_candidate(
 
     // Tier 5 (<= 620): Bounded typo-tolerance fallback only when no subsequence match hit.
     let mut best_typo: u32 = 0;
-    if let Some((typo_title, _)) = fuzzy_score_text_tolerant(query, &app.name) {
+    if let Some(typo_title) = compiled.score_text_tolerant_only(&app.name) {
         best_typo = best_typo.max(typo_title);
     }
     for kw in &app.keywords {
-        if let Some((typo_kw, _)) = fuzzy_score_text_tolerant(query, kw) {
+        if let Some(typo_kw) = compiled.score_text_tolerant_only(kw) {
             best_typo = best_typo.max((typo_kw * 95) / 100);
         }
     }
     (best_typo > 0).then_some((best_typo, Vec::new()))
 }
 
-fn score_command_candidate(query: &str, indexed: &IndexedCommand) -> Option<(u32, Vec<usize>)> {
+fn score_command_candidate(
+    compiled: &CompiledQuery,
+    indexed: &IndexedCommand,
+) -> Option<(u32, Vec<usize>)> {
     let cmd = &indexed.cmd;
-    let title_match = fuzzy_score_text(query, &cmd.title);
+    let title_match = compiled.score_text(&cmd.title);
 
     let mut best_secondary: u32 = 0;
     for kw in &cmd.keywords {
-        if let Some((kw_score, _)) = fuzzy_score_text(query, kw) {
+        if let Some(kw_score) = compiled.score_text_only(kw) {
             best_secondary = best_secondary.max((kw_score * 90) / 100);
         }
     }
     for py in &indexed.pinyin_aliases {
-        if let Some((py_score, _)) = fuzzy_score_text(query, py) {
+        if let Some(py_score) = compiled.score_text_only(py) {
             best_secondary = best_secondary.max((py_score * 85) / 100);
         }
     }
-    if let Some((sub_score, _)) = fuzzy_score_text(query, &cmd.subtitle) {
+    if let Some(sub_score) = compiled.score_text_only(&cmd.subtitle) {
         best_secondary = best_secondary.max((sub_score * 70) / 100);
     }
 
@@ -738,11 +755,11 @@ fn score_command_candidate(query: &str, indexed: &IndexedCommand) -> Option<(u32
 
     // Typo fallback on command title and keywords when no direct match exists.
     let mut best_typo: u32 = 0;
-    if let Some((typo_title, _)) = fuzzy_score_text_tolerant(query, &cmd.title) {
+    if let Some(typo_title) = compiled.score_text_tolerant_only(&cmd.title) {
         best_typo = best_typo.max(typo_title);
     }
     for kw in &cmd.keywords {
-        if let Some((typo_kw, _)) = fuzzy_score_text_tolerant(query, kw) {
+        if let Some(typo_kw) = compiled.score_text_tolerant_only(kw) {
             best_typo = best_typo.max((typo_kw * 90) / 100);
         }
     }

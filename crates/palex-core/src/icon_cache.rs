@@ -5,14 +5,17 @@
 //! downscaled to `<= 64px` per edge, written atomically as PNG files on disk,
 //! and dropped immediately.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use icns::{IconFamily, IconType, PixelFormat};
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, RgbaImage};
+use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use sha2::{Digest, Sha256};
 
 use crate::{AppEntry, CoreError};
@@ -59,17 +62,78 @@ pub struct IconCacheStats {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct IndexedIconMeta {
+    size: u64,
+    modified: SystemTime,
+    seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct IconCacheIndex {
+    entries: HashMap<PathBuf, IndexedIconMeta>,
+    total_bytes: u64,
+    next_seq: u64,
+}
+
+impl IconCacheIndex {
+    fn from_entries(disk_entries: Vec<CachedFileEntry>) -> Self {
+        let mut index = Self::default();
+        for entry in disk_entries {
+            index.insert_or_update(entry.path, entry.size, entry.modified);
+        }
+        index
+    }
+
+    fn insert_or_update(&mut self, path: PathBuf, size: u64, modified: SystemTime) {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        if let Some(prev) = self.entries.insert(
+            path,
+            IndexedIconMeta {
+                size,
+                modified,
+                seq,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.size);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(size);
+    }
+
+    fn touch(&mut self, path: &Path, modified: SystemTime) {
+        if let Some(meta) = self.entries.get_mut(path) {
+            self.next_seq = self.next_seq.wrapping_add(1);
+            meta.modified = modified;
+            meta.seq = self.next_seq;
+        }
+    }
+
+    fn remove(&mut self, path: &Path) {
+        if let Some(prev) = self.entries.remove(path) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.size);
+        }
+    }
+}
+
 /// Content/mtime-keyed disk cache storing bounded 64x64 PNG icons.
+///
+/// Maintains an in-memory size/mtime index so writes and evictions avoid O(N)
+/// `read_dir` + `stat()` directory scans on every insert.
 #[derive(Debug, Clone)]
 pub struct IconCache {
     config: IconCacheConfig,
+    index: Arc<Mutex<Option<IconCacheIndex>>>,
 }
 
 impl IconCache {
     /// Creates an [`IconCache`] and ensures its backing directory exists.
     pub fn new(config: IconCacheConfig) -> Result<Self, CoreError> {
         fs::create_dir_all(&config.cache_dir)?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            index: Arc::new(Mutex::new(None)),
+        })
     }
 
     /// Returns the directory holding cached PNG icons.
@@ -97,7 +161,8 @@ impl IconCache {
         let cached_path = self.config.cache_dir.join(format!("{cache_key}.png"));
 
         if cached_path.is_file() {
-            touch_mtime(&cached_path);
+            let now = touch_mtime(&cached_path);
+            self.touch_in_index(&cached_path, now);
             return Ok(cached_path);
         }
 
@@ -137,7 +202,8 @@ impl IconCache {
             let cached_path = self.config.cache_dir.join(format!("{cache_key}.png"));
 
             if cached_path.is_file() {
-                touch_mtime(&cached_path);
+                let now = touch_mtime(&cached_path);
+                self.touch_in_index(&cached_path, now);
                 return Ok(Some(cached_path));
             }
 
@@ -174,7 +240,8 @@ impl IconCache {
         let cached_path = self.config.cache_dir.join(format!("{key}.png"));
 
         if cached_path.is_file() {
-            touch_mtime(&cached_path);
+            let now = touch_mtime(&cached_path);
+            self.touch_in_index(&cached_path, now);
             return Ok(cached_path);
         }
 
@@ -186,15 +253,22 @@ impl IconCache {
 
     /// Evicts oldest PNG files until both `max_entries` and `max_bytes` caps are satisfied.
     pub fn enforce_limits(&self) -> Result<usize, CoreError> {
-        self.enforce_limits_preserving(None)
+        let disk_entries = self.list_png_entries()?;
+        let mut guard = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let index = guard.insert(IconCacheIndex::from_entries(disk_entries));
+        Ok(self.evict_locked(index, None))
     }
 
     /// Reports current cached entry count and total disk bytes.
     pub fn stats(&self) -> Result<IconCacheStats, CoreError> {
         let entries = self.list_png_entries()?;
         let total_bytes = entries.iter().map(|e| e.size).sum();
+        let entry_count = entries.len();
+        if let Ok(mut guard) = self.index.lock() {
+            *guard = Some(IconCacheIndex::from_entries(entries));
+        }
         Ok(IconCacheStats {
-            entry_count: entries.len(),
+            entry_count,
             total_bytes,
         })
     }
@@ -208,7 +282,18 @@ impl IconCache {
                 removed += 1;
             }
         }
+        if let Ok(mut guard) = self.index.lock() {
+            *guard = Some(IconCacheIndex::default());
+        }
         Ok(removed)
+    }
+
+    fn touch_in_index(&self, path: &Path, modified: SystemTime) {
+        if let Ok(mut guard) = self.index.lock()
+            && let Some(index) = guard.as_mut()
+        {
+            index.touch(path, modified);
+        }
     }
 
     fn write_bounded_png(
@@ -217,9 +302,22 @@ impl IconCache {
         rgba: RgbaImage,
         edge_px: u32,
     ) -> Result<(), CoreError> {
-        fs::create_dir_all(&self.config.cache_dir)?;
-
         let bounded = resize_to_bound(rgba, edge_px);
+        let mut png_bytes = Vec::with_capacity(4096);
+        let encoder = PngEncoder::new_with_quality(
+            Cursor::new(&mut png_bytes),
+            CompressionType::Fast,
+            PngFilterType::Sub,
+        );
+        encoder
+            .write_image(
+                bounded.as_raw(),
+                bounded.width(),
+                bounded.height(),
+                ExtendedColorType::Rgba8,
+            )
+            .map_err(|err| CoreError::Icon(format!("failed to encode PNG icon: {err}")))?;
+
         let tmp_name = format!(
             ".{}.{}.tmp",
             target_path
@@ -230,55 +328,92 @@ impl IconCache {
         );
         let tmp_path = self.config.cache_dir.join(tmp_name);
 
-        let write_result = DynamicImage::ImageRgba8(bounded)
-            .save_with_format(&tmp_path, ImageFormat::Png)
-            .map_err(|err| CoreError::Icon(format!("failed to encode PNG icon: {err}")));
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
+        if let Err(err) = fs::write(&tmp_path, &png_bytes) {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                fs::create_dir_all(&self.config.cache_dir)?;
+                fs::write(&tmp_path, &png_bytes)?;
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
         }
 
-        fs::rename(&tmp_path, target_path)?;
-        let _ = self.enforce_limits_preserving(Some(target_path));
+        if let Err(err) = fs::rename(&tmp_path, target_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+
+        let written_size = png_bytes.len() as u64;
+        let now = SystemTime::now();
+        let mut guard = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let index = match guard.as_mut() {
+            Some(existing) => existing,
+            None => {
+                let disk_entries = self.list_png_entries().unwrap_or_default();
+                guard.insert(IconCacheIndex::from_entries(disk_entries))
+            }
+        };
+        index.insert_or_update(target_path.to_path_buf(), written_size, now);
+        if index.entries.len() > self.config.max_entries
+            || index.total_bytes > self.config.max_bytes
+        {
+            let _ = self.evict_locked(index, Some(target_path));
+        }
         Ok(())
     }
 
-    fn enforce_limits_preserving(&self, keep: Option<&Path>) -> Result<usize, CoreError> {
-        let mut entries = self.list_png_entries()?;
-        let mut total_bytes: u64 = entries.iter().map(|e| e.size).sum();
-        let mut count = entries.len();
-
-        if count <= self.config.max_entries && total_bytes <= self.config.max_bytes {
-            return Ok(0);
+    fn evict_locked(&self, index: &mut IconCacheIndex, keep: Option<&Path>) -> usize {
+        if index.entries.len() <= self.config.max_entries
+            && index.total_bytes <= self.config.max_bytes
+        {
+            return 0;
         }
 
-        // Oldest modified files first (LRU order because hits touch mtime).
-        entries.sort_by(|a, b| a.modified.cmp(&b.modified).then_with(|| a.path.cmp(&b.path)));
+        let mut victims: Vec<(PathBuf, IndexedIconMeta)> = index
+            .entries
+            .iter()
+            .map(|(path, meta)| (path.clone(), *meta))
+            .collect();
+        // Oldest modified files first (with monotonic sequence tie-breaker).
+        victims.sort_by(|(pa, ma), (pb, mb)| {
+            ma.modified
+                .cmp(&mb.modified)
+                .then_with(|| ma.seq.cmp(&mb.seq))
+                .then_with(|| pa.cmp(pb))
+        });
 
         let mut evicted = 0;
-        for entry in &entries {
-            if count <= self.config.max_entries && total_bytes <= self.config.max_bytes {
+        for (path, _meta) in &victims {
+            if index.entries.len() <= self.config.max_entries
+                && index.total_bytes <= self.config.max_bytes
+            {
                 break;
             }
-            if keep.is_some_and(|k| k == entry.path.as_path()) {
+            if keep.is_some_and(|k| k == path.as_path()) {
                 continue;
             }
-            if fs::remove_file(&entry.path).is_ok() {
-                count = count.saturating_sub(1);
-                total_bytes = total_bytes.saturating_sub(entry.size);
+            let removed_on_disk = match fs::remove_file(path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+            if removed_on_disk {
+                index.remove(path);
                 evicted += 1;
             }
         }
 
         // If the only remaining file itself exceeds max_entries == 0 or max_bytes, remove it too.
-        if (count > self.config.max_entries || total_bytes > self.config.max_bytes)
+        if (index.entries.len() > self.config.max_entries
+            || index.total_bytes > self.config.max_bytes)
             && let Some(keep_path) = keep
             && fs::remove_file(keep_path).is_ok()
         {
+            index.remove(keep_path);
             evicted += 1;
         }
 
-        Ok(evicted)
+        evicted
     }
 
     fn list_png_entries(&self) -> Result<Vec<CachedFileEntry>, CoreError> {
@@ -808,15 +943,18 @@ fn hex_prefix_24(digest: &[u8]) -> String {
     out
 }
 
-fn touch_mtime(path: &Path) {
+fn touch_mtime(path: &Path) -> SystemTime {
+    let now = SystemTime::now();
     if let Ok(file) = File::options().write(true).open(path) {
-        let _ = file.set_modified(SystemTime::now());
+        let _ = file.set_modified(now);
     }
+    now
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{DynamicImage, ImageFormat};
     use std::time::Duration;
 
     fn write_test_icns(path: &Path, size: u32, rgba_pixel: [u8; 4]) {

@@ -30,7 +30,9 @@ pub use error::CoreError;
 pub use frecency::{
     FrecencyEntry, FrecencyStore, HomeSignalScales, MAX_FRECENCY_BOOST, OsAppUsage,
 };
-pub use fuzzy::{MAX_FUZZY_SCORE, MAX_TYPO_SCORE, fuzzy_score_text, fuzzy_score_text_tolerant};
+pub use fuzzy::{
+    CompiledQuery, MAX_FUZZY_SCORE, MAX_TYPO_SCORE, fuzzy_score_text, fuzzy_score_text_tolerant,
+};
 pub use pinyin_index::build_pinyin_aliases;
 pub use icon_cache::{
     DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_CACHE_ENTRIES, IconCache, IconCacheConfig,
