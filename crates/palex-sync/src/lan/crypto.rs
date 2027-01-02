@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use chacha20poly1305::aead::{Aead, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -239,6 +239,77 @@ impl CipherState {
         self.next_counter = counter.checked_add(1);
         Ok(plaintext)
     }
+
+    /// Encrypts plaintext already stored in `buf[4..]` in place, appends the 16-byte Poly1305
+    /// tag, and writes the big-endian `u32` frame length into `buf[0..4]`.
+    ///
+    /// Wire-identical to `[u32 BE len][encrypt(plaintext)]` with zero extra buffer allocations.
+    pub fn encrypt_in_place_framed(&mut self, buf: &mut Vec<u8>) -> Result<(), LanError> {
+        if buf.len() <= 4 {
+            return Err(LanError::Protocol(
+                "cannot encrypt empty framed buffer".to_string(),
+            ));
+        }
+        let plaintext_len = buf.len() - 4;
+        if plaintext_len > MAX_LAN_PLAINTEXT_BYTES {
+            return Err(LanError::FrameTooLarge {
+                actual: plaintext_len.saturating_add(AEAD_TAG_BYTES),
+                limit: MAX_LAN_FRAME_BYTES,
+            });
+        }
+        let counter = self
+            .next_counter
+            .ok_or_else(|| LanError::Crypto("AEAD nonce counter exhausted".to_string()))?;
+        let nonce_bytes = counter_nonce(counter);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(nonce, b"", &mut buf[4..])
+            .map_err(|_| LanError::Crypto("ChaCha20-Poly1305 encryption failed".to_string()))?;
+        buf.extend_from_slice(tag.as_slice());
+
+        let wire_len = buf.len() - 4;
+        let len_u32 = u32::try_from(wire_len).map_err(|_| LanError::FrameTooLarge {
+            actual: wire_len,
+            limit: MAX_LAN_FRAME_BYTES,
+        })?;
+        buf[0..4].copy_from_slice(&len_u32.to_be_bytes());
+        self.next_counter = counter.checked_add(1);
+        Ok(())
+    }
+
+    /// Decrypts and authenticates `ciphertext || 16B tag` inside `buf` in place, truncating
+    /// the trailing tag on success.
+    pub fn decrypt_in_place(&mut self, buf: &mut Vec<u8>) -> Result<(), LanError> {
+        if buf.len() > MAX_LAN_FRAME_BYTES {
+            return Err(LanError::FrameTooLarge {
+                actual: buf.len(),
+                limit: MAX_LAN_FRAME_BYTES,
+            });
+        }
+        if buf.len() < AEAD_TAG_BYTES {
+            return Err(LanError::Crypto(
+                "ciphertext shorter than Poly1305 tag".to_string(),
+            ));
+        }
+        let counter = self
+            .next_counter
+            .ok_or_else(|| LanError::Crypto("AEAD nonce counter exhausted".to_string()))?;
+        let nonce_bytes = counter_nonce(counter);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ct_len = buf.len() - AEAD_TAG_BYTES;
+        let mut tag_bytes = [0u8; AEAD_TAG_BYTES];
+        tag_bytes.copy_from_slice(&buf[ct_len..]);
+        let tag = Tag::from_slice(&tag_bytes);
+        self.cipher
+            .decrypt_in_place_detached(nonce, b"", &mut buf[..ct_len], tag)
+            .map_err(|_| {
+                LanError::Crypto("ChaCha20-Poly1305 authentication failed".to_string())
+            })?;
+        buf.truncate(ct_len);
+        self.next_counter = counter.checked_add(1);
+        Ok(())
+    }
 }
 
 /// Builds the 96-bit ChaCha20-Poly1305 nonce `[0, 0, 0, 0] || counter.to_be_bytes()`.
@@ -366,6 +437,37 @@ mod tests {
 
         // Original frame 1 still decrypts cleanly because failed decrypt did not advance counter.
         assert_eq!(receiver.decrypt(&ct1).expect("dec 1"), b"same payload");
+    }
+
+    #[test]
+    fn aead_in_place_is_wire_identical_to_allocating_api() {
+        let key = [0x99u8; 32];
+        let mut enc_old = CipherState::new(&key);
+        let mut enc_inplace = CipherState::new(&key);
+        let mut dec_old = CipherState::new(&key);
+        let mut dec_inplace = CipherState::new(&key);
+
+        let payload = b"palex-wire-compat-payload-256k-chunk";
+
+        let ct_old = enc_old.encrypt(payload).expect("old enc");
+        let mut framed = Vec::with_capacity(4 + payload.len() + AEAD_TAG_BYTES);
+        framed.extend_from_slice(&[0u8; 4]);
+        framed.extend_from_slice(payload);
+        enc_inplace
+            .encrypt_in_place_framed(&mut framed)
+            .expect("inplace enc");
+
+        let wire_len = u32::from_be_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
+        assert_eq!(wire_len, ct_old.len());
+        assert_eq!(&framed[4..], ct_old.as_slice());
+
+        // Cross-decrypt both directions.
+        assert_eq!(dec_old.decrypt(&framed[4..]).expect("old dec"), payload);
+        let mut recv_buf = ct_old;
+        dec_inplace
+            .decrypt_in_place(&mut recv_buf)
+            .expect("inplace dec");
+        assert_eq!(recv_buf.as_slice(), payload);
     }
 
     #[test]

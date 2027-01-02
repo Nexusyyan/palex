@@ -1635,20 +1635,20 @@ impl FileTransferManager {
             .len();
 
         let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; BLOB_CHUNK_SIZE];
 
         if start_offset > 0 {
+            let mut resume_buf = vec![0u8; BLOB_CHUNK_SIZE];
             let mut hashed = 0u64;
             while hashed < start_offset {
-                let to_read = ((start_offset - hashed) as usize).min(buf.len());
+                let to_read = ((start_offset - hashed) as usize).min(resume_buf.len());
                 let n = file
-                    .read(&mut buf[..to_read])
+                    .read(&mut resume_buf[..to_read])
                     .await
                     .map_err(|err| SyncError::Io(format!("failed hashing resume prefix: {err}")))?;
                 if n == 0 {
                     break;
                 }
-                hasher.update(&buf[..n]);
+                hasher.update(&resume_buf[..n]);
                 hashed += n as u64;
             }
             file.seek(std::io::SeekFrom::Start(start_offset))
@@ -1678,14 +1678,16 @@ impl FileTransferManager {
                 if cancel_tok.is_cancelled() {
                     return Err(SyncError::Shutdown);
                 }
+                let to_read = ((total_size - offset) as usize).min(BLOB_CHUNK_SIZE);
+                let mut chunk_data = vec![0u8; to_read];
                 let n = file
-                    .read(&mut buf)
+                    .read(&mut chunk_data)
                     .await
                     .map_err(|err| SyncError::Io(format!("failed reading source chunk: {err}")))?;
                 if n == 0 {
                     break;
                 }
-                let chunk_data = buf[..n].to_vec();
+                chunk_data.truncate(n);
                 hasher.update(&chunk_data);
                 let next_offset = offset.saturating_add(n as u64);
                 let is_last = next_offset >= total_size;

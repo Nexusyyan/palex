@@ -32,10 +32,16 @@ pub struct PeerIdentity {
 }
 
 /// Encrypted, mutually authenticated full-duplex TCP stream for LAN P2P frames.
+///
+/// Reuses single contiguous send/receive buffers with in-place ChaCha20-Poly1305 AEAD
+/// so 256 KiB chunk transfers avoid repeated allocations and TCP header/body splits
+/// while remaining 100% wire-compatible with paired peers.
 pub struct EncryptedStream {
     stream: TcpStream,
     send_cipher: CipherState,
     recv_cipher: CipherState,
+    send_buf: Vec<u8>,
+    recv_buf: Vec<u8>,
 }
 
 impl EncryptedStream {
@@ -44,18 +50,15 @@ impl EncryptedStream {
         self.stream.peer_addr().map_err(LanError::from)
     }
 
-    /// Encrypts and writes a single `LanFrame`.
+    /// Encrypts in place and writes a single `LanFrame` in one contiguous `write_all`.
     pub async fn send_frame(&mut self, frame: &LanFrame) -> Result<(), LanError> {
-        let plaintext = frame.encode()?;
-        let ciphertext = self.send_cipher.encrypt(&plaintext)?;
-        write_raw_frame(&mut self.stream, &ciphertext, MAX_LAN_FRAME_BYTES).await
+        encode_and_send_frame(&mut self.stream, &mut self.send_cipher, &mut self.send_buf, frame)
+            .await
     }
 
-    /// Reads, authenticates, decrypts, and decodes a single `LanFrame`.
+    /// Reads, authenticates, decrypts in place, and decodes a single `LanFrame`.
     pub async fn recv_frame(&mut self) -> Result<LanFrame, LanError> {
-        let ciphertext = read_raw_frame(&mut self.stream, MAX_LAN_FRAME_BYTES).await?;
-        let plaintext = self.recv_cipher.decrypt(&ciphertext)?;
-        LanFrame::decode(&plaintext)
+        recv_and_decode_frame(&mut self.stream, &mut self.recv_cipher, &mut self.recv_buf).await
     }
 
     /// Splits this stream into independent cancel-safe reader and writer halves.
@@ -65,10 +68,12 @@ impl EncryptedStream {
             EncryptedReader {
                 reader: read_half,
                 recv_cipher: self.recv_cipher,
+                recv_buf: self.recv_buf,
             },
             EncryptedWriter {
                 writer: write_half,
                 send_cipher: self.send_cipher,
+                send_buf: self.send_buf,
             },
         )
     }
@@ -78,14 +83,13 @@ impl EncryptedStream {
 pub struct EncryptedReader {
     reader: OwnedReadHalf,
     recv_cipher: CipherState,
+    recv_buf: Vec<u8>,
 }
 
 impl EncryptedReader {
-    /// Reads, authenticates, decrypts, and decodes the next `LanFrame`.
+    /// Reads, authenticates, decrypts in place, and decodes the next `LanFrame`.
     pub async fn recv_frame(&mut self) -> Result<LanFrame, LanError> {
-        let ciphertext = read_raw_frame(&mut self.reader, MAX_LAN_FRAME_BYTES).await?;
-        let plaintext = self.recv_cipher.decrypt(&ciphertext)?;
-        LanFrame::decode(&plaintext)
+        recv_and_decode_frame(&mut self.reader, &mut self.recv_cipher, &mut self.recv_buf).await
     }
 }
 
@@ -93,20 +97,50 @@ impl EncryptedReader {
 pub struct EncryptedWriter {
     writer: OwnedWriteHalf,
     send_cipher: CipherState,
+    send_buf: Vec<u8>,
 }
 
 impl EncryptedWriter {
-    /// Encrypts and writes a single `LanFrame`.
+    /// Encrypts in place and writes a single `LanFrame` in one contiguous `write_all`.
     pub async fn send_frame(&mut self, frame: &LanFrame) -> Result<(), LanError> {
-        let plaintext = frame.encode()?;
-        let ciphertext = self.send_cipher.encrypt(&plaintext)?;
-        write_raw_frame(&mut self.writer, &ciphertext, MAX_LAN_FRAME_BYTES).await
+        encode_and_send_frame(&mut self.writer, &mut self.send_cipher, &mut self.send_buf, frame)
+            .await
     }
 
     /// Gracefully shuts down the underlying TCP write half.
     pub async fn shutdown(&mut self) {
         let _ = self.writer.shutdown().await;
     }
+}
+
+async fn encode_and_send_frame<W>(
+    writer: &mut W,
+    cipher: &mut CipherState,
+    send_buf: &mut Vec<u8>,
+    frame: &LanFrame,
+) -> Result<(), LanError>
+where
+    W: AsyncWrite + Unpin,
+{
+    send_buf.clear();
+    send_buf.extend_from_slice(&[0u8; 4]);
+    frame.encode_into(send_buf)?;
+    cipher.encrypt_in_place_framed(send_buf)?;
+    writer.write_all(send_buf).await?;
+    Ok(())
+}
+
+async fn recv_and_decode_frame<R>(
+    reader: &mut R,
+    cipher: &mut CipherState,
+    recv_buf: &mut Vec<u8>,
+) -> Result<LanFrame, LanError>
+where
+    R: AsyncRead + Unpin,
+{
+    read_raw_frame_into(reader, recv_buf, MAX_LAN_FRAME_BYTES).await?;
+    cipher.decrypt_in_place(recv_buf)?;
+    LanFrame::decode(recv_buf)
 }
 
 /// Executes the client side of the 2-roundtrip HKDF + HMAC mutual authentication handshake.
@@ -192,6 +226,8 @@ pub async fn handshake_client(
             stream,
             send_cipher: CipherState::new(&keys.key_c2s),
             recv_cipher: CipherState::new(&keys.key_s2c),
+            send_buf: Vec::new(),
+            recv_buf: Vec::new(),
         };
         Ok((identity, encrypted))
     })
@@ -308,6 +344,8 @@ pub async fn handshake_server(
             stream,
             send_cipher: CipherState::new(&keys.key_s2c),
             recv_cipher: CipherState::new(&keys.key_c2s),
+            send_buf: Vec::new(),
+            recv_buf: Vec::new(),
         };
         Ok((identity, encrypted))
     })
@@ -339,8 +377,13 @@ where
         .map_err(|err| LanError::Protocol(format!("invalid handshake JSON: {err}")))
 }
 
-/// Reads a `[u32 BE len][payload]` frame, strictly enforcing `max_bytes` BEFORE allocating.
-pub(crate) async fn read_raw_frame<R>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, LanError>
+/// Reads a `[u32 BE len][payload]` frame into a reusable `buf`, strictly enforcing
+/// `max_bytes` BEFORE growing `buf`.
+pub(crate) async fn read_raw_frame_into<R>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<(), LanError>
 where
     R: AsyncRead + Unpin,
 {
@@ -356,8 +399,18 @@ where
             limit: max_bytes,
         });
     }
-    let mut payload = vec![0u8; frame_len];
-    reader.read_exact(&mut payload).await?;
+    buf.resize(frame_len, 0);
+    reader.read_exact(buf).await?;
+    Ok(())
+}
+
+/// Reads a `[u32 BE len][payload]` frame, strictly enforcing `max_bytes` BEFORE allocating.
+pub(crate) async fn read_raw_frame<R>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, LanError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut payload = Vec::new();
+    read_raw_frame_into(reader, &mut payload, max_bytes).await?;
     Ok(payload)
 }
 

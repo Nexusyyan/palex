@@ -195,19 +195,28 @@ impl LanFrame {
     }
     /// Encodes this frame into a compact binary `[1-byte tag][payload]` buffer ready for AEAD encryption.
     pub fn encode(&self) -> Result<Vec<u8>, LanError> {
-        let out = match self {
+        let mut out = Vec::new();
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Appends the wire `[1-byte tag][payload]` representation of this frame directly into `buf`
+    /// without clearing existing prefix bytes (allowing callers to reserve length-prefix space
+    /// and encrypt in place in a single reusable buffer).
+    pub fn encode_into(&self, buf: &mut Vec<u8>) -> Result<(), LanError> {
+        let start_len = buf.len();
+        let res: Result<(), LanError> = match self {
             LanFrame::PushItem { item } => {
                 if item.id.trim().is_empty() {
-                    return Err(LanError::Protocol("PushItem id must not be empty".to_string()));
+                    return Err(LanError::Protocol(
+                        "PushItem id must not be empty".to_string(),
+                    ));
                 }
                 item.validate()
                     .map_err(|err| LanError::Protocol(err.to_string()))?;
-                let json = serde_json::to_vec(item)
-                    .map_err(|err| LanError::Protocol(format!("failed to encode PushItem: {err}")))?;
-                let mut buf = Vec::with_capacity(1 + json.len());
                 buf.push(TAG_PUSH_ITEM);
-                buf.extend_from_slice(&json);
-                buf
+                serde_json::to_writer(&mut *buf, item)
+                    .map_err(|err| LanError::Protocol(format!("failed to encode PushItem: {err}")))
             }
             LanFrame::DeleteItem { id } => {
                 if id.trim().is_empty() || id.len() > MAX_DELETE_ID_BYTES {
@@ -215,18 +224,18 @@ impl LanFrame {
                         "DeleteItem id is empty or exceeds maximum length".to_string(),
                     ));
                 }
-                let mut buf = Vec::with_capacity(1 + id.len());
+                buf.reserve(1 + id.len());
                 buf.push(TAG_DELETE_ITEM);
                 buf.extend_from_slice(id.as_bytes());
-                buf
+                Ok(())
             }
             LanFrame::BlobRequest { request_id, sha256 } => {
                 validate_digest(sha256)?;
-                let mut buf = Vec::with_capacity(1 + 8 + 64);
+                buf.reserve(1 + 8 + 64);
                 buf.push(TAG_BLOB_REQUEST);
                 buf.extend_from_slice(&request_id.to_be_bytes());
                 buf.extend_from_slice(sha256.as_bytes());
-                buf
+                Ok(())
             }
             LanFrame::BlobChunk {
                 request_id,
@@ -255,7 +264,7 @@ impl LanFrame {
                         "BlobChunk range exceeds declared total_size".to_string(),
                     ));
                 }
-                let mut buf = Vec::with_capacity(1 + 8 + 64 + 8 + 8 + 1 + data.len());
+                buf.reserve(1 + 8 + 64 + 8 + 8 + 1 + data.len());
                 buf.push(TAG_BLOB_CHUNK);
                 buf.extend_from_slice(&request_id.to_be_bytes());
                 buf.extend_from_slice(sha256.as_bytes());
@@ -263,27 +272,27 @@ impl LanFrame {
                 buf.extend_from_slice(&total_size.to_be_bytes());
                 buf.push(if *is_last { FLAG_IS_LAST } else { 0 });
                 buf.extend_from_slice(data);
-                buf
+                Ok(())
             }
             LanFrame::BlobNotFound { request_id, sha256 } => {
                 validate_digest(sha256)?;
-                let mut buf = Vec::with_capacity(1 + 8 + 64);
+                buf.reserve(1 + 8 + 64);
                 buf.push(TAG_BLOB_NOT_FOUND);
                 buf.extend_from_slice(&request_id.to_be_bytes());
                 buf.extend_from_slice(sha256.as_bytes());
-                buf
+                Ok(())
             }
             LanFrame::Ping { ts_ms } => {
-                let mut buf = Vec::with_capacity(1 + 8);
+                buf.reserve(1 + 8);
                 buf.push(TAG_PING);
                 buf.extend_from_slice(&ts_ms.to_be_bytes());
-                buf
+                Ok(())
             }
             LanFrame::Pong { ts_ms } => {
-                let mut buf = Vec::with_capacity(1 + 8);
+                buf.reserve(1 + 8);
                 buf.push(TAG_PONG);
                 buf.extend_from_slice(&ts_ms.to_be_bytes());
-                buf
+                Ok(())
             }
             LanFrame::FileOffer { offer } => {
                 validate_transfer_id(&offer.transfer_id)?;
@@ -292,13 +301,9 @@ impl LanFrame {
                         "FileOffer file count must be in 1..={MAX_FILE_TRANSFER_ITEMS}"
                     )));
                 }
-                let json = serde_json::to_vec(offer).map_err(|err| {
-                    LanError::Protocol(format!("failed to encode FileOffer: {err}"))
-                })?;
-                let mut buf = Vec::with_capacity(1 + json.len());
                 buf.push(TAG_FILE_OFFER);
-                buf.extend_from_slice(&json);
-                buf
+                serde_json::to_writer(&mut *buf, offer)
+                    .map_err(|err| LanError::Protocol(format!("failed to encode FileOffer: {err}")))
             }
             LanFrame::FileAccept {
                 transfer_id,
@@ -306,18 +311,22 @@ impl LanFrame {
                 offset,
             } => {
                 validate_transfer_id(transfer_id)?;
-                let mut buf = Vec::with_capacity(1 + 2 + transfer_id.len() + 4 + 8);
+                buf.reserve(1 + 2 + transfer_id.len() + 4 + 8);
                 buf.push(TAG_FILE_ACCEPT);
                 buf.extend_from_slice(&(transfer_id.len() as u16).to_be_bytes());
                 buf.extend_from_slice(transfer_id.as_bytes());
                 buf.extend_from_slice(&file_index.to_be_bytes());
                 buf.extend_from_slice(&offset.to_be_bytes());
-                buf
+                Ok(())
             }
             LanFrame::FileReject {
                 transfer_id,
                 reason,
-            } => encode_transfer_reason_frame(TAG_FILE_REJECT, transfer_id, reason)?,
+            } => {
+                let encoded = encode_transfer_reason_frame(TAG_FILE_REJECT, transfer_id, reason)?;
+                buf.extend_from_slice(&encoded);
+                Ok(())
+            }
             LanFrame::FileChunk {
                 transfer_id,
                 file_index,
@@ -344,8 +353,7 @@ impl LanFrame {
                         "FileChunk range exceeds declared total_size".to_string(),
                     ));
                 }
-                let mut buf =
-                    Vec::with_capacity(1 + 2 + transfer_id.len() + 4 + 8 + 8 + 1 + data.len());
+                buf.reserve(1 + 2 + transfer_id.len() + 4 + 8 + 8 + 1 + data.len());
                 buf.push(TAG_FILE_CHUNK);
                 buf.extend_from_slice(&(transfer_id.len() as u16).to_be_bytes());
                 buf.extend_from_slice(transfer_id.as_bytes());
@@ -354,7 +362,7 @@ impl LanFrame {
                 buf.extend_from_slice(&total_size.to_be_bytes());
                 buf.push(if *is_last { FLAG_IS_LAST } else { 0 });
                 buf.extend_from_slice(data);
-                buf
+                Ok(())
             }
             LanFrame::FileComplete {
                 transfer_id,
@@ -363,39 +371,50 @@ impl LanFrame {
             } => {
                 validate_transfer_id(transfer_id)?;
                 validate_digest(sha256)?;
-                let mut buf = Vec::with_capacity(1 + 2 + transfer_id.len() + 4 + 64);
+                buf.reserve(1 + 2 + transfer_id.len() + 4 + 64);
                 buf.push(TAG_FILE_COMPLETE);
                 buf.extend_from_slice(&(transfer_id.len() as u16).to_be_bytes());
                 buf.extend_from_slice(transfer_id.as_bytes());
                 buf.extend_from_slice(&file_index.to_be_bytes());
                 buf.extend_from_slice(sha256.as_bytes());
-                buf
+                Ok(())
             }
             LanFrame::FileCancel {
                 transfer_id,
                 reason,
-            } => encode_transfer_reason_frame(TAG_FILE_CANCEL, transfer_id, reason)?,
+            } => {
+                let encoded = encode_transfer_reason_frame(TAG_FILE_CANCEL, transfer_id, reason)?;
+                buf.extend_from_slice(&encoded);
+                Ok(())
+            }
             LanFrame::FilePullRequest {
                 transfer_id,
                 file_index,
             } => {
                 validate_transfer_id(transfer_id)?;
-                let mut buf = Vec::with_capacity(1 + 2 + transfer_id.len() + 4);
+                buf.reserve(1 + 2 + transfer_id.len() + 4);
                 buf.push(TAG_FILE_PULL_REQUEST);
                 buf.extend_from_slice(&(transfer_id.len() as u16).to_be_bytes());
                 buf.extend_from_slice(transfer_id.as_bytes());
                 buf.extend_from_slice(&file_index.to_be_bytes());
-                buf
+                Ok(())
             }
         };
 
-        if out.len() > MAX_LAN_PLAINTEXT_BYTES {
+        if let Err(err) = res {
+            buf.truncate(start_len);
+            return Err(err);
+        }
+
+        let written = buf.len() - start_len;
+        if written > MAX_LAN_PLAINTEXT_BYTES {
+            buf.truncate(start_len);
             return Err(LanError::FrameTooLarge {
-                actual: out.len(),
+                actual: written,
                 limit: MAX_LAN_PLAINTEXT_BYTES,
             });
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Decodes and validates a decrypted binary wire frame.
